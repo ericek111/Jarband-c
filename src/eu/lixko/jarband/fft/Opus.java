@@ -152,7 +152,7 @@ public class Opus {
         public Encoder(int sampleRate, int channels, int application) {
             this.sampleRate = sampleRate;
             this.channels = channels;
-            this.arena = Arena.ofConfined();
+            this.arena = Arena.ofShared();
 
             MemorySegment error = arena.allocate(ValueLayout.JAVA_INT);
             this.encoder = opus_encoder_create(sampleRate, channels, application, error);

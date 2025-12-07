@@ -298,10 +298,9 @@ public class FFTChannelizer implements AutoCloseable {
                     }
                 }
 
-                // Close the processor for this channel after holdoff
-                if (!channels[i].isSquelchOpen()) {
-                    workerPool.closeProcessor(i);
-                }
+                // Note: Don't close processors here - they will be reused when the
+                // channel becomes active again. Closing is handled during shutdown.
+                // This avoids race conditions with pending work items in the queue.
             }
         }
     }

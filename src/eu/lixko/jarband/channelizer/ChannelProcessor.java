@@ -60,7 +60,7 @@ public class ChannelProcessor implements AutoCloseable {
         this.channelSampleRate = channelSampleRate;
         this.audioSampleRate = audioSampleRate;
         this.maxSamplesPerBlock = maxSamplesPerBlock;
-        this.arena = Arena.ofConfined();
+        this.arena = Arena.ofShared();
 
         // Create AM demodulator (DSB with carrier, standard AM)
         // Modulation index of 1.0 is typical for aviation AM
