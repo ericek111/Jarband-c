@@ -70,8 +70,8 @@ public class ChannelPanel extends JPanel {
         	// List<SoapySDRArgInfo> info = device.getFrequencyArgsInfo(direction, channel, freqName);
         	// device.getFrequency(direction, channel, freqName);
         	List<SoapySDRRange> freqRange = device.getFrequencyRange(direction, channel, freqName);
-        	double minFreq = Double.MIN_VALUE;
-        	double maxFreq = Double.MAX_VALUE;
+        	double minFreq = 0d;
+        	double maxFreq = 100_000_000_000d;//Double.MAX_VALUE; // be realistic here, cap at 100 GHz
         	for (SoapySDRRange range : freqRange) {
         		minFreq = Math.max(minFreq, range.getMinimum());
         		maxFreq = Math.min(maxFreq, range.getMaximum());

@@ -4,6 +4,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.charset.StandardCharsets;
 
 import eu.lixko.jsoapy.util.NativeUtils;
 import eu.lixko.jsoapy.util.NativeUtils.ApiMethod;
@@ -127,7 +128,7 @@ public class Opus {
     ));
     public static String opus_strerror(int error) {
         MemorySegment str = (MemorySegment) NativeUtils.call(opus_strerror, error);
-        return str.reinterpret(256).getString(0);
+        return NativeUtils.segmentToString(str, 256);
     }
 
     // opus_get_version_string
@@ -136,7 +137,7 @@ public class Opus {
     ));
     public static String opus_get_version_string() {
         MemorySegment str = (MemorySegment) NativeUtils.call(opus_get_version_string);
-        return str.reinterpret(256).getString(0);
+        return NativeUtils.segmentToString(str, 256);
     }
 
     /**

@@ -1,16 +1,21 @@
 package eu.lixko.jarband.channelizer;
 
 import java.io.IOException;
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import eu.lixko.jsoapy.SoapySDRDevice;
-import eu.lixko.jsoapy.SoapySDRDeviceDirection;
-import eu.lixko.jsoapy.SoapySDRStream;
-import eu.lixko.jsoapy.SoapySDRConverterFunction;
-import eu.lixko.jsoapy.StreamFormat;
+import eu.lixko.jsoapy.soapy.SoapySDRDevice;
+import eu.lixko.jsoapy.soapy.SoapySDRDeviceDirection;
+import eu.lixko.jsoapy.soapy.SoapySDRStream;
+import eu.lixko.jsoapy.soapy.Converters;
+import eu.lixko.jsoapy.soapy.Errors_h;
+import eu.lixko.jsoapy.soapy.NativeFormatConverterFunction;
+import eu.lixko.jsoapy.soapy.SoapySDRConverterFunction;
+import eu.lixko.jsoapy.soapy.StreamFormat;
+import eu.lixko.jsoapy.util.NativeUtils;
 
 /**
  * Example VHF Airband receiver using the FFT channelizer.
@@ -39,7 +44,7 @@ public class VHFAirbandReceiver implements AutoCloseable {
     // SDR device and stream
     private SoapySDRDevice device;
     private SoapySDRStream stream;
-    private MemorySegment convFunction;
+    private SoapySDRConverterFunction convFunction;
 
     // Channelizer
     private final FFTChannelizer channelizer;
@@ -65,6 +70,8 @@ public class VHFAirbandReceiver implements AutoCloseable {
     // Default configuration
     private static final int NUM_WORKERS = 8;
     private static final float DEFAULT_SQUELCH_DB = 8.0f;
+    
+    public static final boolean DMA = true;
 
     /**
      * Create a new VHF airband receiver.
@@ -128,9 +135,15 @@ public class VHFAirbandReceiver implements AutoCloseable {
         stream = device.setupStream(SoapySDRDeviceDirection.RX, StreamFormat.CS16, null, null);
 
         // Get format converter
-        String nativeFormat = device.getNativeStreamFormat(SoapySDRDeviceDirection.RX, 0);
-        convFunction = SoapySDRConverterFunction.getFunction(nativeFormat, StreamFormat.CF32.toString());
+        if (DMA) {
+        	var nativeFormat = stream.getNativeFormat(0);
+            convFunction = Converters.getFunction(nativeFormat, StreamFormat.CF32);
 
+        } else {
+        	var nativeFormat = stream.getFormat();
+            convFunction = Converters.getFunction(nativeFormat, StreamFormat.CF32);
+
+        }
         stream.activateStream();
 
         // Start receiver thread
@@ -171,72 +184,42 @@ public class VHFAirbandReceiver implements AutoCloseable {
      * Main receive loop.
      */
     private void receiveLoop() {
-        int blockSize = stream.getMTU();
+        long blockSize = stream.getBlockSize();
         if (blockSize <= 0) {
             blockSize = 65536;
         }
+        MemorySegment outSamples = Arena.global().allocate(blockSize * stream.getFormat().byteSize() * 2);
 
         // Allocate sample buffer
-        MemorySegment sampleBuffer = channelizer.getActivityDetector()
-            .getStats().totalChannels(); // Just to trigger class loading
+        // MemorySegment sampleBuffer = channelizer.getActivityDetector().getStats().totalChannels(); // Just to trigger class loading
 
         System.out.println("Receiving with block size: " + blockSize);
 
         while (running.get()) {
             try {
                 int result;
-
-                // Try DMA mode first
-                if (stream.acquireReadBuffer() >= 0) {
-                    // DMA mode available
-                    MemorySegment directBuf = stream.getDirectBuffer(0);
-                    int numSamples = (int) (directBuf.byteSize() / 4); // CS16 = 4 bytes per sample
-
-                    // Convert CS16 to CF32
-                    MemorySegment cf32Buffer = MemorySegment.ofArray(new float[numSamples * 2]);
-
-                    SoapySDRConverterFunction.invokeLongs(
-                        convFunction,
-                        directBuf.address(),
-                        cf32Buffer.address(),
-                        numSamples,
-                        1.0
-                    );
-
-                    stream.releaseReadBuffer(0);
-
-                    // Process through channelizer
-                    channelizer.processSamples(cf32Buffer, numSamples);
-
-                    totalBytesReceived += numSamples * 4;
-                    packetsReceived++;
-
+                
+                int readElems = DMA ? stream.acquireReadBuffer(1000000) : stream.readStream(1000000);
+				if (readElems < 0) {
+					System.out.println("Error reading: " + Errors_h.fromCode(readElems).name());
+					continue;
+				}
+				
+                MemorySegment inSamples = DMA ? stream.getDirectBuffer(0) : stream.getNormalBuffer(0);
+                
+                if (convFunction instanceof NativeFormatConverterFunction nativeConv) {
+                	nativeConv.invoke(inSamples, outSamples, readElems);
                 } else {
-                    // Normal mode
-                    result = stream.readStream(blockSize, 100000);
-
-                    if (result > 0) {
-                        MemorySegment normalBuf = stream.getNormalBuffer(0);
-                        int numSamples = result;
-
-                        // Convert and process
-                        MemorySegment cf32Buffer = MemorySegment.ofArray(new float[numSamples * 2]);
-
-                        SoapySDRConverterFunction.invokeLongs(
-                            convFunction,
-                            normalBuf.address(),
-                            cf32Buffer.address(),
-                            numSamples,
-                            1.0
-                        );
-
-                        channelizer.processSamples(cf32Buffer, numSamples);
-
-                        totalBytesReceived += numSamples * 4;
-                        packetsReceived++;
-                    }
+                	convFunction.invoke(inSamples, outSamples, readElems, 1.0);
                 }
 
+                if (DMA)
+					stream.releaseReadBuffer();
+				
+                channelizer.processSamples(outSamples, readElems);
+
+                totalBytesReceived += readElems * 4;
+                packetsReceived++;
             } catch (Exception e) {
                 if (running.get()) {
                     System.err.println("Receive error: " + e.getMessage());
@@ -289,6 +272,8 @@ public class VHFAirbandReceiver implements AutoCloseable {
      * Main entry point for standalone testing.
      */
     public static void main(String[] args) {
+		NativeUtils.loadLibrary();
+
         double centerFreq = 120_500_000.0;  // 120.5 MHz
         double sampleRate = 10_000_000.0;    // 10 MHz
         Path outputDir = Path.of("recordings");

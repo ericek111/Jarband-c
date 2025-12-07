@@ -7,6 +7,7 @@ import java.awt.Insets;
 import java.util.HashMap;
 import java.util.Map;
 
+import javax.swing.JCheckBox;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JSlider;
@@ -59,6 +60,17 @@ public class GainsPanel extends JPanel {
 	
 
 	        this.add(gainSlider, constraints);
+	        if (this.device.hasGainMode(direction, channel)) { // AGC
+	        	JCheckBox checkbox = new JCheckBox("", this.device.getGainMode(direction, channel));
+	        	checkbox.addActionListener(ac -> {
+	        		device.setGainMode(direction, channel, checkbox.isSelected());
+		        	updateGainSliders();
+		        });
+	        	constraints.gridx++;
+	        	checkbox.setHorizontalAlignment(SwingConstants.RIGHT);
+	        	this.add(checkbox, constraints);
+	        	constraints.gridx--;
+	        }
 	        constraints.gridy++;
 	        
 	        
