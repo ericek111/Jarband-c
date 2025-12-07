@@ -1,8 +1,13 @@
 package eu.lixko.jarband.gui;
 
+import java.awt.BasicStroke;
+import java.awt.Color;
+import java.awt.Cursor;
 import java.awt.Dimension;
-
+import java.awt.Font;
 import java.awt.Graphics;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.event.ComponentEvent;
 import java.awt.event.ComponentListener;
 import java.awt.event.MouseEvent;
@@ -24,6 +29,9 @@ import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
 import eu.lixko.jarband.FFT;
+import eu.lixko.jarband.dsp.DemodulatorType;
+import eu.lixko.jarband.dsp.VFO;
+import eu.lixko.jarband.dsp.VFOManager;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
@@ -54,7 +62,45 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	private double zoomFactor;
 
 	private double rawZoomLevel;
-    
+
+    // ========== VFO Support ==========
+
+    /** VFO manager for managing virtual receivers */
+    private VFOManager vfoManager;
+
+    /** Sample rate in Hz (for frequency calculations) */
+    private double sampleRate = 10_000_000.0;
+
+    /** Center frequency in Hz */
+    private double centerFrequency = 100_000_000.0;
+
+    /** Default demodulator type for new VFOs */
+    private DemodulatorType defaultDemodType = DemodulatorType.NFM;
+
+    /** VFO currently being dragged */
+    private VFO dragVfo = null;
+
+    /** Drag mode: -1 = left edge, 0 = center, 1 = right edge */
+    private int dragMode = 0;
+
+    /** Starting frequency offset when drag began */
+    private double dragStartOffset = 0;
+
+    /** Starting bandwidth when drag began */
+    private int dragStartBandwidth = 0;
+
+    /** X position when drag began */
+    private int dragStartX = 0;
+
+    /** Tolerance in pixels for edge detection */
+    private static final int EDGE_TOLERANCE_PX = 8;
+
+    /** Height of VFO overlay in pixels */
+    private static final int VFO_OVERLAY_HEIGHT = 60;
+
+    /** Font for VFO labels */
+    private static final Font VFO_FONT = new Font("SansSerif", Font.PLAIN, 11);
+
     public WaterfallPanel(int width, int height) {
     	this.addComponentListener(this);
     	
@@ -318,6 +364,98 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
         // Draw the buffered image
         g.drawImage(waterfallImage, 0, 0, null);
+
+        // Draw VFO overlays
+        if (vfoManager != null) {
+            Graphics2D g2d = (Graphics2D) g.create();
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            drawVFOs(g2d);
+            g2d.dispose();
+        }
+    }
+
+    /**
+     * Draw all VFO overlays on the waterfall.
+     */
+    private void drawVFOs(Graphics2D g) {
+        if (vfoManager == null) return;
+
+        for (VFO vfo : vfoManager.getVFOs()) {
+            drawVFO(g, vfo);
+        }
+    }
+
+    /**
+     * Draw a single VFO overlay.
+     */
+    private void drawVFO(Graphics2D g, VFO vfo) {
+        // Calculate pixel positions for VFO edges
+        int leftPx = frequencyOffsetToPixel(vfo.getLeftEdge());
+        int rightPx = frequencyOffsetToPixel(vfo.getRightEdge());
+        int centerPx = frequencyOffsetToPixel(vfo.getFrequencyOffset());
+
+        // Clamp to visible area
+        if (rightPx < 0 || leftPx > getWidth()) {
+            return; // VFO is outside visible area
+        }
+
+        leftPx = Math.max(0, leftPx);
+        rightPx = Math.min(getWidth(), rightPx);
+
+        // Get VFO color
+        Color baseColor = vfo.getColor();
+        Color fillColor = new Color(baseColor.getRed(), baseColor.getGreen(),
+                baseColor.getBlue(), vfo.isSelected() ? 80 : 50);
+        Color borderColor = new Color(baseColor.getRed(), baseColor.getGreen(),
+                baseColor.getBlue(), vfo.isSelected() ? 255 : 180);
+
+        // Draw filled region
+        g.setColor(fillColor);
+        g.fillRect(leftPx, 0, rightPx - leftPx, VFO_OVERLAY_HEIGHT);
+
+        // Draw passband overlay on waterfall (semi-transparent)
+        Color waterfallFill = new Color(baseColor.getRed(), baseColor.getGreen(),
+                baseColor.getBlue(), 30);
+        g.setColor(waterfallFill);
+        g.fillRect(leftPx, VFO_OVERLAY_HEIGHT, rightPx - leftPx, getHeight() - VFO_OVERLAY_HEIGHT);
+
+        // Draw border
+        g.setColor(borderColor);
+        g.setStroke(new BasicStroke(vfo.isSelected() ? 2.0f : 1.0f));
+        g.drawRect(leftPx, 0, rightPx - leftPx, VFO_OVERLAY_HEIGHT);
+
+        // Draw center line
+        if (centerPx >= 0 && centerPx <= getWidth()) {
+            g.setStroke(new BasicStroke(1.0f));
+            g.drawLine(centerPx, 0, centerPx, getHeight());
+        }
+
+        // Draw edge lines (for dragging)
+        g.setStroke(new BasicStroke(2.0f));
+        if (leftPx >= 0) {
+            g.drawLine(leftPx, 0, leftPx, VFO_OVERLAY_HEIGHT);
+        }
+        if (rightPx <= getWidth()) {
+            g.drawLine(rightPx, 0, rightPx, VFO_OVERLAY_HEIGHT);
+        }
+
+        // Draw label
+        g.setFont(VFO_FONT);
+        String label = vfo.getDemodulatorType().getDisplayName();
+        double freqMHz = (centerFrequency + vfo.getFrequencyOffset()) / 1_000_000.0;
+        String freqStr = String.format("%.4f MHz", freqMHz);
+
+        int labelX = leftPx + 4;
+        int labelY = 14;
+
+        // Background for label
+        g.setColor(new Color(0, 0, 0, 150));
+        g.fillRect(labelX - 2, labelY - 11, g.getFontMetrics().stringWidth(label) + 4, 14);
+        g.fillRect(labelX - 2, labelY + 3, g.getFontMetrics().stringWidth(freqStr) + 4, 14);
+
+        g.setColor(Color.WHITE);
+        g.drawString(label, labelX, labelY);
+        g.drawString(freqStr, labelX, labelY + 14);
     }
     
     public void updatePalette(int[] colors) {
@@ -388,34 +526,142 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
 	@Override
 	public void mouseDragged(MouseEvent e) {
+        // Handle VFO dragging
+        if (dragVfo != null && SwingUtilities.isLeftMouseButton(e)) {
+            int deltaX = e.getX() - dragStartX;
+            double deltaFreq = pixelDeltaToFrequency(deltaX);
+
+            if (dragMode == 0) {
+                // Dragging center - retune
+                dragVfo.setFrequencyOffset(dragStartOffset + deltaFreq);
+            } else if (dragMode == -1) {
+                // Dragging left edge - adjust bandwidth
+                // For symmetric modes, adjust bandwidth by 2x the delta
+                // For SSB, adjust differently
+                if (dragVfo.getDemodulatorType().isSSB()) {
+                    if (dragVfo.getDemodulatorType() == DemodulatorType.LSB) {
+                        int newBw = (int) (dragStartBandwidth - deltaFreq);
+                        dragVfo.setBandwidth(newBw);
+                    }
+                } else {
+                    int newBw = (int) (dragStartBandwidth - 2 * deltaFreq);
+                    dragVfo.setBandwidth(newBw);
+                }
+            } else if (dragMode == 1) {
+                // Dragging right edge - adjust bandwidth
+                if (dragVfo.getDemodulatorType().isSSB()) {
+                    if (dragVfo.getDemodulatorType() == DemodulatorType.USB) {
+                        int newBw = (int) (dragStartBandwidth + deltaFreq);
+                        dragVfo.setBandwidth(newBw);
+                    }
+                } else {
+                    int newBw = (int) (dragStartBandwidth + 2 * deltaFreq);
+                    dragVfo.setBandwidth(newBw);
+                }
+            }
+            repaint();
+            return;
+        }
+
 		if (!SwingUtilities.isMiddleMouseButton(e))
 			return;
-		
+
         int deltaX = lastX - e.getX();
         lastX = e.getX();
-        
+
         synchronized (waterfallSyncObj) {
             double viewShift = deltaX * (2.0 * this.zoomFactor) / e.getComponent().getWidth();
             this.setViewOffset(this.offsetFactor + viewShift);
 		}
 	}
-	
+
 	@Override
 	public void mouseReleased(MouseEvent e) {
 	    lastX = -1;
+        dragVfo = null;
+        dragMode = 0;
+        setCursor(Cursor.getDefaultCursor());
 	}
 
 	@Override
 	public void mouseMoved(MouseEvent e) {
+        // Update cursor based on what's under the mouse
+        if (vfoManager != null && e.getY() < VFO_OVERLAY_HEIGHT) {
+            double freqOffset = pixelToFrequencyOffset(e.getX());
+            double tolerance = pixelDeltaToFrequency(EDGE_TOLERANCE_PX);
+
+            Object[] hit = vfoManager.findVFONearEdge(freqOffset, tolerance);
+            if (hit != null) {
+                int edge = (int) hit[1];
+                if (edge == 0) {
+                    setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
+                } else {
+                    setCursor(Cursor.getPredefinedCursor(Cursor.E_RESIZE_CURSOR));
+                }
+            } else {
+                setCursor(Cursor.getDefaultCursor());
+            }
+        } else {
+            setCursor(Cursor.getDefaultCursor());
+        }
 	}
 
 	@Override
-	public void mouseClicked(MouseEvent e) {		
+	public void mouseClicked(MouseEvent e) {
+        // Double-click to create a new VFO
+        if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e) && vfoManager != null) {
+            double freqOffset = pixelToFrequencyOffset(e.getX());
+            VFO newVfo = vfoManager.createVFO(freqOffset, defaultDemodType);
+            if (newVfo != null) {
+                vfoManager.setSelectedVFO(newVfo);
+                repaint();
+            }
+        }
+
+        // Single click to select a VFO
+        if (e.getClickCount() == 1 && SwingUtilities.isLeftMouseButton(e) && vfoManager != null) {
+            if (e.getY() < VFO_OVERLAY_HEIGHT) {
+                double freqOffset = pixelToFrequencyOffset(e.getX());
+                VFO vfo = vfoManager.findVFOAtFrequency(freqOffset);
+                if (vfo != null) {
+                    vfoManager.setSelectedVFO(vfo);
+                    repaint();
+                }
+            }
+        }
+
+        // Right-click to remove a VFO
+        if (SwingUtilities.isRightMouseButton(e) && vfoManager != null) {
+            if (e.getY() < VFO_OVERLAY_HEIGHT) {
+                double freqOffset = pixelToFrequencyOffset(e.getX());
+                VFO vfo = vfoManager.findVFOAtFrequency(freqOffset);
+                if (vfo != null) {
+                    vfoManager.removeVFO(vfo);
+                    repaint();
+                }
+            }
+        }
 	}
 
 	@Override
 	public void mousePressed(MouseEvent e) {
 		lastX = e.getX();
+
+        // Check if we're starting a VFO drag
+        if (SwingUtilities.isLeftMouseButton(e) && vfoManager != null && e.getY() < VFO_OVERLAY_HEIGHT) {
+            double freqOffset = pixelToFrequencyOffset(e.getX());
+            double tolerance = pixelDeltaToFrequency(EDGE_TOLERANCE_PX);
+
+            Object[] hit = vfoManager.findVFONearEdge(freqOffset, tolerance);
+            if (hit != null) {
+                dragVfo = (VFO) hit[0];
+                dragMode = (int) hit[1];
+                dragStartX = e.getX();
+                dragStartOffset = dragVfo.getFrequencyOffset();
+                dragStartBandwidth = dragVfo.getBandwidth();
+                vfoManager.setSelectedVFO(dragVfo);
+            }
+        }
 	}
 
 	@Override
@@ -435,7 +681,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             synchronized (waterfallSyncObj) {
             	// be a bit more aggressive with the zooming if we're using the mouse wheel
             	double newRawZoomLevel = this.rawZoomLevel + zoomDirection * (isWheelDown ? 0.1 : 0.05);
-                this.setZoomLevel(newRawZoomLevel, targetPoint);				
+                this.setZoomLevel(newRawZoomLevel, targetPoint);
 			}
         } else {
             // pass the event on to the scroll pane
@@ -445,5 +691,146 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         }
 	}
 
- 
+    // ========== Frequency/Pixel Conversion Methods ==========
+
+    /**
+     * Convert a pixel X position to a frequency offset from center.
+     */
+    public double pixelToFrequencyOffset(int pixelX) {
+        synchronized (waterfallSyncObj) {
+            // Calculate the normalized position (0-1) within the visible view
+            double normalizedX = (double) pixelX / getWidth();
+
+            // Calculate the left edge of the view in normalized frequency space (-1 to 1)
+            double viewLeft = offsetFactor - zoomFactor;
+
+            // Calculate the frequency position in normalized space
+            double normalizedFreq = viewLeft + normalizedX * 2.0 * zoomFactor;
+
+            // Convert to actual frequency offset
+            return normalizedFreq * (sampleRate / 2.0);
+        }
+    }
+
+    /**
+     * Convert a frequency offset to a pixel X position.
+     */
+    public int frequencyOffsetToPixel(double frequencyOffset) {
+        synchronized (waterfallSyncObj) {
+            // Convert to normalized frequency space (-1 to 1)
+            double normalizedFreq = frequencyOffset / (sampleRate / 2.0);
+
+            // Calculate the left edge of the view
+            double viewLeft = offsetFactor - zoomFactor;
+
+            // Calculate the normalized position within the view
+            double normalizedX = (normalizedFreq - viewLeft) / (2.0 * zoomFactor);
+
+            // Convert to pixel position
+            return (int) (normalizedX * getWidth());
+        }
+    }
+
+    /**
+     * Convert a pixel delta to a frequency delta.
+     */
+    public double pixelDeltaToFrequency(int deltaPixels) {
+        synchronized (waterfallSyncObj) {
+            double viewWidth = 2.0 * zoomFactor * (sampleRate / 2.0);
+            return (deltaPixels / (double) getWidth()) * viewWidth;
+        }
+    }
+
+    // ========== VFO Manager Methods ==========
+
+    /**
+     * Set the VFO manager for this waterfall.
+     */
+    public void setVFOManager(VFOManager manager) {
+        this.vfoManager = manager;
+        if (manager != null) {
+            // Register for VFO changes to trigger repaints
+            manager.addListener(new VFOManager.VFOManagerListener() {
+                @Override
+                public void onVFOAdded(VFO vfo) {
+                    repaint();
+                }
+
+                @Override
+                public void onVFORemoved(VFO vfo) {
+                    repaint();
+                }
+
+                @Override
+                public void onVFOChanged(VFO vfo) {
+                    repaint();
+                }
+
+                @Override
+                public void onVFOSelectionChanged(VFO selectedVfo) {
+                    repaint();
+                }
+            });
+        }
+    }
+
+    /**
+     * Get the VFO manager.
+     */
+    public VFOManager getVFOManager() {
+        return vfoManager;
+    }
+
+    /**
+     * Set the sample rate in Hz.
+     */
+    public void setSampleRate(double sampleRate) {
+        this.sampleRate = sampleRate;
+        if (vfoManager != null) {
+            vfoManager.setInputSampleRate(sampleRate);
+        }
+    }
+
+    /**
+     * Get the sample rate in Hz.
+     */
+    public double getSampleRate() {
+        return sampleRate;
+    }
+
+    /**
+     * Set the center frequency in Hz.
+     */
+    public void setCenterFrequency(double frequency) {
+        this.centerFrequency = frequency;
+        repaint();
+    }
+
+    /**
+     * Get the center frequency in Hz.
+     */
+    public double getCenterFrequency() {
+        return centerFrequency;
+    }
+
+    /**
+     * Set the default demodulator type for new VFOs.
+     */
+    public void setDefaultDemodType(DemodulatorType type) {
+        this.defaultDemodType = type;
+    }
+
+    /**
+     * Get the default demodulator type.
+     */
+    public DemodulatorType getDefaultDemodType() {
+        return defaultDemodType;
+    }
+
+    /**
+     * Get the currently selected VFO.
+     */
+    public VFO getSelectedVFO() {
+        return vfoManager != null ? vfoManager.getSelectedVFO() : null;
+    }
 }

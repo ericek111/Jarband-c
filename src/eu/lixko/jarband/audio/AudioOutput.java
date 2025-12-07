@@ -1,0 +1,326 @@
+package eu.lixko.jarband.audio;
+
+import javax.sound.sampled.*;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Audio output using Java's native sound API (javax.sound.sampled).
+ *
+ * Features:
+ * - Supports mono and stereo output
+ * - Buffered playback with configurable latency
+ * - Non-blocking write with internal queue
+ * - Automatic buffer management
+ */
+public class AudioOutput implements AutoCloseable {
+
+    /** Audio format parameters */
+    private final int sampleRate;
+    private final int channels;
+    private final int bitsPerSample = 16;
+
+    /** Audio line for playback */
+    private SourceDataLine audioLine;
+
+    /** Audio format */
+    private AudioFormat audioFormat;
+
+    /** Whether the output is running */
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    /** Audio buffer queue */
+    private final BlockingQueue<byte[]> audioQueue = new LinkedBlockingQueue<>(100);
+
+    /** Playback thread */
+    private Thread playbackThread;
+
+    /** Buffer size in frames (samples per channel) */
+    private int bufferSizeFrames;
+
+    /** Target latency in milliseconds */
+    private int targetLatencyMs = 50;
+
+    /** Volume (0.0 to 1.0) */
+    private float volume = 1.0f;
+
+    /** Muted state */
+    private boolean muted = false;
+
+    /**
+     * Create an audio output.
+     *
+     * @param sampleRate sample rate in Hz (typically 48000)
+     * @param stereo true for stereo, false for mono
+     */
+    public AudioOutput(int sampleRate, boolean stereo) {
+        this.sampleRate = sampleRate;
+        this.channels = stereo ? 2 : 1;
+        this.bufferSizeFrames = (sampleRate * targetLatencyMs) / 1000;
+    }
+
+    /**
+     * Start the audio output.
+     */
+    public void start() throws LineUnavailableException {
+        if (running.get()) {
+            return;
+        }
+
+        // Create audio format: 16-bit signed PCM, little-endian
+        audioFormat = new AudioFormat(
+                AudioFormat.Encoding.PCM_SIGNED,
+                sampleRate,
+                bitsPerSample,
+                channels,
+                channels * (bitsPerSample / 8), // frame size
+                sampleRate,
+                false // little-endian
+        );
+
+        // Get a source data line
+        DataLine.Info info = new DataLine.Info(SourceDataLine.class, audioFormat);
+
+        if (!AudioSystem.isLineSupported(info)) {
+            throw new LineUnavailableException("Audio format not supported: " + audioFormat);
+        }
+
+        audioLine = (SourceDataLine) AudioSystem.getLine(info);
+
+        // Open with buffer size
+        int bufferBytes = bufferSizeFrames * channels * (bitsPerSample / 8) * 4;
+        audioLine.open(audioFormat, bufferBytes);
+        audioLine.start();
+
+        running.set(true);
+
+        // Start playback thread
+        playbackThread = new Thread(this::playbackLoop, "AudioOutput-Playback");
+        playbackThread.setDaemon(true);
+        playbackThread.start();
+
+        System.out.println("Audio output started: " + audioFormat);
+    }
+
+    /**
+     * Stop the audio output.
+     */
+    public void stop() {
+        running.set(false);
+
+        if (playbackThread != null) {
+            playbackThread.interrupt();
+            try {
+                playbackThread.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            playbackThread = null;
+        }
+
+        if (audioLine != null) {
+            audioLine.stop();
+            audioLine.flush();
+            audioLine.close();
+            audioLine = null;
+        }
+
+        audioQueue.clear();
+    }
+
+    /**
+     * Write audio samples to the output.
+     * This method is non-blocking; samples are queued for playback.
+     *
+     * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
+     */
+    public void write(float[] samples) {
+        if (!running.get() || samples == null || samples.length == 0) {
+            return;
+        }
+
+        // Convert float samples to 16-bit PCM bytes
+        byte[] bytes = floatToPCM16(samples);
+
+        // Queue for playback (drop if queue is full to avoid latency buildup)
+        audioQueue.offer(bytes);
+    }
+
+    /**
+     * Playback loop running in a separate thread.
+     */
+    private void playbackLoop() {
+        while (running.get()) {
+            try {
+                byte[] buffer = audioQueue.take();
+
+                if (muted) {
+                    // Write silence when muted
+                    java.util.Arrays.fill(buffer, (byte) 0);
+                }
+
+                audioLine.write(buffer, 0, buffer.length);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    /**
+     * Convert float samples to 16-bit PCM bytes.
+     */
+    private byte[] floatToPCM16(float[] samples) {
+        byte[] bytes = new byte[samples.length * 2];
+
+        float effectiveVolume = muted ? 0.0f : volume;
+
+        for (int i = 0; i < samples.length; i++) {
+            // Clamp and scale to 16-bit range
+            float sample = samples[i] * effectiveVolume;
+            sample = Math.clamp(sample, -1.0f, 1.0f);
+            short pcm = (short) (sample * 32767);
+
+            // Little-endian byte order
+            bytes[i * 2] = (byte) (pcm & 0xFF);
+            bytes[i * 2 + 1] = (byte) ((pcm >> 8) & 0xFF);
+        }
+
+        return bytes;
+    }
+
+    /**
+     * Get the sample rate.
+     */
+    public int getSampleRate() {
+        return sampleRate;
+    }
+
+    /**
+     * Get the number of channels.
+     */
+    public int getChannels() {
+        return channels;
+    }
+
+    /**
+     * Check if stereo.
+     */
+    public boolean isStereo() {
+        return channels == 2;
+    }
+
+    /**
+     * Check if running.
+     */
+    public boolean isRunning() {
+        return running.get();
+    }
+
+    /**
+     * Get the volume.
+     */
+    public float getVolume() {
+        return volume;
+    }
+
+    /**
+     * Set the volume (0.0 to 1.0).
+     */
+    public void setVolume(float volume) {
+        this.volume = Math.clamp(volume, 0.0f, 1.0f);
+    }
+
+    /**
+     * Check if muted.
+     */
+    public boolean isMuted() {
+        return muted;
+    }
+
+    /**
+     * Set muted state.
+     */
+    public void setMuted(boolean muted) {
+        this.muted = muted;
+    }
+
+    /**
+     * Toggle mute.
+     */
+    public void toggleMute() {
+        this.muted = !this.muted;
+    }
+
+    /**
+     * Get the target latency in milliseconds.
+     */
+    public int getTargetLatencyMs() {
+        return targetLatencyMs;
+    }
+
+    /**
+     * Set the target latency. Requires restart to take effect.
+     */
+    public void setTargetLatencyMs(int latencyMs) {
+        this.targetLatencyMs = Math.max(10, Math.min(500, latencyMs));
+        this.bufferSizeFrames = (sampleRate * targetLatencyMs) / 1000;
+    }
+
+    /**
+     * Get the current buffer fill level (0.0 to 1.0).
+     */
+    public float getBufferLevel() {
+        if (audioLine == null) {
+            return 0.0f;
+        }
+        int bufferSize = audioLine.getBufferSize();
+        int available = audioLine.available();
+        return 1.0f - ((float) available / bufferSize);
+    }
+
+    /**
+     * Get the number of queued buffers.
+     */
+    public int getQueuedBuffers() {
+        return audioQueue.size();
+    }
+
+    /**
+     * Flush all queued audio.
+     */
+    public void flush() {
+        audioQueue.clear();
+        if (audioLine != null) {
+            audioLine.flush();
+        }
+    }
+
+    /**
+     * List available audio output devices.
+     */
+    public static String[] getAvailableDevices() {
+        Mixer.Info[] mixers = AudioSystem.getMixerInfo();
+        java.util.List<String> devices = new java.util.ArrayList<>();
+
+        for (Mixer.Info info : mixers) {
+            Mixer mixer = AudioSystem.getMixer(info);
+            Line.Info[] lineInfos = mixer.getSourceLineInfo();
+
+            for (Line.Info lineInfo : lineInfos) {
+                if (lineInfo instanceof DataLine.Info) {
+                    devices.add(info.getName());
+                    break;
+                }
+            }
+        }
+
+        return devices.toArray(new String[0]);
+    }
+
+    @Override
+    public void close() {
+        stop();
+    }
+}
