@@ -267,14 +267,17 @@ public class FFTChannelizer implements AutoCloseable {
             // If channel has buffered samples, submit for processing
             int samplesInBuffer = channel.getSamplesInBuffer();
             if (samplesInBuffer > 0) {
-                MemorySegment sampleBuffer = arena.allocate(
-                    (long) samplesInBuffer * 2 * Float.BYTES, 16
-                );
-                int actualSamples = channel.drainSamples(sampleBuffer);
+                // Use a temporary arena - submitWork copies the data, so we can free this immediately
+                try (Arena tempArena = Arena.ofConfined()) {
+                    MemorySegment sampleBuffer = tempArena.allocate(
+                        (long) samplesInBuffer * 2 * Float.BYTES, 16
+                    );
+                    int actualSamples = channel.drainSamples(sampleBuffer);
 
-                if (actualSamples > 0) {
-                    double freq = getChannelFrequency(channelIdx);
-                    workerPool.submitWork(channel, sampleBuffer, actualSamples, freq);
+                    if (actualSamples > 0) {
+                        double freq = getChannelFrequency(channelIdx);
+                        workerPool.submitWork(channel, sampleBuffer, actualSamples, freq);
+                    }
                 }
             }
         }
@@ -287,14 +290,16 @@ public class FFTChannelizer implements AutoCloseable {
                 // Drain remaining samples
                 int samplesInBuffer = channels[i].getSamplesInBuffer();
                 if (samplesInBuffer > 0) {
-                    MemorySegment sampleBuffer = arena.allocate(
-                        (long) samplesInBuffer * 2 * Float.BYTES, 16
-                    );
-                    int actualSamples = channels[i].drainSamples(sampleBuffer);
+                    try (Arena tempArena = Arena.ofConfined()) {
+                        MemorySegment sampleBuffer = tempArena.allocate(
+                            (long) samplesInBuffer * 2 * Float.BYTES, 16
+                        );
+                        int actualSamples = channels[i].drainSamples(sampleBuffer);
 
-                    if (actualSamples > 0) {
-                        double freq = getChannelFrequency(i);
-                        workerPool.submitWork(channels[i], sampleBuffer, actualSamples, freq);
+                        if (actualSamples > 0) {
+                            double freq = getChannelFrequency(i);
+                            workerPool.submitWork(channels[i], sampleBuffer, actualSamples, freq);
+                        }
                     }
                 }
 
