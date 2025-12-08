@@ -191,6 +191,7 @@ public class VFO implements AutoCloseable {
         demodulator = Demodulator.create(demodulatorType, decimatedSampleRate, outputSampleRate);
         demodulator.setBandwidth(bandwidth);
         demodulator.initialize();
+        cachedIsStereo = demodulator.isStereo();
 
         // Allocate buffers
         bufferSize = 8192;
@@ -211,19 +212,20 @@ public class VFO implements AutoCloseable {
      *
      * @param iqSamples input IQ samples (interleaved I, Q floats)
      * @param numSamples number of complex samples
-     * @return demodulated audio samples, or null if muted/disabled/busy
+     * @return demodulated audio samples, or null if muted/disabled
      */
     public float[] process(MemorySegment iqSamples, int numSamples) {
         if (!enabled || muted) {
             return null;
         }
 
-        // Try to acquire lock - if busy (reinitializing), skip this frame
-        if (!processLock.tryLock()) {
-            return null;
-        }
-
+        processLock.lock();
         try {
+            // Check again after acquiring lock (state may have changed)
+            if (!enabled || muted) {
+                return null;
+            }
+
             if (!initialized) {
                 initializeInternal();
             }
@@ -270,11 +272,17 @@ public class VFO implements AutoCloseable {
                 }
             }
 
+            // Cache stereo flag while we hold the lock
+            cachedIsStereo = demodulator.isStereo();
+
             return audio;
         } finally {
             processLock.unlock();
         }
     }
+
+    /** Cached stereo flag, updated during process() while holding lock */
+    private volatile boolean cachedIsStereo = false;
 
     /**
      * Allocate a buffer for complex samples.
@@ -365,6 +373,14 @@ public class VFO implements AutoCloseable {
 
     public Demodulator getDemodulator() {
         return demodulator;
+    }
+
+    /**
+     * Returns true if this VFO outputs stereo audio.
+     * This uses a cached value updated during process() for thread-safety.
+     */
+    public boolean isStereoOutput() {
+        return cachedIsStereo;
     }
 
     public boolean isEnabled() {

@@ -221,7 +221,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
             if (vfo.isEnabled() && !vfo.isMuted()) {
                 float[] audio = vfo.process(iqSamples, numSamples);
                 if (audio != null && audio.length > 0) {
-                    boolean isStereo = vfo.getDemodulator().isStereo();
+                    // Use cached stereo flag (updated atomically during process())
+                    boolean isStereo = vfo.isStereoOutput();
                     audioBuffers.add(audio);
                     stereoFlags.add(isStereo);
                     // Calculate equivalent mono length
