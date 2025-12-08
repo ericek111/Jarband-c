@@ -38,10 +38,14 @@ public class NFMDemodulator extends Demodulator {
     private MemorySegment demodBuffer;
     private MemorySegment deemphBuffer;
     private MemorySegment resampledBuffer;
+    private MemorySegment audioFilteredBuffer;
     private MemorySegment numOutputSamples;
 
     /** Current buffer size */
     private int bufferSize;
+
+    /** Maximum resampled buffer size */
+    private int maxResampledSize;
 
     /** Resample ratio */
     private float resampleRatio;
@@ -102,8 +106,9 @@ public class NFMDemodulator extends Demodulator {
         demodBuffer = allocateRealBuffer(bufferSize);
         deemphBuffer = allocateRealBuffer(bufferSize);
 
-        int maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
+        maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
         resampledBuffer = allocateRealBuffer(maxResampledSize);
+        audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
         numOutputSamples = allocateUInt();
 
         initialized = true;
@@ -132,8 +137,9 @@ public class NFMDemodulator extends Demodulator {
             demodBuffer = allocateRealBuffer(bufferSize);
             deemphBuffer = allocateRealBuffer(bufferSize);
 
-            int maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
+            maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
             resampledBuffer = allocateRealBuffer(maxResampledSize);
+            audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
         }
 
         // Step 1: Low-pass filter
@@ -160,11 +166,10 @@ public class NFMDemodulator extends Demodulator {
         int outputCount = numOutputSamples.get(ValueLayout.JAVA_INT, 0);
 
         // Step 5: Audio low-pass filter
-        MemorySegment audioFiltered = allocateRealBuffer(outputCount);
-        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFiltered);
+        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
 
         // Copy to output array
-        float[] output = copyFromSegment(audioFiltered, outputCount);
+        float[] output = copyFromSegment(audioFilteredBuffer, outputCount);
 
         // Step 6: Apply squelch
         squelchOpen = signalLevel > squelchLevel;

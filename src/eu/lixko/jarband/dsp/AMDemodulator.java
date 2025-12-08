@@ -38,10 +38,14 @@ public class AMDemodulator extends Demodulator {
     private MemorySegment envelopeBuffer;
     private MemorySegment dcBlockedBuffer;
     private MemorySegment resampledBuffer;
+    private MemorySegment audioFilteredBuffer;
     private MemorySegment numOutputSamples;
 
     /** Current buffer size */
     private int bufferSize;
+
+    /** Maximum resampled buffer size */
+    private int maxResampledSize;
 
     /** Resample ratio */
     private float resampleRatio;
@@ -86,8 +90,9 @@ public class AMDemodulator extends Demodulator {
         envelopeBuffer = allocateRealBuffer(bufferSize);
         dcBlockedBuffer = allocateRealBuffer(bufferSize);
 
-        int maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
+        maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
         resampledBuffer = allocateRealBuffer(maxResampledSize);
+        audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
         numOutputSamples = allocateUInt();
 
         initialized = true;
@@ -116,8 +121,9 @@ public class AMDemodulator extends Demodulator {
             envelopeBuffer = allocateRealBuffer(bufferSize);
             dcBlockedBuffer = allocateRealBuffer(bufferSize);
 
-            int maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
+            maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
             resampledBuffer = allocateRealBuffer(maxResampledSize);
+            audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
         }
 
         // Step 1: Low-pass filter
@@ -148,11 +154,10 @@ public class AMDemodulator extends Demodulator {
         int outputCount = numOutputSamples.get(ValueLayout.JAVA_INT, 0);
 
         // Step 6: Audio low-pass filter
-        MemorySegment audioFiltered = allocateRealBuffer(outputCount);
-        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFiltered);
+        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
 
         // Copy to output array
-        float[] output = copyFromSegment(audioFiltered, outputCount);
+        float[] output = copyFromSegment(audioFilteredBuffer, outputCount);
 
         // Apply gain
         applyGain(output);

@@ -49,8 +49,12 @@ public class WFMStereoDemodulator extends Demodulator {
     private MemorySegment pilotBuffer;
     private MemorySegment stereoMixedBuffer;
     private MemorySegment stereoDiffBuffer;
+    private MemorySegment stereoMixedOutput;
+    private MemorySegment stereoDiffFiltered;
     private MemorySegment leftBuffer;
     private MemorySegment rightBuffer;
+    private MemorySegment leftDeemph;
+    private MemorySegment rightDeemph;
     private MemorySegment leftResampledBuffer;
     private MemorySegment rightResampledBuffer;
     private MemorySegment numOutputSamplesL;
@@ -149,8 +153,12 @@ public class WFMStereoDemodulator extends Demodulator {
         pilotBuffer = allocateRealBuffer(bufferSize);
         stereoMixedBuffer = allocateComplexBuffer(bufferSize);
         stereoDiffBuffer = allocateRealBuffer(bufferSize);
+        stereoMixedOutput = allocateComplexBuffer(bufferSize);
+        stereoDiffFiltered = allocateRealBuffer(bufferSize);
         leftBuffer = allocateRealBuffer(bufferSize);
         rightBuffer = allocateRealBuffer(bufferSize);
+        leftDeemph = allocateRealBuffer(bufferSize);
+        rightDeemph = allocateRealBuffer(bufferSize);
 
         int maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
         leftResampledBuffer = allocateRealBuffer(maxResampledSize);
@@ -213,16 +221,14 @@ public class WFMStereoDemodulator extends Demodulator {
         }
 
         // Mix with 38 kHz to bring stereo difference to baseband
-        MemorySegment mixedOutput = allocateComplexBuffer(numSamples);
-        LiquidDsp.nco_crcf_mix_block_down(stereoNco, stereoMixedBuffer, mixedOutput, numSamples);
+        LiquidDsp.nco_crcf_mix_block_down(stereoNco, stereoMixedBuffer, stereoMixedOutput, numSamples);
 
         // Extract real part and low-pass filter
         for (int i = 0; i < numSamples; i++) {
-            float real = mixedOutput.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
+            float real = stereoMixedOutput.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
             stereoDiffBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, real * 2.0f); // Scale factor
         }
 
-        MemorySegment stereoDiffFiltered = allocateRealBuffer(numSamples);
         LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, stereoDiffFiltered);
 
         // Step 6: Stereo matrix with smooth blend
@@ -240,8 +246,6 @@ public class WFMStereoDemodulator extends Demodulator {
         }
 
         // Step 7: De-emphasis
-        MemorySegment leftDeemph = allocateRealBuffer(numSamples);
-        MemorySegment rightDeemph = allocateRealBuffer(numSamples);
         LiquidDsp.iirfilt_rrrf_execute_block(deemphFilterL, leftBuffer, numSamples, leftDeemph);
         LiquidDsp.iirfilt_rrrf_execute_block(deemphFilterR, rightBuffer, numSamples, rightDeemph);
 

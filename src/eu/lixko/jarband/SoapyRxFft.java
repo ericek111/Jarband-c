@@ -277,25 +277,33 @@ public class SoapyRxFft extends JFrame {
 					SoapySDRConverterFunction.invokeLongs(convFunction, inSamples.address() + inSamplesOffset, fftGen.fft_in.address() + fftInPos * Float.BYTES * 2, shouldCopySamples, 1.0);
 
 					// Also copy to VFO buffer for demodulation
+					// Process ALL samples - use separate loop to handle buffer wraparound
 					if (vfoManager.getVFOCount() > 0) {
-						int samplesToCopy = (int) Math.min(shouldCopySamples, vfoBufferSize - vfoBufferPos);
-						if (samplesToCopy > 0) {
-							// Convert and copy to VFO buffer
-							SoapySDRConverterFunction.invokeLongs(convFunction,
-									inSamples.address() + inSamplesOffset,
-									vfoBuffer.address() + (long) vfoBufferPos * Float.BYTES * 2,
-									samplesToCopy, 1.0);
-							vfoBufferPos += samplesToCopy;
-						}
+						long vfoSamplesLeft = shouldCopySamples;
+						long vfoInOffset = inSamplesOffset;
 
-						// Process VFO buffer when full
-						if (vfoBufferPos >= vfoBufferSize) {
-							// Process all VFOs and mix audio
-							float[] audioSamples = vfoManager.processAll(vfoBuffer, vfoBufferPos);
-							if (audioSamples != null && audioSamples.length > 0) {
-								audioOutput.write(audioSamples);
+						while (vfoSamplesLeft > 0) {
+							int samplesToCopy = (int) Math.min(vfoSamplesLeft, vfoBufferSize - vfoBufferPos);
+							if (samplesToCopy > 0) {
+								// Convert and copy to VFO buffer
+								SoapySDRConverterFunction.invokeLongs(convFunction,
+										inSamples.address() + vfoInOffset,
+										vfoBuffer.address() + (long) vfoBufferPos * Float.BYTES * 2,
+										samplesToCopy, 1.0);
+								vfoBufferPos += samplesToCopy;
+								vfoSamplesLeft -= samplesToCopy;
+								vfoInOffset += (long) samplesToCopy * streamSampleSize;
 							}
-							vfoBufferPos = 0;
+
+							// Process VFO buffer when full
+							if (vfoBufferPos >= vfoBufferSize) {
+								// Process all VFOs and mix audio
+								float[] audioSamples = vfoManager.processAll(vfoBuffer, vfoBufferPos);
+								if (audioSamples != null && audioSamples.length > 0) {
+									audioOutput.write(audioSamples);
+								}
+								vfoBufferPos = 0;
+							}
 						}
 					}
 

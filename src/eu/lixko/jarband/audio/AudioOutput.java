@@ -4,6 +4,7 @@ import javax.sound.sampled.*;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 
 /**
  * Audio output using Java's native sound API (javax.sound.sampled).
@@ -79,14 +80,23 @@ public class AudioOutput implements AutoCloseable {
                 false // little-endian
         );
 
-        // Get a source data line
-        DataLine.Info info = new DataLine.Info(SourceDataLine.class, audioFormat);
+        // Find the default playback device
+        Mixer.Info playbackDev = Stream.of(AudioSystem.getMixerInfo())
+                .filter(mixer -> mixer.getName().endsWith("[default]"))
+                .findFirst()
+                .orElse(null);
 
-        if (!AudioSystem.isLineSupported(info)) {
-            throw new LineUnavailableException("Audio format not supported: " + audioFormat);
+        // Get a source data line from the default device
+        if (playbackDev != null) {
+            audioLine = AudioSystem.getSourceDataLine(audioFormat, playbackDev);
+        } else {
+            // Fallback to system default
+            DataLine.Info info = new DataLine.Info(SourceDataLine.class, audioFormat);
+            if (!AudioSystem.isLineSupported(info)) {
+                throw new LineUnavailableException("Audio format not supported: " + audioFormat);
+            }
+            audioLine = (SourceDataLine) AudioSystem.getLine(info);
         }
-
-        audioLine = (SourceDataLine) AudioSystem.getLine(info);
 
         // Open with buffer size
         int bufferBytes = bufferSizeFrames * channels * (bitsPerSample / 8) * 4;

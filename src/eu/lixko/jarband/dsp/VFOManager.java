@@ -201,30 +201,32 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
 
     /**
      * Process IQ samples through all VFOs and mix the audio.
+     * Always outputs stereo interleaved audio for consistent AudioOutput interface.
      *
      * @param iqSamples input IQ samples
      * @param numSamples number of complex samples
-     * @return mixed audio (stereo interleaved if any VFO is stereo)
+     * @return mixed stereo audio (interleaved L/R samples)
      */
     public float[] processAll(MemorySegment iqSamples, int numSamples) {
         if (vfos.isEmpty()) {
             return new float[0];
         }
 
-        // Collect audio from all VFOs
+        // Collect audio from all VFOs, tracking which are stereo
         List<float[]> audioBuffers = new ArrayList<>();
-        boolean hasStereo = false;
-        int maxLength = 0;
+        List<Boolean> stereoFlags = new ArrayList<>();
+        int maxMonoLength = 0; // Track max length as if all were mono
 
         for (VFO vfo : vfos) {
             if (vfo.isEnabled() && !vfo.isMuted()) {
                 float[] audio = vfo.process(iqSamples, numSamples);
                 if (audio != null && audio.length > 0) {
+                    boolean isStereo = vfo.getDemodulator().isStereo();
                     audioBuffers.add(audio);
-                    maxLength = Math.max(maxLength, audio.length);
-                    if (vfo.getDemodulator().isStereo()) {
-                        hasStereo = true;
-                    }
+                    stereoFlags.add(isStereo);
+                    // Calculate equivalent mono length
+                    int monoEquivalent = isStereo ? audio.length / 2 : audio.length;
+                    maxMonoLength = Math.max(maxMonoLength, monoEquivalent);
                 }
             }
         }
@@ -233,69 +235,42 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
             return new float[0];
         }
 
-        // Mix all audio
-        float[] mixed;
-        if (hasStereo) {
-            mixed = mixStereo(audioBuffers, maxLength);
-        } else {
-            mixed = mixMono(audioBuffers, maxLength);
+        // Always output stereo
+        return mixToStereo(audioBuffers, stereoFlags, maxMonoLength);
+    }
+
+    /**
+     * Mix all audio buffers to stereo output.
+     * Mono sources are duplicated to both channels.
+     */
+    private float[] mixToStereo(List<float[]> buffers, List<Boolean> stereoFlags, int maxMonoLength) {
+        int stereoLength = maxMonoLength * 2;
+        float[] mixed = new float[stereoLength];
+        float scale = 1.0f / Math.max(1, buffers.size());
+
+        for (int b = 0; b < buffers.size(); b++) {
+            float[] buffer = buffers.get(b);
+            boolean isStereo = stereoFlags.get(b);
+
+            if (isStereo) {
+                // Already stereo interleaved
+                for (int i = 0; i < buffer.length && i < stereoLength; i++) {
+                    mixed[i] += buffer[i] * scale;
+                }
+            } else {
+                // Mono - duplicate to both channels
+                for (int i = 0; i < buffer.length && i * 2 + 1 < stereoLength; i++) {
+                    float sample = buffer[i] * scale;
+                    mixed[i * 2] += sample;
+                    mixed[i * 2 + 1] += sample;
+                }
+            }
         }
 
         // Apply master gain
         if (masterGain != 1.0f) {
             for (int i = 0; i < mixed.length; i++) {
                 mixed[i] *= masterGain;
-            }
-        }
-
-        return mixed;
-    }
-
-    /**
-     * Mix mono audio buffers.
-     */
-    private float[] mixMono(List<float[]> buffers, int length) {
-        float[] mixed = new float[length];
-        float scale = 1.0f / Math.max(1, buffers.size());
-
-        for (float[] buffer : buffers) {
-            for (int i = 0; i < buffer.length && i < length; i++) {
-                mixed[i] += buffer[i] * scale;
-            }
-        }
-
-        return mixed;
-    }
-
-    /**
-     * Mix audio buffers, converting mono to stereo as needed.
-     */
-    private float[] mixStereo(List<float[]> buffers, int maxLength) {
-        // Ensure even length for stereo
-        int stereoLength = (maxLength / 2) * 2;
-        if (stereoLength < 2) stereoLength = 2;
-
-        float[] mixed = new float[stereoLength];
-        float scale = 1.0f / Math.max(1, buffers.size());
-
-        for (float[] buffer : buffers) {
-            // Check if this buffer is mono or stereo
-            // Mono buffers have half the expected stereo length
-            boolean isStereo = buffer.length >= stereoLength / 2 * 2;
-
-            if (isStereo) {
-                // Already stereo
-                for (int i = 0; i < buffer.length && i < stereoLength; i++) {
-                    mixed[i] += buffer[i] * scale;
-                }
-            } else {
-                // Convert mono to stereo (duplicate to both channels)
-                int monoLen = Math.min(buffer.length, stereoLength / 2);
-                for (int i = 0; i < monoLen; i++) {
-                    float sample = buffer[i] * scale;
-                    mixed[i * 2] += sample;
-                    mixed[i * 2 + 1] += sample;
-                }
             }
         }
 
