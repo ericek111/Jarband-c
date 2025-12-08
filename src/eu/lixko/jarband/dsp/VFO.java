@@ -84,6 +84,9 @@ public class VFO implements AutoCloseable {
     /** Buffer for frequency-translated samples */
     private MemorySegment translatedBuffer;
 
+    /** Buffer for filtered samples (after channel filter) */
+    private MemorySegment filteredBuffer;
+
     /** Buffer for decimated samples */
     private MemorySegment decimatedBuffer;
 
@@ -196,6 +199,7 @@ public class VFO implements AutoCloseable {
         // Allocate buffers
         bufferSize = 8192;
         translatedBuffer = allocateComplexBuffer(bufferSize);
+        filteredBuffer = allocateComplexBuffer(bufferSize);
 
         if (decimator != null) {
             int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
@@ -234,6 +238,7 @@ public class VFO implements AutoCloseable {
             if (numSamples > bufferSize) {
                 bufferSize = numSamples;
                 translatedBuffer = allocateComplexBuffer(bufferSize);
+                filteredBuffer = allocateComplexBuffer(bufferSize);
 
                 if (decimator != null) {
                     int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
@@ -245,20 +250,19 @@ public class VFO implements AutoCloseable {
             LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples, translatedBuffer, numSamples);
 
             // Step 2: Channel filter
-            MemorySegment filtered = allocateComplexBuffer(numSamples);
-            LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filtered);
+            LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filteredBuffer);
 
             // Step 3: Decimation (if applicable)
             MemorySegment demodInput;
             int demodInputSamples;
 
             if (decimator != null) {
-                LiquidDsp.msresamp_crcf_execute(decimator, filtered, numSamples,
+                LiquidDsp.msresamp_crcf_execute(decimator, filteredBuffer, numSamples,
                         decimatedBuffer, numDecimatedSamples);
                 demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
                 demodInput = decimatedBuffer;
             } else {
-                demodInput = filtered;
+                demodInput = filteredBuffer;
                 demodInputSamples = numSamples;
             }
 
