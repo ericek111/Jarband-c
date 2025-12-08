@@ -140,8 +140,15 @@ public class AudioOutput implements AutoCloseable {
             return;
         }
 
+        // Ensure frame alignment: for stereo (2 channels), we need an even number of samples
+        int frameSize = channels; // samples per frame
+        int alignedLength = (samples.length / frameSize) * frameSize;
+        if (alignedLength == 0) {
+            return; // Not enough samples for even one frame
+        }
+
         // Convert float samples to 16-bit PCM bytes
-        byte[] bytes = floatToPCM16(samples);
+        byte[] bytes = floatToPCM16(samples, alignedLength);
 
         // Queue for playback (drop if queue is full to avoid latency buildup)
         audioQueue.offer(bytes);
@@ -170,13 +177,16 @@ public class AudioOutput implements AutoCloseable {
 
     /**
      * Convert float samples to 16-bit PCM bytes.
+     *
+     * @param samples the float samples to convert
+     * @param length the number of samples to convert (must be frame-aligned)
      */
-    private byte[] floatToPCM16(float[] samples) {
-        byte[] bytes = new byte[samples.length * 2];
+    private byte[] floatToPCM16(float[] samples, int length) {
+        byte[] bytes = new byte[length * 2];
 
         float effectiveVolume = muted ? 0.0f : volume;
 
-        for (int i = 0; i < samples.length; i++) {
+        for (int i = 0; i < length; i++) {
             // Clamp and scale to 16-bit range
             float sample = samples[i] * effectiveVolume;
             sample = Math.clamp(sample, -1.0f, 1.0f);
