@@ -34,6 +34,10 @@ public class LiquidDsp {
 	public static final int LIQUID_FIRFILT_RFEXP = 13;
 	public static final int LIQUID_FIRFILT_RFSECH = 14;
 	public static final int LIQUID_FIRFILT_RFARCSECH = 15;
+	
+	public static final int LIQUID_AMPMODEM_DSB = 0;
+	public static final int LIQUID_AMPMODEM_USB = 1;
+	public static final int LIQUID_AMPMODEM_LSB = 2;
 
 	public static final int LIQUID_ANALYZER = 0;
 	public static final int LIQUID_SYNTHESIZER = 1;
@@ -547,6 +551,15 @@ public class LiquidDsp {
     public static float agc_crcf_get_gain(MemorySegment q) {
         return (float) NativeUtils.call(agc_crcf_get_gain, q);
     }
+    
+    private static ApiMethod agc_crcf_get_rssi = new ApiMethod("agc_crcf_get_rssi", FunctionDescriptor.of(
+        ValueLayout.JAVA_FLOAT,
+        ValueLayout.ADDRESS
+    ));
+    public static float agc_crcf_get_rssi(MemorySegment q) {
+        return (float) NativeUtils.call(agc_crcf_get_rssi, q);
+    }
+    
 
     // ========== AGC (agc_rrrf) - Real AGC ==========
 
