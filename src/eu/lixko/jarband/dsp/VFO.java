@@ -5,6 +5,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 import eu.lixko.jarband.fft.LiquidDsp;
 
@@ -96,7 +97,10 @@ public class VFO implements AutoCloseable {
     private float decimationRatio;
 
     /** Whether the VFO has been initialized */
-    private boolean initialized = false;
+    private volatile boolean initialized = false;
+
+    /** Lock for thread-safe access to DSP objects */
+    private final ReentrantLock processLock = new ReentrantLock();
 
     /** Listener for VFO changes */
     private VFOChangeListener changeListener;
@@ -136,8 +140,21 @@ public class VFO implements AutoCloseable {
 
     /**
      * Initialize the VFO processing chain.
+     * Thread-safe: acquires lock to prevent concurrent access during reinitialization.
      */
     public void initialize() {
+        processLock.lock();
+        try {
+            initializeInternal();
+        } finally {
+            processLock.unlock();
+        }
+    }
+
+    /**
+     * Internal initialization - must be called with lock held.
+     */
+    private void initializeInternal() {
         cleanup();
 
         // Calculate decimation to reduce CPU load
@@ -190,63 +207,73 @@ public class VFO implements AutoCloseable {
 
     /**
      * Process IQ samples through this VFO.
+     * Thread-safe: uses lock to prevent concurrent access during reinitialization.
      *
      * @param iqSamples input IQ samples (interleaved I, Q floats)
      * @param numSamples number of complex samples
-     * @return demodulated audio samples, or null if muted/disabled
+     * @return demodulated audio samples, or null if muted/disabled/busy
      */
     public float[] process(MemorySegment iqSamples, int numSamples) {
-        if (!initialized) {
-            initialize();
-        }
-
         if (!enabled || muted) {
             return null;
         }
 
-        // Ensure buffers are large enough
-        if (numSamples > bufferSize) {
-            bufferSize = numSamples;
-            translatedBuffer = allocateComplexBuffer(bufferSize);
+        // Try to acquire lock - if busy (reinitializing), skip this frame
+        if (!processLock.tryLock()) {
+            return null;
+        }
+
+        try {
+            if (!initialized) {
+                initializeInternal();
+            }
+
+            // Ensure buffers are large enough
+            if (numSamples > bufferSize) {
+                bufferSize = numSamples;
+                translatedBuffer = allocateComplexBuffer(bufferSize);
+
+                if (decimator != null) {
+                    int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
+                    decimatedBuffer = allocateComplexBuffer(maxDecimatedSize);
+                }
+            }
+
+            // Step 1: Frequency translation (mix down to baseband)
+            LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples, translatedBuffer, numSamples);
+
+            // Step 2: Channel filter
+            MemorySegment filtered = allocateComplexBuffer(numSamples);
+            LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filtered);
+
+            // Step 3: Decimation (if applicable)
+            MemorySegment demodInput;
+            int demodInputSamples;
 
             if (decimator != null) {
-                int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
-                decimatedBuffer = allocateComplexBuffer(maxDecimatedSize);
+                LiquidDsp.msresamp_crcf_execute(decimator, filtered, numSamples,
+                        decimatedBuffer, numDecimatedSamples);
+                demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
+                demodInput = decimatedBuffer;
+            } else {
+                demodInput = filtered;
+                demodInputSamples = numSamples;
             }
-        }
 
-        // Step 1: Frequency translation (mix down to baseband)
-        LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples, translatedBuffer, numSamples);
+            // Step 4: Demodulate
+            float[] audio = demodulator.demodulate(demodInput, demodInputSamples);
 
-        // Step 2: Channel filter
-        MemorySegment filtered = allocateComplexBuffer(numSamples);
-        LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filtered);
-
-        // Step 3: Decimation (if applicable)
-        MemorySegment demodInput;
-        int demodInputSamples;
-
-        if (decimator != null) {
-            LiquidDsp.msresamp_crcf_execute(decimator, filtered, numSamples,
-                    decimatedBuffer, numDecimatedSamples);
-            demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
-            demodInput = decimatedBuffer;
-        } else {
-            demodInput = filtered;
-            demodInputSamples = numSamples;
-        }
-
-        // Step 4: Demodulate
-        float[] audio = demodulator.demodulate(demodInput, demodInputSamples);
-
-        // Step 5: Apply VFO gain
-        if (gain != 1.0f && audio != null) {
-            for (int i = 0; i < audio.length; i++) {
-                audio[i] *= gain;
+            // Step 5: Apply VFO gain
+            if (gain != 1.0f && audio != null) {
+                for (int i = 0; i < audio.length; i++) {
+                    audio[i] *= gain;
+                }
             }
-        }
 
-        return audio;
+            return audio;
+        } finally {
+            processLock.unlock();
+        }
     }
 
     /**
@@ -507,8 +534,13 @@ public class VFO implements AutoCloseable {
 
     @Override
     public void close() {
-        cleanup();
-        arena.close();
+        processLock.lock();
+        try {
+            cleanup();
+            arena.close();
+        } finally {
+            processLock.unlock();
+        }
     }
 
     @Override
