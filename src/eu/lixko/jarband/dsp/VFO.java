@@ -333,6 +333,7 @@ public class VFO implements AutoCloseable {
 
     /**
      * Set the filter bandwidth.
+     * Thread-safe: acquires lock before modifying state.
      */
     public void setBandwidth(int bandwidth) {
         int clampedBw = Math.clamp(bandwidth,
@@ -340,11 +341,16 @@ public class VFO implements AutoCloseable {
                 demodulatorType.getMaxBandwidth());
 
         if (this.bandwidth != clampedBw) {
-            this.bandwidth = clampedBw;
+            processLock.lock();
+            try {
+                this.bandwidth = clampedBw;
 
-            // Reinitialize to apply new bandwidth
-            if (initialized) {
-                initialize();
+                // Reinitialize to apply new bandwidth
+                if (initialized) {
+                    initializeInternal();
+                }
+            } finally {
+                processLock.unlock();
             }
 
             notifyChange();
@@ -357,14 +363,20 @@ public class VFO implements AutoCloseable {
 
     /**
      * Change the demodulator type.
+     * Thread-safe: acquires lock before modifying state.
      */
     public void setDemodulatorType(DemodulatorType type) {
         if (this.demodulatorType != type) {
-            this.demodulatorType = type;
-            this.bandwidth = type.getDefaultBandwidth();
+            processLock.lock();
+            try {
+                this.demodulatorType = type;
+                this.bandwidth = type.getDefaultBandwidth();
 
-            if (initialized) {
-                initialize();
+                if (initialized) {
+                    initializeInternal();
+                }
+            } finally {
+                processLock.unlock();
             }
 
             notifyChange();
@@ -437,11 +449,20 @@ public class VFO implements AutoCloseable {
         return inputSampleRate;
     }
 
+    /**
+     * Set the input sample rate.
+     * Thread-safe: acquires lock before modifying state.
+     */
     public void setInputSampleRate(double sampleRate) {
         if (this.inputSampleRate != sampleRate) {
-            this.inputSampleRate = sampleRate;
-            if (initialized) {
-                initialize();
+            processLock.lock();
+            try {
+                this.inputSampleRate = sampleRate;
+                if (initialized) {
+                    initializeInternal();
+                }
+            } finally {
+                processLock.unlock();
             }
         }
     }
