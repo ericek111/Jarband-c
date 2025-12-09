@@ -83,7 +83,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int firpfbch_crcf_synthesizer_execute(MemorySegment _q, MemorySegment _x, MemorySegment _y) {
-        return (int) NativeUtils.call(firpfbch_crcf_synthesizer_execute, _q, _x, _y);
+    	try {
+			return (int) firpfbch_crcf_synthesizer_execute.HANDLE.invokeExact(_q, _x, _y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     private static ApiMethod firpfbch_crcf_analyzer_execute = new ApiMethod("firpfbch_crcf_analyzer_execute", FunctionDescriptor.of(
@@ -93,7 +98,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int firpfbch_crcf_analyzer_execute(MemorySegment _q, MemorySegment _x, MemorySegment _y) {
-        return (int) NativeUtils.call(firpfbch_crcf_analyzer_execute, _q, _x, _y);
+    	try {
+			return (int) firpfbch_crcf_analyzer_execute.HANDLE.invokeExact(_q, _x, _y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
     
     private static ApiMethod firpfbch2_crcf_create = new ApiMethod("firpfbch2_crcf_create", FunctionDescriptor.of(
@@ -181,7 +191,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int firpfbch2_crcf_execute(MemorySegment _q, MemorySegment _x, MemorySegment _y) {
-        return (int) NativeUtils.call(firpfbch2_crcf_execute, _q, _x, _y);
+    	try {
+			return (int) firpfbch2_crcf_execute.HANDLE.invokeExact(_q, _x, _y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     // ========== FIR Filter (firfilt_crcf) - Complex input, complex output ==========
@@ -234,7 +249,12 @@ public class LiquidDsp {
      * @param y output sample (complex float, 2 floats)
      */
     public static int firfilt_crcf_execute(MemorySegment q, MemorySegment x, MemorySegment y) {
-        return (int) NativeUtils.call(firfilt_crcf_execute, q, x, y);
+    	try {
+			return (int) firfilt_crcf_execute.HANDLE.invokeExact(q, x, y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     private static ApiMethod firfilt_crcf_execute_block = new ApiMethod("firfilt_crcf_execute_block", FunctionDescriptor.of(
@@ -252,7 +272,12 @@ public class LiquidDsp {
      * @param y output samples (complex float array)
      */
     public static int firfilt_crcf_execute_block(MemorySegment q, MemorySegment x, int n, MemorySegment y) {
-        return (int) NativeUtils.call(firfilt_crcf_execute_block, q, x, n, y);
+    	try {
+			return (int) firfilt_crcf_execute_block.HANDLE.invokeExact(q, x, n, y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     private static ApiMethod firfilt_crcf_set_scale = new ApiMethod("firfilt_crcf_set_scale", FunctionDescriptor.of(
@@ -306,7 +331,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int firfilt_rrrf_execute_block(MemorySegment q, MemorySegment x, int n, MemorySegment y) {
-        return (int) NativeUtils.call(firfilt_rrrf_execute_block, q, x, n, y);
+    	try {
+			return (int) firfilt_rrrf_execute_block.HANDLE.invokeExact(q, x, n, y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     // ========== IIR Filter (iirfilt_rrrf) - Real input, real output ==========
@@ -349,7 +379,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int iirfilt_rrrf_execute_block(MemorySegment q, MemorySegment x, int n, MemorySegment y) {
-        return (int) NativeUtils.call(iirfilt_rrrf_execute_block, q, x, n, y);
+    	try {
+			return (int) iirfilt_rrrf_execute_block.HANDLE.invokeExact(q, x, n, y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     // ========== Arbitrary Resampler (msresamp_crcf) - Complex ==========
@@ -401,7 +436,12 @@ public class LiquidDsp {
      * @param ny pointer to unsigned int to receive number of output samples
      */
     public static int msresamp_crcf_execute(MemorySegment q, MemorySegment x, int nx, MemorySegment y, MemorySegment ny) {
-        return (int) NativeUtils.call(msresamp_crcf_execute, q, x, nx, y, ny);
+    	try {
+			return (int) msresamp_crcf_execute.HANDLE.invokeExact(q, x, nx, y, ny);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     private static ApiMethod msresamp_crcf_get_delay = new ApiMethod("msresamp_crcf_get_delay", FunctionDescriptor.of(
@@ -448,7 +488,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int msresamp_rrrf_execute(MemorySegment q, MemorySegment x, int nx, MemorySegment y, MemorySegment ny) {
-        return (int) NativeUtils.call(msresamp_rrrf_execute, q, x, nx, y, ny);
+    	try {
+			return (int) msresamp_rrrf_execute.HANDLE.invokeExact(q, x, nx, y, ny);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     // ========== FM Demodulator (freqdem) ==========
@@ -496,7 +541,13 @@ public class LiquidDsp {
      * @param m output real samples
      */
     public static int freqdem_demodulate_block(MemorySegment q, MemorySegment r, int n, MemorySegment m) {
-        return (int) NativeUtils.call(freqdem_demodulate_block, q, r, n, m);
+    	try {
+			return (int) freqdem_demodulate_block.HANDLE.invokeExact(q, r, n, m);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
+        // return (int) NativeUtils.call(freqdem_demodulate_block, q, r, n, m);
     }
 
     // ========== AGC (agc_crcf) - Automatic Gain Control ==========
@@ -541,7 +592,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int agc_crcf_execute_block(MemorySegment q, MemorySegment x, int n, MemorySegment y) {
-        return (int) NativeUtils.call(agc_crcf_execute_block, q, x, n, y);
+    	try {
+			return (int) agc_crcf_execute_block.HANDLE.invokeExact(q, x, n, y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     private static ApiMethod agc_crcf_get_gain = new ApiMethod("agc_crcf_get_gain", FunctionDescriptor.of(
@@ -595,7 +651,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int agc_rrrf_execute_block(MemorySegment q, MemorySegment x, int n, MemorySegment y) {
-        return (int) NativeUtils.call(agc_rrrf_execute_block, q, x, n, y);
+    	try {
+			return (int) agc_rrrf_execute_block.HANDLE.invokeExact(q, x, n, y);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     // ========== Hilbert Transform (firhilbf) ==========
@@ -728,7 +789,12 @@ public class LiquidDsp {
      * @param n number of samples
      */
     public static int nco_crcf_mix_block_down(MemorySegment q, MemorySegment x, MemorySegment y, int n) {
-        return (int) NativeUtils.call(nco_crcf_mix_block_down, q, x, y, n);
+    	try {
+			return (int) nco_crcf_mix_block_down.HANDLE.invokeExact(q, x, y, n);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     private static ApiMethod nco_crcf_mix_block_up = new ApiMethod("nco_crcf_mix_block_up", FunctionDescriptor.of(
@@ -739,7 +805,12 @@ public class LiquidDsp {
         ValueLayout.JAVA_INT
     ));
     public static int nco_crcf_mix_block_up(MemorySegment q, MemorySegment x, MemorySegment y, int n) {
-        return (int) NativeUtils.call(nco_crcf_mix_block_up, q, x, y, n);
+    	try {
+			return (int) nco_crcf_mix_block_up.HANDLE.invokeExact(q, x, y, n);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
 
     // ========== Amplitude Demodulator (ampmodem) ==========
@@ -784,44 +855,12 @@ public class LiquidDsp {
         ValueLayout.ADDRESS
     ));
     public static int ampmodem_demodulate_block(MemorySegment q, MemorySegment r, int n, MemorySegment m) {
-        return (int) NativeUtils.call(ampmodem_demodulate_block, q, r, n, m);
+    	try {
+			return (int) ampmodem_demodulate_block.HANDLE.invokeExact(q, r, n, m);
+		} catch (Throwable e) {
+			e.printStackTrace();
+			return -1;
+		}
     }
-
-    // ========== Utility: Complex number helper ==========
-
-    /**
-     * Helper class for complex float values (compatible with liquid-dsp complex types).
-     */
-    public static class ComplexFloat {
-        public final MemorySegment data;
-        private final Arena arena;
-
-        public ComplexFloat(Arena arena) {
-            this.arena = arena;
-            this.data = arena.allocate(Float.BYTES * 2);
-        }
-
-        public ComplexFloat(Arena arena, float real, float imag) {
-            this(arena);
-            set(real, imag);
-        }
-
-        public void set(float real, float imag) {
-            data.setAtIndex(ValueLayout.JAVA_FLOAT, 0, real);
-            data.setAtIndex(ValueLayout.JAVA_FLOAT, 1, imag);
-        }
-
-        public float real() {
-            return data.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
-        }
-
-        public float imag() {
-            return data.getAtIndex(ValueLayout.JAVA_FLOAT, 1);
-        }
-
-        public float magnitude() {
-            float r = real(), i = imag();
-            return (float) Math.sqrt(r * r + i * i);
-        }
-    }
+    
 }
