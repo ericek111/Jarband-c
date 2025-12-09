@@ -269,6 +269,7 @@ public abstract class Demodulator implements AutoCloseable {
             case LSB -> new SSBDemodulator(inputSampleRate, outputSampleRate, false);
             case NFM -> new NFMDemodulator(inputSampleRate, outputSampleRate);
             case WFM -> new WFMStereoDemodulator(inputSampleRate, outputSampleRate);
+            case VOR -> new VORDemodulator(inputSampleRate, outputSampleRate);
         };
     }
 

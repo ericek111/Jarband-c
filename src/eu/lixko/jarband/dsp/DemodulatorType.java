@@ -17,7 +17,10 @@ public enum DemodulatorType {
     NFM("NFM", 12500, 10000, 5000, 25000),
 
     /** Wideband FM - broadcast stereo */
-    WFM("WFM Stereo", 200000, 150000, 100000, 250000);
+    WFM("WFM Stereo", 200000, 150000, 100000, 250000),
+
+    /** VOR - VHF Omnidirectional Range navigation beacon */
+    VOR("VOR", 25000, 20000, 15000, 30000);
 
     private final String displayName;
     private final int defaultBandwidth;
@@ -65,7 +68,7 @@ public enum DemodulatorType {
      * Returns true if this is an FM mode.
      */
     public boolean isFM() {
-        return this == NFM || this == WFM;
+        return this == NFM || this == WFM || this == VOR;
     }
 
     /**

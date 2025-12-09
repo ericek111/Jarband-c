@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.gui.VORDisplayPanel;
 
 /**
  * Virtual Frequency Oscillator (VFO) - represents a tunable receiver channel.
@@ -108,6 +109,9 @@ public class VFO implements AutoCloseable {
     /** Listener for VFO changes */
     private VFOChangeListener changeListener;
 
+    /** VOR display panel (only when demodulator is VOR) */
+    private VORDisplayPanel vorDisplayPanel;
+
     /** Predefined colors for VFOs */
     private static final Color[] VFO_COLORS = {
         new Color(255, 100, 100, 180),  // Red
@@ -205,6 +209,17 @@ public class VFO implements AutoCloseable {
             int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
             decimatedBuffer = allocateComplexBuffer(maxDecimatedSize);
             numDecimatedSamples = arena.allocate(ValueLayout.JAVA_INT);
+        }
+
+        // Create VOR display if needed
+        if (demodulatorType == DemodulatorType.VOR && vorDisplayPanel == null
+                && demodulator instanceof VORDemodulator vorDemod) {
+            vorDisplayPanel = VORDisplayPanel.showForDemodulator(vorDemod);
+            vorDisplayPanel.setTitle("VOR Display - " + name);
+        } else if (demodulatorType == DemodulatorType.VOR && vorDisplayPanel != null
+                && demodulator instanceof VORDemodulator vorDemod) {
+            // Update existing panel with new demodulator
+            vorDisplayPanel.setDemodulator(vorDemod);
         }
 
         initialized = true;
@@ -371,6 +386,12 @@ public class VFO implements AutoCloseable {
      */
     public void setDemodulatorType(DemodulatorType type) {
         if (this.demodulatorType != type) {
+            // Close existing VOR display if switching away from VOR
+            if (this.demodulatorType == DemodulatorType.VOR && vorDisplayPanel != null) {
+                vorDisplayPanel.dispose();
+                vorDisplayPanel = null;
+            }
+
             processLock.lock();
             try {
                 this.demodulatorType = type;
@@ -378,6 +399,12 @@ public class VFO implements AutoCloseable {
 
                 if (initialized) {
                     initializeInternal();
+                }
+
+                // Open VOR display if switching to VOR mode
+                if (type == DemodulatorType.VOR && demodulator instanceof VORDemodulator vorDemod) {
+                    vorDisplayPanel = VORDisplayPanel.showForDemodulator(vorDemod);
+                    vorDisplayPanel.setTitle("VOR Display - " + name);
                 }
             } finally {
                 processLock.unlock();
@@ -389,6 +416,35 @@ public class VFO implements AutoCloseable {
 
     public Demodulator getDemodulator() {
         return demodulator;
+    }
+
+    /**
+     * Get the VOR display panel (if this VFO is in VOR mode).
+     * @return the VOR display panel, or null if not in VOR mode
+     */
+    public VORDisplayPanel getVORDisplayPanel() {
+        return vorDisplayPanel;
+    }
+
+    /**
+     * Show the VOR display panel (if this VFO is in VOR mode).
+     * Creates a new panel if one doesn't exist.
+     */
+    public void showVORDisplay() {
+        if (demodulatorType == DemodulatorType.VOR) {
+            processLock.lock();
+            try {
+                if (vorDisplayPanel == null && demodulator instanceof VORDemodulator vorDemod) {
+                    vorDisplayPanel = VORDisplayPanel.showForDemodulator(vorDemod);
+                    vorDisplayPanel.setTitle("VOR Display - " + name);
+                } else if (vorDisplayPanel != null) {
+                    vorDisplayPanel.setVisible(true);
+                    vorDisplayPanel.toFront();
+                }
+            } finally {
+                processLock.unlock();
+            }
+        }
     }
 
     /**
@@ -569,6 +625,10 @@ public class VFO implements AutoCloseable {
         if (demodulator != null) {
             demodulator.close();
             demodulator = null;
+        }
+        if (vorDisplayPanel != null) {
+            vorDisplayPanel.dispose();
+            vorDisplayPanel = null;
         }
         initialized = false;
     }
