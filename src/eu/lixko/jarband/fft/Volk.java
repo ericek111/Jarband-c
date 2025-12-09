@@ -65,6 +65,24 @@ public class Volk {
     	NativeUtils.call(volk_32fc_s32fc_x2_rotator2_32fc, outVector, inVector, phase_inc, phase, num_points);
     }
     
+	public static ApiMethod volk_32fc_magnitude_squared_32f = new ApiMethod(1, "volk_32fc_magnitude_squared_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    public static void volk_32fc_magnitude_squared_32f(MemorySegment magnitudeVector, MemorySegment complexVector, int num_points) {
+    	NativeUtils.call(volk_32fc_magnitude_squared_32f, magnitudeVector, complexVector, num_points);
+    }
+    
+	public static ApiMethod volk_32fc_magnitude_32f = new ApiMethod(1, "volk_32fc_magnitude_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    public static void volk_32fc_magnitude_32f(MemorySegment magnitudeVector, MemorySegment complexVector, int num_points) {
+    	NativeUtils.call(volk_32fc_magnitude_32f, magnitudeVector, complexVector, num_points);
+    }
+    
 	/**
 	VOLK's lv_32fc_t type should be, according to LuaRadio, binary compatible with this (which would imply that its typedef origin `std::complex<float>`, is also this):
 	
