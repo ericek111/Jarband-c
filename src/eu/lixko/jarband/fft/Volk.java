@@ -82,7 +82,72 @@ public class Volk {
     public static void volk_32fc_magnitude_32f(MemorySegment magnitudeVector, MemorySegment complexVector, int num_points) {
     	NativeUtils.call(volk_32fc_magnitude_32f, magnitudeVector, complexVector, num_points);
     }
-    
+
+    // ========== Additional SIMD operations for signal processing ==========
+
+    // Sum all floats in a vector (accumulator)
+    public static ApiMethod volk_32f_accumulator_s32f = new ApiMethod(1, "volk_32f_accumulator_s32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,  // result (pointer to float)
+        ValueLayout.ADDRESS,  // input vector
+        ValueLayout.JAVA_INT  // num_points
+    ));
+    public static void volk_32f_accumulator_s32f(MemorySegment result, MemorySegment inputVector, int num_points) {
+        NativeUtils.call(volk_32f_accumulator_s32f, result, inputVector, num_points);
+    }
+
+    // Add scalar to all elements: out[i] = in[i] + scalar
+    public static ApiMethod volk_32f_s32f_add_32f = new ApiMethod(1, "volk_32f_s32f_add_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,  // output vector
+        ValueLayout.ADDRESS,  // input vector
+        ValueLayout.JAVA_FLOAT, // scalar
+        ValueLayout.JAVA_INT  // num_points
+    ));
+    public static void volk_32f_s32f_add_32f(MemorySegment outVector, MemorySegment inVector, float scalar, int num_points) {
+        NativeUtils.call(volk_32f_s32f_add_32f, outVector, inVector, scalar, num_points);
+    }
+
+    // Multiply scalar to all elements: out[i] = in[i] * scalar
+    public static ApiMethod volk_32f_s32f_multiply_32f = new ApiMethod(1, "volk_32f_s32f_multiply_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,  // output vector
+        ValueLayout.ADDRESS,  // input vector
+        ValueLayout.JAVA_FLOAT, // scalar
+        ValueLayout.JAVA_INT  // num_points
+    ));
+    public static void volk_32f_s32f_multiply_32f(MemorySegment outVector, MemorySegment inVector, float scalar, int num_points) {
+        NativeUtils.call(volk_32f_s32f_multiply_32f, outVector, inVector, scalar, num_points);
+    }
+
+    // Interleave two real vectors into complex: out[i] = real[i] + j*imag[i]
+    public static ApiMethod volk_32f_x2_interleave_32fc = new ApiMethod(1, "volk_32f_x2_interleave_32fc", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,  // output complex vector
+        ValueLayout.ADDRESS,  // real input vector
+        ValueLayout.ADDRESS,  // imag input vector
+        ValueLayout.JAVA_INT  // num_points
+    ));
+    public static void volk_32f_x2_interleave_32fc(MemorySegment complexVector, MemorySegment realVector, MemorySegment imagVector, int num_points) {
+        NativeUtils.call(volk_32f_x2_interleave_32fc, complexVector, realVector, imagVector, num_points);
+    }
+
+    // Dot product of two float vectors
+    public static ApiMethod volk_32f_x2_dot_prod_32f = new ApiMethod(1, "volk_32f_x2_dot_prod_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,  // result (pointer to float)
+        ValueLayout.ADDRESS,  // input vector a
+        ValueLayout.ADDRESS,  // input vector b
+        ValueLayout.JAVA_INT  // num_points
+    ));
+    public static void volk_32f_x2_dot_prod_32f(MemorySegment result, MemorySegment aVector, MemorySegment bVector, int num_points) {
+        NativeUtils.call(volk_32f_x2_dot_prod_32f, result, aVector, bVector, num_points);
+    }
+
+    // Sum of squares (for RMS calculation)
+    public static ApiMethod volk_32f_x2_s32f_interleave_16ic = new ApiMethod(1, "volk_32f_x2_s32f_interleave_16ic", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_FLOAT,
+        ValueLayout.JAVA_INT
+    ));
+
 	/**
 	VOLK's lv_32fc_t type should be, according to LuaRadio, binary compatible with this (which would imply that its typedef origin `std::complex<float>`, is also this):
 	

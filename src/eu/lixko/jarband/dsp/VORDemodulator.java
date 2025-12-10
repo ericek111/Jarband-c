@@ -69,6 +69,11 @@ public class VORDemodulator extends Demodulator {
     private MemorySegment ncoPhase;            // Current phase (complex)
     private MemorySegment ncoPhaseInc;         // Phase increment (complex)
 
+    // SIMD helper buffers
+    private MemorySegment zerosBuffer;         // Buffer of zeros for real→complex conversion
+    private MemorySegment magSquaredBuffer;    // For signal level calculation
+    private MemorySegment scalarResult;        // Single float for accumulator results
+
     // Processing parameters
     private int bufferSize;
     private float resampleRatio;
@@ -253,6 +258,15 @@ public class VORDemodulator extends Demodulator {
         refDemodBuffer = allocateRealBuffer(bufferSize);
         audioBuffer = allocateRealBuffer(bufferSize);
 
+        // SIMD helper buffers
+        zerosBuffer = allocateRealBuffer(bufferSize);
+        // Zero-fill the zeros buffer
+        for (int i = 0; i < bufferSize; i++) {
+            zerosBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, 0.0f);
+        }
+        magSquaredBuffer = allocateRealBuffer(bufferSize);
+        scalarResult = allocateRealBuffer(1);
+
         maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
         resampledBuffer = allocateRealBuffer(maxResampledSize);
         numOutputSamples = allocateUInt();
@@ -311,12 +325,8 @@ public class VORDemodulator extends Demodulator {
 
         // Step 4: Extract 9960 Hz subcarrier using bandpass
         // First, we need to shift the spectrum: mix envelope with 9960 Hz to bring subcarrier to baseband
-        // Convert envelope to complex for mixing
-        for (int i = 0; i < numSamples; i++) {
-            float sample = envelopeBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            refComplexBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2, sample);
-            refComplexBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1, 0.0f);
-        }
+        // Convert envelope to complex using SIMD interleave (real + j*0)
+        Volk.volk_32f_x2_interleave_32fc(refComplexBuffer, envelopeBuffer, zerosBuffer, numSamples);
 
         // Mix with 9960 Hz using SIMD rotator
         Volk.volk_32fc_s32fc_x2_rotator2_32fc(refMixedBuffer, refComplexBuffer, ncoPhaseInc, ncoPhase, numSamples);
@@ -356,21 +366,16 @@ public class VORDemodulator extends Demodulator {
     }
 
     /**
-     * Remove DC component from signal (in-place).
+     * Remove DC component from signal (in-place) using SIMD.
      */
     private void removeDC(MemorySegment samples, int numSamples) {
-        // Calculate mean
-        float sum = 0;
-        for (int i = 0; i < numSamples; i++) {
-            sum += samples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-        }
+        // Calculate sum using SIMD accumulator
+        Volk.volk_32f_accumulator_s32f(scalarResult, samples, numSamples);
+        float sum = scalarResult.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
         float mean = sum / numSamples;
 
-        // Subtract mean
-        for (int i = 0; i < numSamples; i++) {
-            float val = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            samples.setAtIndex(ValueLayout.JAVA_FLOAT, i, val - mean);
-        }
+        // Subtract mean using SIMD (add negative value, in-place)
+        Volk.volk_32f_s32f_add_32f(samples, samples, -mean, numSamples);
     }
 
     /**
@@ -406,16 +411,17 @@ public class VORDemodulator extends Demodulator {
     }
 
     /**
-     * Update signal level using SIMD magnitude squared.
+     * Update signal level using SIMD magnitude squared and accumulator.
      */
     private void updateSignalLevel(MemorySegment samples, int numSamples) {
-        // Use a simple RMS calculation
-        double sumSquares = 0.0;
-        for (int i = 0; i < numSamples; i++) {
-            float real = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            float imag = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1);
-            sumSquares += real * real + imag * imag;
-        }
+        // Compute magnitude squared using SIMD
+        Volk.volk_32fc_magnitude_squared_32f(magSquaredBuffer, samples, numSamples);
+
+        // Sum all magnitude squared values using SIMD
+        Volk.volk_32f_accumulator_s32f(scalarResult, magSquaredBuffer, numSamples);
+        float sumSquares = scalarResult.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
+
+        // RMS = sqrt(sum_squares / N)
         double rms = Math.sqrt(sumSquares / numSamples);
         float levelDb = (float) (20.0 * Math.log10(rms + 1e-10));
 
