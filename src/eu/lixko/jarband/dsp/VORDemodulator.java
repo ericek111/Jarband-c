@@ -7,81 +7,83 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.fft.Volk;
 
 /**
  * VOR (VHF Omnidirectional Range) demodulator for navigation beacons.
  *
- * VOR Signal Structure:
+ * VOR Signal Structure (CVOR - Conventional VOR):
  * - Frequency range: 108.0-117.95 MHz
- * - Reference signal: 30 Hz AM modulated on a 9960 Hz subcarrier (FM modulated with ±480 Hz deviation)
- * - Variable signal: 30 Hz FM modulated directly on carrier (±480 Hz deviation)
- * - Station identification: 1020 Hz Morse code tone (AM)
+ * - Carrier: AM modulated with composite audio
+ * - Composite contains:
+ *   - 30 Hz "variable" signal (from rotating antenna pattern)
+ *   - 9960 Hz subcarrier, FM modulated ±480 Hz with 30 Hz "reference"
+ *   - 1020 Hz station identification tone (Morse code)
  *
  * The phase difference between the reference and variable 30 Hz signals
  * indicates the magnetic bearing FROM the station (radial).
  *
  * Processing chain:
- * 1. FM demodulate the carrier to get composite baseband
+ * 1. AM demodulate (envelope detection) using SIMD magnitude
  * 2. Extract 30 Hz variable signal (low-pass filter)
- * 3. Bandpass around 9960 Hz to isolate reference subcarrier
- * 4. FM demodulate the 9960 Hz subcarrier to get 30 Hz reference
- * 5. Calculate phase difference between variable and reference
+ * 3. Mix 9960 Hz subcarrier to baseband using SIMD rotator
+ * 4. FM demodulate the baseband subcarrier to get 30 Hz reference
+ * 5. Goertzel algorithm for efficient 30 Hz phase detection
  */
 public class VORDemodulator extends Demodulator {
 
     // VOR signal constants
-    private static final float VOR_DEVIATION = 480.0f;         // Hz, FM deviation for both signals
     private static final float SUBCARRIER_FREQ = 9960.0f;      // Hz, reference subcarrier
+    private static final float SUBCARRIER_DEVIATION = 480.0f;  // Hz, FM deviation of subcarrier
     private static final float MODULATION_FREQ = 30.0f;        // Hz, both ref and var modulation
-    private static final float IDENT_FREQ = 1020.0f;           // Hz, station identification tone
 
-    // FM demodulator for carrier
-    private MemorySegment lpFilter;
-    private MemorySegment freqDem;
+    // Channel filter (before AM demod)
+    private MemorySegment channelFilter;
 
-    // Variable phase extraction (30 Hz from baseband)
-    private MemorySegment varLpFilter;         // Low-pass to extract 30 Hz variable
+    // Variable phase extraction (30 Hz from AM baseband)
+    private MemorySegment varLpFilter;
 
     // Reference subcarrier extraction
-    private MemorySegment refBpFilterReal;     // Bandpass around 9960 Hz (real filter)
-    private MemorySegment refNco;              // NCO at 9960 Hz to mix down
-    private MemorySegment refMixedLpFilter;    // Low-pass after mixing
+    private MemorySegment refBpFilter;         // Bandpass around 9960 Hz
+    private MemorySegment refSubcarrierFilter; // Low-pass after mixing to baseband
     private MemorySegment refFreqDem;          // FM demodulator for subcarrier
 
-    // Audio extraction (station ident)
+    // Audio processing
     private MemorySegment audioFilter;
     private MemorySegment resampler;
 
-    // Intermediate buffers
-    private MemorySegment filteredBuffer;
-    private MemorySegment demodBuffer;
-    private MemorySegment varFilteredBuffer;
-    private MemorySegment refBpBuffer;
-    private MemorySegment refComplexBuffer;
-    private MemorySegment refMixedBuffer;
-    private MemorySegment refMixedLpBuffer;
-    private MemorySegment refDemodBuffer;
-    private MemorySegment audioBuffer;
-    private MemorySegment resampledBuffer;
+    // Intermediate buffers (native memory for SIMD)
+    private MemorySegment filteredBuffer;      // Complex, after channel filter
+    private MemorySegment envelopeBuffer;      // Real, AM envelope
+    private MemorySegment varFilteredBuffer;   // Real, 30 Hz variable
+    private MemorySegment refBpBuffer;         // Real, 9960 Hz isolated
+    private MemorySegment refComplexBuffer;    // Complex, for mixing
+    private MemorySegment refMixedBuffer;      // Complex, after mixing to baseband
+    private MemorySegment refBasebandBuffer;   // Complex, filtered baseband
+    private MemorySegment refDemodBuffer;      // Real, FM demodulated reference
+    private MemorySegment audioBuffer;         // Real, audio output
+    private MemorySegment resampledBuffer;     // Real, resampled audio
     private MemorySegment numOutputSamples;
+
+    // SIMD NCO state for 9960 Hz mixing
+    private MemorySegment ncoPhase;            // Current phase (complex)
+    private MemorySegment ncoPhaseInc;         // Phase increment (complex)
 
     // Processing parameters
     private int bufferSize;
     private float resampleRatio;
     private int maxResampledSize;
 
-    // Phase measurement state
-    private float varPhase = 0.0f;
-    private float refPhase = 0.0f;
-    private float varOmega;
-    private float refOmega;
+    // Goertzel state for 30 Hz detection
+    private GoertzelDetector varGoertzel;
+    private GoertzelDetector refGoertzel;
 
     // Bearing calculation
     private float currentBearing = 0.0f;
     private float bearingSmoothed = 0.0f;
-    private static final float BEARING_SMOOTHING = 0.05f;
+    private static final float BEARING_SMOOTHING = 0.02f;
 
-    // Signal quality measurement
+    // Signal quality
     private float signalLevel = -100.0f;
     private float varAmplitude = 0.0f;
     private float refAmplitude = 0.0f;
@@ -91,14 +93,79 @@ public class VORDemodulator extends Demodulator {
     private final List<Consumer<VORData>> listeners = new CopyOnWriteArrayList<>();
 
     /**
+     * Goertzel algorithm for efficient single-frequency detection.
+     * Much more efficient than DFT when detecting only one frequency.
+     */
+    private static class GoertzelDetector {
+        private final float coeff;
+        private final float omega;
+        private float s0, s1, s2;
+        private int sampleCount;
+        private final int blockSize;
+
+        // Results from last complete block
+        private float lastMagnitude;
+        private float lastPhase;
+
+        public GoertzelDetector(float targetFreq, float sampleRate, int blockSize) {
+            this.blockSize = blockSize;
+            this.omega = (float) (2.0 * Math.PI * targetFreq / sampleRate);
+            this.coeff = 2.0f * (float) Math.cos(omega);
+            reset();
+        }
+
+        public void reset() {
+            s0 = s1 = s2 = 0;
+            sampleCount = 0;
+            lastMagnitude = 0;
+            lastPhase = 0;
+        }
+
+        /**
+         * Process samples and return true if a block was completed.
+         */
+        public boolean process(MemorySegment samples, int numSamples) {
+            boolean completed = false;
+
+            for (int i = 0; i < numSamples; i++) {
+                float sample = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+
+                s0 = sample + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+                sampleCount++;
+
+                if (sampleCount >= blockSize) {
+                    // Compute result
+                    float real = s1 - s2 * (float) Math.cos(omega);
+                    float imag = s2 * (float) Math.sin(omega);
+
+                    lastMagnitude = (float) Math.sqrt(real * real + imag * imag) / blockSize;
+                    lastPhase = (float) Math.atan2(imag, real);
+
+                    // Reset for next block
+                    s0 = s1 = s2 = 0;
+                    sampleCount = 0;
+                    completed = true;
+                }
+            }
+
+            return completed;
+        }
+
+        public float getMagnitude() { return lastMagnitude; }
+        public float getPhase() { return lastPhase; }
+    }
+
+    /**
      * Data class containing VOR measurement results.
      */
     public static class VORData {
-        public final float bearing;          // Magnetic bearing FROM station (0-360)
-        public final float signalStrength;   // Signal level in dB
-        public final float varAmplitude;     // Variable signal amplitude
-        public final float refAmplitude;     // Reference signal amplitude
-        public final boolean valid;          // True if bearing is reliable
+        public final float bearing;
+        public final float signalStrength;
+        public final float varAmplitude;
+        public final float refAmplitude;
+        public final boolean valid;
 
         public VORData(float bearing, float signalStrength, float varAmplitude, float refAmplitude, boolean valid) {
             this.bearing = bearing;
@@ -117,56 +184,56 @@ public class VORDemodulator extends Demodulator {
     public void initialize() {
         cleanup();
 
-        // Calculate normalized frequencies
+        // Channel filter - isolate VOR signal
         float cutoffNormalized = (float) (bandwidth / 2.0 / inputSampleRate);
         cutoffNormalized = Math.min(cutoffNormalized, 0.45f);
+        channelFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, cutoffNormalized, 60.0f, 0.0f);
 
-        // Channel filter
-        int filterLen = 65;
-        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(filterLen, cutoffNormalized, 60.0f, 0.0f);
+        // Variable phase extraction: narrow low-pass for 30 Hz
+        // Need to pass up to ~35 Hz to capture 30 Hz with some margin
+        float varCutoff = 50.0f / (float) inputSampleRate;
+        varCutoff = Math.max(varCutoff, 0.0001f);
+        varLpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(257, varCutoff, 60.0f, 0.0f);
 
-        // FM demodulator for carrier
-        // VOR uses ±480 Hz deviation for 30 Hz, but wider for composite including 9960 Hz subcarrier
-        float kf = 16000.0f / (float) inputSampleRate;  // Allow for full composite signal
-        freqDem = LiquidDsp.freqdem_create(kf);
-
-        // Variable phase extraction: narrow low-pass around 30 Hz
-        float varCutoff = 60.0f / (float) inputSampleRate;  // 60 Hz to capture 30 Hz with margin
-        varCutoff = Math.max(varCutoff, 0.001f);
-        varLpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(129, varCutoff, 60.0f, 0.0f);
-
-        // Reference subcarrier extraction: bandpass around 9960 Hz
-        // We'll use a low-pass after mixing with 9960 Hz NCO
-        float refBpCutoff = 1000.0f / (float) inputSampleRate;  // ±1000 Hz around 9960 Hz
+        // Reference subcarrier: bandpass around 9960 Hz
+        // We need ~1 kHz bandwidth to capture the FM sidebands (±480 Hz deviation)
+        float refBpCutoff = 1500.0f / (float) inputSampleRate;
         refBpCutoff = Math.min(Math.max(refBpCutoff, 0.001f), 0.45f);
-        refBpFilterReal = LiquidDsp.firfilt_rrrf_create_kaiser(129, refBpCutoff, 60.0f, 0.0f);
+        refBpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(129, refBpCutoff, 60.0f, 0.0f);
 
-        // NCO at 9960 Hz for mixing down the reference subcarrier
-        refNco = LiquidDsp.nco_crcf_create(0);
-        float refNcoFreq = (float) (2.0 * Math.PI * SUBCARRIER_FREQ / inputSampleRate);
-        LiquidDsp.nco_crcf_set_frequency(refNco, refNcoFreq);
-
-        // Low-pass filter after mixing (to get baseband subcarrier)
+        // Low-pass filter for subcarrier baseband (after mixing)
         float refLpCutoff = 1000.0f / (float) inputSampleRate;
         refLpCutoff = Math.min(Math.max(refLpCutoff, 0.001f), 0.45f);
-        refMixedLpFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, refLpCutoff, 60.0f, 0.0f);
+        refSubcarrierFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, refLpCutoff, 60.0f, 0.0f);
 
-        // FM demodulator for the 9960 Hz subcarrier
-        float refKf = VOR_DEVIATION / (float) inputSampleRate;
+        // FM demodulator for reference subcarrier
+        float refKf = SUBCARRIER_DEVIATION / (float) inputSampleRate;
         refFreqDem = LiquidDsp.freqdem_create(refKf);
 
-        // Audio filter for station identification (bandpass around 1020 Hz)
-        float audioCutoff = 3000.0f / (float) outputSampleRate;
+        // Audio filter
+        float audioCutoff = 3500.0f / (float) outputSampleRate;
         audioCutoff = Math.min(audioCutoff, 0.45f);
         audioFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, audioCutoff, 40.0f, 0.0f);
 
-        // Resampler to output rate
+        // Resampler
         resampleRatio = (float) (outputSampleRate / inputSampleRate);
         resampler = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
 
-        // Phase tracking
-        varOmega = (float) (2.0 * Math.PI * MODULATION_FREQ / inputSampleRate);
-        refOmega = (float) (2.0 * Math.PI * MODULATION_FREQ / inputSampleRate);
+        // Initialize SIMD NCO for 9960 Hz
+        // Phase increment: e^(j * 2π * f / fs)
+        double ncoOmega = 2.0 * Math.PI * SUBCARRIER_FREQ / inputSampleRate;
+        ncoPhase = arena.allocate(Float.BYTES * 2);
+        ncoPhaseInc = arena.allocate(Float.BYTES * 2);
+        ncoPhase.setAtIndex(ValueLayout.JAVA_FLOAT, 0, 1.0f);  // cos(0) = 1
+        ncoPhase.setAtIndex(ValueLayout.JAVA_FLOAT, 1, 0.0f);  // sin(0) = 0
+        ncoPhaseInc.setAtIndex(ValueLayout.JAVA_FLOAT, 0, (float) Math.cos(ncoOmega));
+        ncoPhaseInc.setAtIndex(ValueLayout.JAVA_FLOAT, 1, (float) -Math.sin(ncoOmega)); // Negative for mix-down
+
+        // Goertzel detectors for 30 Hz
+        // Block size should be ~1 period of 30 Hz for good resolution
+        int goertzelBlockSize = (int) (inputSampleRate / MODULATION_FREQ);
+        varGoertzel = new GoertzelDetector(MODULATION_FREQ, (float) inputSampleRate, goertzelBlockSize);
+        refGoertzel = new GoertzelDetector(MODULATION_FREQ, (float) inputSampleRate, goertzelBlockSize);
 
         // Allocate buffers
         bufferSize = 8192;
@@ -177,12 +244,12 @@ public class VORDemodulator extends Demodulator {
 
     private void allocateBuffers() {
         filteredBuffer = allocateComplexBuffer(bufferSize);
-        demodBuffer = allocateRealBuffer(bufferSize);
+        envelopeBuffer = allocateRealBuffer(bufferSize);
         varFilteredBuffer = allocateRealBuffer(bufferSize);
         refBpBuffer = allocateRealBuffer(bufferSize);
         refComplexBuffer = allocateComplexBuffer(bufferSize);
         refMixedBuffer = allocateComplexBuffer(bufferSize);
-        refMixedLpBuffer = allocateComplexBuffer(bufferSize);
+        refBasebandBuffer = allocateComplexBuffer(bufferSize);
         refDemodBuffer = allocateRealBuffer(bufferSize);
         audioBuffer = allocateRealBuffer(bufferSize);
 
@@ -193,18 +260,23 @@ public class VORDemodulator extends Demodulator {
 
     @Override
     public void reset() {
-        if (lpFilter != null) LiquidDsp.firfilt_crcf_reset(lpFilter);
-        if (freqDem != null) LiquidDsp.freqdem_reset(freqDem);
+        if (channelFilter != null) LiquidDsp.firfilt_crcf_reset(channelFilter);
         if (varLpFilter != null) LiquidDsp.firfilt_rrrf_reset(varLpFilter);
-        if (refBpFilterReal != null) LiquidDsp.firfilt_rrrf_reset(refBpFilterReal);
-        if (refNco != null) LiquidDsp.nco_crcf_reset(refNco);
-        if (refMixedLpFilter != null) LiquidDsp.firfilt_crcf_reset(refMixedLpFilter);
+        if (refBpFilter != null) LiquidDsp.firfilt_rrrf_reset(refBpFilter);
+        if (refSubcarrierFilter != null) LiquidDsp.firfilt_crcf_reset(refSubcarrierFilter);
         if (refFreqDem != null) LiquidDsp.freqdem_reset(refFreqDem);
         if (audioFilter != null) LiquidDsp.firfilt_rrrf_reset(audioFilter);
         if (resampler != null) LiquidDsp.msresamp_rrrf_reset(resampler);
 
-        varPhase = 0.0f;
-        refPhase = 0.0f;
+        if (varGoertzel != null) varGoertzel.reset();
+        if (refGoertzel != null) refGoertzel.reset();
+
+        // Reset NCO phase
+        if (ncoPhase != null) {
+            ncoPhase.setAtIndex(ValueLayout.JAVA_FLOAT, 0, 1.0f);
+            ncoPhase.setAtIndex(ValueLayout.JAVA_FLOAT, 1, 0.0f);
+        }
+
         currentBearing = 0.0f;
         bearingSmoothed = 0.0f;
         signalLevel = -100.0f;
@@ -223,41 +295,50 @@ public class VORDemodulator extends Demodulator {
         }
 
         // Step 1: Channel filter
-        LiquidDsp.firfilt_crcf_execute_block(lpFilter, iqSamples, numSamples, filteredBuffer);
+        LiquidDsp.firfilt_crcf_execute_block(channelFilter, iqSamples, numSamples, filteredBuffer);
 
-        // Measure signal level
+        // Measure signal level using SIMD magnitude squared
         updateSignalLevel(filteredBuffer, numSamples);
 
-        // Step 2: FM demodulate to get composite baseband
-        LiquidDsp.freqdem_demodulate_block(freqDem, filteredBuffer, numSamples, demodBuffer);
+        // Step 2: AM demodulation using SIMD magnitude (envelope detection)
+        Volk.volk_32fc_magnitude_32f(envelopeBuffer, filteredBuffer, numSamples);
+
+        // Remove DC from envelope (high-pass by subtracting mean)
+        removeDC(envelopeBuffer, numSamples);
 
         // Step 3: Extract 30 Hz variable signal
-        LiquidDsp.firfilt_rrrf_execute_block(varLpFilter, demodBuffer, numSamples, varFilteredBuffer);
+        LiquidDsp.firfilt_rrrf_execute_block(varLpFilter, envelopeBuffer, numSamples, varFilteredBuffer);
 
-        // Step 4: Extract reference subcarrier (mix with 9960 Hz NCO)
-        // Convert demod signal to complex for mixing
+        // Step 4: Extract 9960 Hz subcarrier using bandpass
+        // First, we need to shift the spectrum: mix envelope with 9960 Hz to bring subcarrier to baseband
+        // Convert envelope to complex for mixing
         for (int i = 0; i < numSamples; i++) {
-            float sample = demodBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+            float sample = envelopeBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
             refComplexBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2, sample);
             refComplexBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1, 0.0f);
         }
 
-        // Mix down with 9960 Hz NCO
-        LiquidDsp.nco_crcf_mix_block_down(refNco, refComplexBuffer, refMixedBuffer, numSamples);
+        // Mix with 9960 Hz using SIMD rotator
+        Volk.volk_32fc_s32fc_x2_rotator2_32fc(refMixedBuffer, refComplexBuffer, ncoPhaseInc, ncoPhase, numSamples);
 
-        // Low-pass filter to isolate baseband subcarrier
-        LiquidDsp.firfilt_crcf_execute_block(refMixedLpFilter, refMixedBuffer, numSamples, refMixedLpBuffer);
+        // Low-pass filter the mixed signal to get baseband subcarrier
+        LiquidDsp.firfilt_crcf_execute_block(refSubcarrierFilter, refMixedBuffer, numSamples, refBasebandBuffer);
 
         // Step 5: FM demodulate the subcarrier to get 30 Hz reference
-        LiquidDsp.freqdem_demodulate_block(refFreqDem, refMixedLpBuffer, numSamples, refDemodBuffer);
+        LiquidDsp.freqdem_demodulate_block(refFreqDem, refBasebandBuffer, numSamples, refDemodBuffer);
 
-        // Step 6: Calculate phase difference (bearing)
-        calculateBearing(varFilteredBuffer, refDemodBuffer, numSamples);
+        // Step 6: Detect 30 Hz phase using Goertzel
+        boolean varComplete = varGoertzel.process(varFilteredBuffer, numSamples);
+        boolean refComplete = refGoertzel.process(refDemodBuffer, numSamples);
 
-        // Step 7: Extract audio for station identification
-        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, demodBuffer, numSamples, audioBuffer);
+        if (varComplete && refComplete) {
+            calculateBearing();
+        }
 
-        // Step 8: Resample to output rate
+        // Step 7: Prepare audio output (the AM envelope contains the ident tones)
+        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, envelopeBuffer, numSamples, audioBuffer);
+
+        // Resample to output rate
         LiquidDsp.msresamp_rrrf_execute(resampler, audioBuffer, numSamples,
                 resampledBuffer, numOutputSamples);
         int outputCount = numOutputSamples.get(ValueLayout.JAVA_INT, 0);
@@ -275,60 +356,47 @@ public class VORDemodulator extends Demodulator {
     }
 
     /**
-     * Calculate the bearing from phase difference between variable and reference signals.
+     * Remove DC component from signal (in-place).
      */
-    private void calculateBearing(MemorySegment varSamples, MemorySegment refSamples, int numSamples) {
-        // Use correlation to find phase difference
-        // Both signals are 30 Hz, we compute the phase of each using a simple correlator
-
-        double varSin = 0, varCos = 0;
-        double refSin = 0, refCos = 0;
-        double varEnergy = 0, refEnergy = 0;
-
+    private void removeDC(MemorySegment samples, int numSamples) {
+        // Calculate mean
+        float sum = 0;
         for (int i = 0; i < numSamples; i++) {
-            float varSample = varSamples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            float refSample = refSamples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-
-            float sinVal = (float) Math.sin(varPhase);
-            float cosVal = (float) Math.cos(varPhase);
-
-            // Correlate variable signal with 30 Hz reference
-            varSin += varSample * sinVal;
-            varCos += varSample * cosVal;
-            varEnergy += varSample * varSample;
-
-            // Correlate reference signal with 30 Hz reference
-            refSin += refSample * sinVal;
-            refCos += refSample * cosVal;
-            refEnergy += refSample * refSample;
-
-            varPhase += varOmega;
-            if (varPhase > 2.0 * Math.PI) {
-                varPhase -= 2.0 * Math.PI;
-            }
+            sum += samples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
         }
+        float mean = sum / numSamples;
 
-        // Calculate amplitudes (for signal quality)
-        varAmplitude = LEVEL_SMOOTHING * (float) Math.sqrt(varEnergy / numSamples) +
+        // Subtract mean
+        for (int i = 0; i < numSamples; i++) {
+            float val = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+            samples.setAtIndex(ValueLayout.JAVA_FLOAT, i, val - mean);
+        }
+    }
+
+    /**
+     * Calculate bearing from Goertzel phase measurements.
+     */
+    private void calculateBearing() {
+        float varPhase = varGoertzel.getPhase();
+        float refPhase = refGoertzel.getPhase();
+
+        varAmplitude = LEVEL_SMOOTHING * varGoertzel.getMagnitude() +
                        (1.0f - LEVEL_SMOOTHING) * varAmplitude;
-        refAmplitude = LEVEL_SMOOTHING * (float) Math.sqrt(refEnergy / numSamples) +
+        refAmplitude = LEVEL_SMOOTHING * refGoertzel.getMagnitude() +
                        (1.0f - LEVEL_SMOOTHING) * refAmplitude;
 
-        // Calculate phase of each signal
-        double varPhaseAngle = Math.atan2(varSin, varCos);
-        double refPhaseAngle = Math.atan2(refSin, refCos);
-
         // Phase difference gives bearing
-        double phaseDiff = varPhaseAngle - refPhaseAngle;
+        // In VOR, the reference is the "master" and variable phase is relative to it
+        float phaseDiff = varPhase - refPhase;
 
         // Normalize to 0-360 degrees
-        double bearingDeg = Math.toDegrees(phaseDiff);
-        if (bearingDeg < 0) bearingDeg += 360.0;
-        if (bearingDeg >= 360.0) bearingDeg -= 360.0;
+        float bearingDeg = (float) Math.toDegrees(phaseDiff);
+        while (bearingDeg < 0) bearingDeg += 360.0f;
+        while (bearingDeg >= 360.0f) bearingDeg -= 360.0f;
 
-        currentBearing = (float) bearingDeg;
+        currentBearing = bearingDeg;
 
-        // Smooth the bearing (handle wraparound)
+        // Smooth bearing with wraparound handling
         float diff = currentBearing - bearingSmoothed;
         if (diff > 180.0f) diff -= 360.0f;
         if (diff < -180.0f) diff += 360.0f;
@@ -338,9 +406,10 @@ public class VORDemodulator extends Demodulator {
     }
 
     /**
-     * Update signal level measurement.
+     * Update signal level using SIMD magnitude squared.
      */
     private void updateSignalLevel(MemorySegment samples, int numSamples) {
+        // Use a simple RMS calculation
         double sumSquares = 0.0;
         for (int i = 0; i < numSamples; i++) {
             float real = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
@@ -353,12 +422,9 @@ public class VORDemodulator extends Demodulator {
         signalLevel = LEVEL_SMOOTHING * levelDb + (1.0f - LEVEL_SMOOTHING) * signalLevel;
     }
 
-    /**
-     * Notify listeners of bearing update.
-     */
     private void notifyListeners() {
         if (!listeners.isEmpty()) {
-            boolean valid = signalLevel > -60.0f && varAmplitude > 0.001f && refAmplitude > 0.001f;
+            boolean valid = signalLevel > -50.0f && varAmplitude > 0.001f && refAmplitude > 0.001f;
             VORData data = new VORData(bearingSmoothed, signalLevel, varAmplitude, refAmplitude, valid);
             for (Consumer<VORData> listener : listeners) {
                 listener.accept(data);
@@ -366,60 +432,36 @@ public class VORDemodulator extends Demodulator {
         }
     }
 
-    /**
-     * Add a listener for bearing updates.
-     */
     public void addVORListener(Consumer<VORData> listener) {
         listeners.add(listener);
     }
 
-    /**
-     * Remove a bearing update listener.
-     */
     public void removeVORListener(Consumer<VORData> listener) {
         listeners.remove(listener);
     }
 
-    /**
-     * Get the current bearing in degrees (0-360).
-     */
     public float getBearing() {
         return bearingSmoothed;
     }
 
-    /**
-     * Get the raw (unsmoothed) bearing.
-     */
     public float getRawBearing() {
         return currentBearing;
     }
 
-    /**
-     * Get the current signal level in dB.
-     */
     public float getSignalLevel() {
         return signalLevel;
     }
 
-    /**
-     * Get the variable signal amplitude.
-     */
     public float getVarAmplitude() {
         return varAmplitude;
     }
 
-    /**
-     * Get the reference signal amplitude.
-     */
     public float getRefAmplitude() {
         return refAmplitude;
     }
 
-    /**
-     * Returns true if the bearing measurement appears valid.
-     */
     public boolean isValid() {
-        return signalLevel > -60.0f && varAmplitude > 0.001f && refAmplitude > 0.001f;
+        return signalLevel > -50.0f && varAmplitude > 0.001f && refAmplitude > 0.001f;
     }
 
     @Override
@@ -428,29 +470,21 @@ public class VORDemodulator extends Demodulator {
     }
 
     private void cleanup() {
-        if (lpFilter != null) {
-            LiquidDsp.firfilt_crcf_destroy(lpFilter);
-            lpFilter = null;
-        }
-        if (freqDem != null) {
-            LiquidDsp.freqdem_destroy(freqDem);
-            freqDem = null;
+        if (channelFilter != null) {
+            LiquidDsp.firfilt_crcf_destroy(channelFilter);
+            channelFilter = null;
         }
         if (varLpFilter != null) {
             LiquidDsp.firfilt_rrrf_destroy(varLpFilter);
             varLpFilter = null;
         }
-        if (refBpFilterReal != null) {
-            LiquidDsp.firfilt_rrrf_destroy(refBpFilterReal);
-            refBpFilterReal = null;
+        if (refBpFilter != null) {
+            LiquidDsp.firfilt_rrrf_destroy(refBpFilter);
+            refBpFilter = null;
         }
-        if (refNco != null) {
-            LiquidDsp.nco_crcf_destroy(refNco);
-            refNco = null;
-        }
-        if (refMixedLpFilter != null) {
-            LiquidDsp.firfilt_crcf_destroy(refMixedLpFilter);
-            refMixedLpFilter = null;
+        if (refSubcarrierFilter != null) {
+            LiquidDsp.firfilt_crcf_destroy(refSubcarrierFilter);
+            refSubcarrierFilter = null;
         }
         if (refFreqDem != null) {
             LiquidDsp.freqdem_destroy(refFreqDem);
@@ -464,6 +498,9 @@ public class VORDemodulator extends Demodulator {
             LiquidDsp.msresamp_rrrf_destroy(resampler);
             resampler = null;
         }
+
+        varGoertzel = null;
+        refGoertzel = null;
     }
 
     @Override
