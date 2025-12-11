@@ -75,7 +75,9 @@ public class ChannelPanel extends JPanel {
         		this.device.setBandwidth(direction, channel, sel);
         	});
         	// TODO: Make dumbproof.
-        	bwCombo.setSelectedItem(bwLabels[bwList.indexOf(this.device.getBandwidth(direction, channel))]);
+        	var curBwIdx = bwList.indexOf(this.device.getBandwidth(direction, channel));
+        	if (curBwIdx != -1)
+        		bwCombo.setSelectedItem(bwLabels[curBwIdx]);
         	
         	subPanel.add(bwCombo);
         	this.add(subPanel);
