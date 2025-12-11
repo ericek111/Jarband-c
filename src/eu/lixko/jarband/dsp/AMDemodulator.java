@@ -14,8 +14,17 @@ import eu.lixko.jarband.fft.LiquidDsp;
  * 3. Envelope detection (magnitude of complex signal)
  * 4. DC blocking filter
  * 5. Resample to output audio rate
+ *
+ * Buffer allocation strategy:
+ * - All intermediate buffers use BufferPool from base class
+ * - No allocations during normal operation after initialization
  */
 public class AMDemodulator extends Demodulator {
+
+    // Buffer indices (starting after base class indices)
+    private static final int BUF_AGC = 8;
+    private static final int BUF_ENVELOPE = 9;
+    private static final int BUF_DC_BLOCKED = 10;
 
     /** Low-pass filter for signal isolation */
     private MemorySegment lpFilter;
@@ -26,33 +35,15 @@ public class AMDemodulator extends Demodulator {
     /** Resampler from input rate to output rate */
     private MemorySegment resampler;
 
-    /** DC blocking IIR filter */
-    private MemorySegment dcBlocker;
-
     /** Audio low-pass filter */
     private MemorySegment audioFilter;
-
-    /** Intermediate buffers */
-    private MemorySegment filteredBuffer;
-    private MemorySegment agcBuffer;
-    private MemorySegment envelopeBuffer;
-    private MemorySegment dcBlockedBuffer;
-    private MemorySegment resampledBuffer;
-    private MemorySegment audioFilteredBuffer;
-    private MemorySegment numOutputSamples;
-
-    /** Current buffer size */
-    private int bufferSize;
-
-    /** Maximum resampled buffer size */
-    private int maxResampledSize;
-
-    /** Resample ratio */
-    private float resampleRatio;
 
     /** DC blocker state */
     private float dcBlockerState = 0.0f;
     private static final float DC_BLOCKER_ALPHA = 0.995f;
+
+    /** Resample ratio */
+    private float resampleRatio;
 
     public AMDemodulator(double inputSampleRate, double outputSampleRate) {
         super(DemodulatorType.AM, inputSampleRate, outputSampleRate);
@@ -60,40 +51,26 @@ public class AMDemodulator extends Demodulator {
 
     @Override
     public void initialize() {
-        // Clean up previous state
         cleanup();
 
         // Calculate normalized cutoff frequency
         float cutoffNormalized = (float) (bandwidth / 2.0 / inputSampleRate);
-        cutoffNormalized = Math.min(cutoffNormalized, 0.45f); // Keep below Nyquist
+        cutoffNormalized = Math.min(cutoffNormalized, 0.45f);
 
         // Create low-pass filter
-        int filterLen = 65;
-        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(filterLen, cutoffNormalized, 60.0f, 0.0f);
+        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, cutoffNormalized, 60.0f, 0.0f);
 
         // Create AGC
         agc = LiquidDsp.agc_crcf_create();
         LiquidDsp.agc_crcf_set_bandwidth(agc, 0.01f);
 
         // Calculate resample ratio
-        resampleRatio = (float) (outputSampleRate / inputSampleRate);
+        resampleRatio = getResampleRatio();
         resampler = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
 
         // Audio low-pass filter (3kHz for AM voice)
         float audioCutoff = (float) (3000.0 / outputSampleRate);
         audioFilter = LiquidDsp.firfilt_rrrf_create_kaiser(33, audioCutoff, 40.0f, 0.0f);
-
-        // Allocate buffers
-        bufferSize = 8192;
-        filteredBuffer = allocateComplexBuffer(bufferSize);
-        agcBuffer = allocateComplexBuffer(bufferSize);
-        envelopeBuffer = allocateRealBuffer(bufferSize);
-        dcBlockedBuffer = allocateRealBuffer(bufferSize);
-
-        maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
-        resampledBuffer = allocateRealBuffer(maxResampledSize);
-        audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
-        numOutputSamples = allocateUInt();
 
         initialized = true;
     }
@@ -108,23 +85,20 @@ public class AMDemodulator extends Demodulator {
     }
 
     @Override
-    public float[] demodulate(MemorySegment iqSamples, int numSamples) {
+    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
         if (!initialized) {
             initialize();
         }
 
-        // Ensure buffers are large enough
-        if (numSamples > bufferSize) {
-            bufferSize = numSamples;
-            filteredBuffer = allocateComplexBuffer(bufferSize);
-            agcBuffer = allocateComplexBuffer(bufferSize);
-            envelopeBuffer = allocateRealBuffer(bufferSize);
-            dcBlockedBuffer = allocateRealBuffer(bufferSize);
+        // Get buffers from pool (no allocation if already large enough)
+        MemorySegment filteredBuffer = getComplexBuffer(BUF_FILTERED, numSamples);
+        MemorySegment agcBuffer = getComplexBuffer(BUF_AGC, numSamples);
+        MemorySegment envelopeBuffer = getRealBuffer(BUF_ENVELOPE, numSamples);
+        MemorySegment dcBlockedBuffer = getRealBuffer(BUF_DC_BLOCKED, numSamples);
 
-            maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
-            resampledBuffer = allocateRealBuffer(maxResampledSize);
-            audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
-        }
+        int maxResampledSize = getMaxResampledSize(numSamples);
+        MemorySegment resampledBuffer = getRealBuffer(BUF_RESAMPLED, maxResampledSize);
+        MemorySegment audioFilteredBuffer = getRealBuffer(BUF_AUDIO_FILTERED, maxResampledSize);
 
         // Step 1: Low-pass filter
         LiquidDsp.firfilt_crcf_execute_block(lpFilter, iqSamples, numSamples, filteredBuffer);
@@ -143,9 +117,9 @@ public class AMDemodulator extends Demodulator {
         // Step 4: DC blocking filter (simple IIR high-pass)
         for (int i = 0; i < numSamples; i++) {
             float input = envelopeBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            float output = input - dcBlockerState;
+            float out = input - dcBlockerState;
             dcBlockerState = DC_BLOCKER_ALPHA * dcBlockerState + (1.0f - DC_BLOCKER_ALPHA) * input;
-            dcBlockedBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, output);
+            dcBlockedBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, out);
         }
 
         // Step 5: Resample to output rate
@@ -156,18 +130,17 @@ public class AMDemodulator extends Demodulator {
         // Step 6: Audio low-pass filter
         LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
 
-        // Copy to output array
-        float[] output = copyFromSegment(audioFilteredBuffer, outputCount);
+        // Copy to output array using bulk copy
+        BufferPool.copyToFloatArray(audioFilteredBuffer, output, outputCount);
 
         // Apply gain
-        applyGain(output);
+        applyGain(output, outputCount);
 
-        return output;
+        return outputCount;
     }
 
     @Override
     protected void onBandwidthChanged() {
-        // Reinitialize to apply new bandwidth
         initialize();
     }
 

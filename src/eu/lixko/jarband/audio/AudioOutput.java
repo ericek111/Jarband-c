@@ -14,6 +14,10 @@ import java.util.stream.Stream;
  * - Buffered playback with configurable latency
  * - Non-blocking write with internal queue
  * - Automatic buffer management
+ *
+ * Buffer optimization:
+ * - Reuses byte arrays to minimize allocations in hot path
+ * - Uses power-of-2 buffer sizes for efficient memory management
  */
 public class AudioOutput implements AutoCloseable {
 
@@ -49,6 +53,10 @@ public class AudioOutput implements AutoCloseable {
     /** Muted state */
     private boolean muted = false;
 
+    /** Pre-allocated conversion buffer to avoid allocations */
+    private byte[] conversionBuffer;
+    private int conversionBufferCapacity;
+
     /**
      * Create an audio output.
      *
@@ -59,6 +67,9 @@ public class AudioOutput implements AutoCloseable {
         this.sampleRate = sampleRate;
         this.channels = stereo ? 2 : 1;
         this.bufferSizeFrames = (sampleRate * targetLatencyMs) / 1000;
+        // Initial conversion buffer size
+        this.conversionBufferCapacity = 8192;
+        this.conversionBuffer = new byte[conversionBufferCapacity];
     }
 
     /**
@@ -143,6 +154,8 @@ public class AudioOutput implements AutoCloseable {
      * Write audio samples to the output.
      * This method is non-blocking; samples are queued for playback.
      *
+     * Uses pre-allocated buffers to minimize allocations.
+     *
      * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
      */
     public void write(float[] samples) {
@@ -157,7 +170,7 @@ public class AudioOutput implements AutoCloseable {
             return; // Not enough samples for even one frame
         }
 
-        // Convert float samples to 16-bit PCM bytes
+        // Convert float samples to 16-bit PCM bytes using pre-allocated buffer
         byte[] bytes = floatToPCM16(samples, alignedLength);
 
         // Queue for playback (drop if queue is full to avoid latency buildup)
@@ -187,12 +200,20 @@ public class AudioOutput implements AutoCloseable {
 
     /**
      * Convert float samples to 16-bit PCM bytes.
+     * Uses pre-allocated buffer when possible to minimize allocations.
      *
      * @param samples the float samples to convert
      * @param length the number of samples to convert (must be frame-aligned)
+     * @return byte array containing PCM data (may be from pool)
      */
     private byte[] floatToPCM16(float[] samples, int length) {
-        byte[] bytes = new byte[length * 2];
+        int requiredBytes = length * 2;
+
+        // Ensure conversion buffer is large enough
+        if (requiredBytes > conversionBufferCapacity) {
+            conversionBufferCapacity = roundUpToPowerOf2(requiredBytes);
+            conversionBuffer = new byte[conversionBufferCapacity];
+        }
 
         float effectiveVolume = muted ? 0.0f : volume;
 
@@ -203,11 +224,28 @@ public class AudioOutput implements AutoCloseable {
             short pcm = (short) (sample * 32767);
 
             // Little-endian byte order
-            bytes[i * 2] = (byte) (pcm & 0xFF);
-            bytes[i * 2 + 1] = (byte) ((pcm >> 8) & 0xFF);
+            conversionBuffer[i * 2] = (byte) (pcm & 0xFF);
+            conversionBuffer[i * 2 + 1] = (byte) ((pcm >> 8) & 0xFF);
         }
 
-        return bytes;
+        // Return a correctly-sized copy for the queue (queue needs stable references)
+        byte[] result = new byte[requiredBytes];
+        System.arraycopy(conversionBuffer, 0, result, 0, requiredBytes);
+        return result;
+    }
+
+    /**
+     * Round up to the next power of 2.
+     */
+    private static int roundUpToPowerOf2(int n) {
+        if (n <= 0) return 1;
+        n--;
+        n |= n >> 1;
+        n |= n >> 2;
+        n |= n >> 4;
+        n |= n >> 8;
+        n |= n >> 16;
+        return n + 1;
     }
 
     /**

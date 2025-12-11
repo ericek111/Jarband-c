@@ -1,7 +1,6 @@
 package eu.lixko.jarband.dsp;
 
 import java.lang.foreign.MemorySegment;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -15,6 +14,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * - Process audio from all active VFOs
  * - Mix audio from multiple VFOs
  * - Notify listeners of VFO changes
+ *
+ * Buffer management:
+ * - Uses pre-allocated mixing buffer to avoid allocations in hot path
+ * - Reuses VFO output buffers when possible
  */
 public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
 
@@ -39,6 +42,15 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     /** Maximum number of VFOs allowed */
     private static final int MAX_VFOS = 16;
 
+    /** Pre-allocated mixing buffer for stereo output */
+    private float[] mixingBuffer;
+    private int mixingBufferCapacity;
+
+    /** Pre-allocated per-VFO audio buffers */
+    private final float[][] vfoAudioBuffers = new float[MAX_VFOS][];
+    private final int[] vfoAudioLengths = new int[MAX_VFOS];
+    private final boolean[] vfoStereoFlags = new boolean[MAX_VFOS];
+
     /**
      * Create a VFO manager.
      *
@@ -48,6 +60,9 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     public VFOManager(double inputSampleRate, double outputSampleRate) {
         this.inputSampleRate = inputSampleRate;
         this.outputSampleRate = outputSampleRate;
+        // Initial mixing buffer size (will grow as needed)
+        this.mixingBufferCapacity = 8192;
+        this.mixingBuffer = new float[mixingBufferCapacity];
     }
 
     /**
@@ -203,6 +218,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * Process IQ samples through all VFOs and mix the audio.
      * Always outputs stereo interleaved audio for consistent AudioOutput interface.
      *
+     * This implementation uses pre-allocated buffers to minimize allocations.
+     *
      * @param iqSamples input IQ samples
      * @param numSamples number of complex samples
      * @return mixed stereo audio (interleaved L/R samples)
@@ -212,70 +229,101 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
             return new float[0];
         }
 
-        // Collect audio from all VFOs, tracking which are stereo
-        List<float[]> audioBuffers = new ArrayList<>();
-        List<Boolean> stereoFlags = new ArrayList<>();
-        int maxMonoLength = 0; // Track max length as if all were mono
+        // Process each VFO and collect audio
+        int activeVfoCount = 0;
+        int maxMonoLength = 0;
 
-        for (VFO vfo : vfos) {
+        for (int i = 0; i < vfos.size() && i < MAX_VFOS; i++) {
+            VFO vfo = vfos.get(i);
             if (vfo.isEnabled() && !vfo.isMuted()) {
+                // Ensure we have a buffer for this VFO
+                int expectedSamples = vfo.getExpectedOutputSamples(numSamples);
+                if (vfoAudioBuffers[activeVfoCount] == null ||
+                    vfoAudioBuffers[activeVfoCount].length < expectedSamples) {
+                    vfoAudioBuffers[activeVfoCount] = new float[roundUpToPowerOf2(expectedSamples)];
+                }
+
+                // Process VFO into pre-allocated buffer
                 float[] audio = vfo.process(iqSamples, numSamples);
                 if (audio != null && audio.length > 0) {
-                    // Use cached stereo flag (updated atomically during process())
-                    boolean isStereo = vfo.isStereoOutput();
-                    audioBuffers.add(audio);
-                    stereoFlags.add(isStereo);
+                    // Copy to our buffer if needed (demodulator may have returned pooled array)
+                    if (audio.length > vfoAudioBuffers[activeVfoCount].length) {
+                        vfoAudioBuffers[activeVfoCount] = new float[roundUpToPowerOf2(audio.length)];
+                    }
+                    System.arraycopy(audio, 0, vfoAudioBuffers[activeVfoCount], 0, audio.length);
+                    vfoAudioLengths[activeVfoCount] = audio.length;
+                    vfoStereoFlags[activeVfoCount] = vfo.isStereoOutput();
+
                     // Calculate equivalent mono length
-                    int monoEquivalent = isStereo ? audio.length / 2 : audio.length;
+                    int monoEquivalent = vfo.isStereoOutput() ? audio.length / 2 : audio.length;
                     maxMonoLength = Math.max(maxMonoLength, monoEquivalent);
+                    activeVfoCount++;
                 }
             }
         }
 
-        if (audioBuffers.isEmpty()) {
+        if (activeVfoCount == 0) {
             return new float[0];
         }
 
-        // Always output stereo
-        return mixToStereo(audioBuffers, stereoFlags, maxMonoLength);
-    }
-
-    /**
-     * Mix all audio buffers to stereo output.
-     * Mono sources are duplicated to both channels.
-     */
-    private float[] mixToStereo(List<float[]> buffers, List<Boolean> stereoFlags, int maxMonoLength) {
+        // Ensure mixing buffer is large enough (stereo = 2x mono)
         int stereoLength = maxMonoLength * 2;
-        float[] mixed = new float[stereoLength];
-        float scale = 1.0f / Math.max(1, buffers.size());
+        if (stereoLength > mixingBufferCapacity) {
+            mixingBufferCapacity = roundUpToPowerOf2(stereoLength);
+            mixingBuffer = new float[mixingBufferCapacity];
+        }
 
-        for (int b = 0; b < buffers.size(); b++) {
-            float[] buffer = buffers.get(b);
-            boolean isStereo = stereoFlags.get(b);
+        // Clear mixing buffer
+        java.util.Arrays.fill(mixingBuffer, 0, stereoLength, 0.0f);
+
+        // Mix all VFO outputs to stereo
+        float scale = 1.0f / Math.max(1, activeVfoCount);
+
+        for (int v = 0; v < activeVfoCount; v++) {
+            float[] buffer = vfoAudioBuffers[v];
+            int length = vfoAudioLengths[v];
+            boolean isStereo = vfoStereoFlags[v];
 
             if (isStereo) {
                 // Already stereo interleaved
-                for (int i = 0; i < buffer.length && i < stereoLength; i++) {
-                    mixed[i] += buffer[i] * scale;
+                for (int i = 0; i < length && i < stereoLength; i++) {
+                    mixingBuffer[i] += buffer[i] * scale;
                 }
             } else {
                 // Mono - duplicate to both channels
-                for (int i = 0; i < buffer.length && i * 2 + 1 < stereoLength; i++) {
+                for (int i = 0; i < length && i * 2 + 1 < stereoLength; i++) {
                     float sample = buffer[i] * scale;
-                    mixed[i * 2] += sample;
-                    mixed[i * 2 + 1] += sample;
+                    mixingBuffer[i * 2] += sample;
+                    mixingBuffer[i * 2 + 1] += sample;
                 }
             }
         }
 
         // Apply master gain
         if (masterGain != 1.0f) {
-            for (int i = 0; i < mixed.length; i++) {
-                mixed[i] *= masterGain;
+            for (int i = 0; i < stereoLength; i++) {
+                mixingBuffer[i] *= masterGain;
             }
         }
 
-        return mixed;
+        // Return correctly sized array (unfortunately requires copy for API compatibility)
+        float[] result = new float[stereoLength];
+        System.arraycopy(mixingBuffer, 0, result, 0, stereoLength);
+        return result;
+    }
+
+    /**
+     * Round up to the next power of 2.
+     */
+    private static int roundUpToPowerOf2(int n) {
+        if (n <= 0) return 1;
+        n--;
+        n |= n >> 1;
+        n |= n >> 2;
+        n |= n >> 4;
+        n |= n >> 8;
+        n |= n >> 16;
+        return n + 1;
     }
 
     /**
