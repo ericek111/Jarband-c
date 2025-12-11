@@ -35,9 +35,6 @@ public abstract class Demodulator implements AutoCloseable {
     /** Buffer pool for intermediate DSP buffers */
     protected final BufferPool bufferPool;
 
-    /** Output buffer pool for audio samples */
-    protected final FloatArrayPool outputPool;
-
     /** Whether the demodulator has been initialized */
     protected boolean initialized = false;
 
@@ -60,9 +57,6 @@ public abstract class Demodulator implements AutoCloseable {
     protected static final int BUF_TEMP4 = 6;
     protected static final int BUF_TEMP5 = 7;
 
-    /** Output array index */
-    protected static final int OUT_AUDIO = 0;
-
     /** Holder for number of output samples from resamplers */
     protected MemorySegment numOutputSamples;
 
@@ -80,7 +74,6 @@ public abstract class Demodulator implements AutoCloseable {
         this.bandwidth = type.getDefaultBandwidth();
         this.arena = Arena.ofShared();
         this.bufferPool = new BufferPool(arena, 16);
-        this.outputPool = new FloatArrayPool(4);
         this.numOutputSamples = arena.allocate(ValueLayout.JAVA_INT);
     }
 
@@ -96,32 +89,8 @@ public abstract class Demodulator implements AutoCloseable {
     public abstract void reset();
 
     /**
-     * Process IQ samples and produce audio samples.
-     * This method returns a newly allocated array for compatibility,
-     * but prefer using demodulateInto() for zero-allocation processing.
-     *
-     * @param iqSamples input IQ samples (interleaved I, Q as floats)
-     * @param numSamples number of complex samples
-     * @return audio samples (mono for most modes, stereo interleaved L,R for WFM)
-     */
-    public float[] demodulate(MemorySegment iqSamples, int numSamples) {
-        int maxOutputSamples = getExpectedOutputSamples(numSamples);
-        float[] output = outputPool.getArray(OUT_AUDIO, maxOutputSamples);
-        int actualSamples = demodulateInto(iqSamples, numSamples, output);
-
-        // Return a correctly-sized array (unfortunately requires copy for API compatibility)
-        // TODO: Consider changing API to return ArraySlice to avoid this copy
-        if (actualSamples == output.length) {
-            return output;
-        }
-        float[] result = new float[actualSamples];
-        System.arraycopy(output, 0, result, 0, actualSamples);
-        return result;
-    }
-
-    /**
      * Process IQ samples and write audio to a pre-allocated buffer.
-     * This is the preferred method for zero-allocation processing.
+     * Zero-allocation: all intermediate buffers are reused.
      *
      * @param iqSamples input IQ samples (interleaved I, Q as floats)
      * @param numSamples number of complex samples
@@ -129,15 +98,6 @@ public abstract class Demodulator implements AutoCloseable {
      * @return number of audio samples written to output
      */
     public abstract int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output);
-
-    /**
-     * Convenience method to demodulate from a float array.
-     */
-    public float[] demodulate(float[] iqSamples) {
-        MemorySegment segment = bufferPool.getComplexBuffer(BUF_TEMP1, iqSamples.length / 2);
-        BufferPool.copyFromFloatArray(iqSamples, segment, iqSamples.length);
-        return demodulate(segment, iqSamples.length / 2);
-    }
 
     /**
      * Get the demodulator type.

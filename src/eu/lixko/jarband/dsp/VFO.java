@@ -73,9 +73,6 @@ public class VFO implements AutoCloseable {
     /** Buffer pool for DSP processing */
     private final BufferPool bufferPool;
 
-    /** Float array pool for output audio */
-    private final FloatArrayPool outputPool;
-
     /** Whether this VFO is enabled (processing audio) */
     private boolean enabled = true;
 
@@ -95,9 +92,6 @@ public class VFO implements AutoCloseable {
     private static final int BUF_TRANSLATED = 0;
     private static final int BUF_FILTERED = 1;
     private static final int BUF_DECIMATED = 2;
-
-    /** Output array index */
-    private static final int OUT_AUDIO = 0;
 
     /** Buffer to hold number of output samples from decimator */
     private MemorySegment numDecimatedSamples;
@@ -145,7 +139,6 @@ public class VFO implements AutoCloseable {
         this.outputSampleRate = outputSampleRate;
         this.arena = Arena.ofShared();
         this.bufferPool = new BufferPool(arena, 8);
-        this.outputPool = new FloatArrayPool(4);
         this.color = VFO_COLORS[id % VFO_COLORS.length];
     }
 
@@ -209,78 +202,8 @@ public class VFO implements AutoCloseable {
     }
 
     /**
-     * Process IQ samples through this VFO.
-     * Thread-safe: uses lock to prevent concurrent access during reinitialization.
-     *
-     * @param iqSamples input IQ samples (interleaved I, Q floats)
-     * @param numSamples number of complex samples
-     * @return demodulated audio samples, or null if muted/disabled
-     */
-    public float[] process(MemorySegment iqSamples, int numSamples) {
-        if (!enabled || muted) {
-            return null;
-        }
-
-        processLock.lock();
-        try {
-            // Check again after acquiring lock (state may have changed)
-            if (!enabled || muted) {
-                return null;
-            }
-
-            if (!initialized) {
-                initializeInternal();
-            }
-
-            // Get buffers from pool (no allocation if already large enough)
-            MemorySegment translatedBuffer = bufferPool.getComplexBuffer(BUF_TRANSLATED, numSamples);
-            MemorySegment filteredBuffer = bufferPool.getComplexBuffer(BUF_FILTERED, numSamples);
-
-            // Step 1: Frequency translation (mix down to baseband)
-            LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples, translatedBuffer, numSamples);
-
-            // Step 2: Channel filter
-            LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filteredBuffer);
-
-            // Step 3: Decimation (if applicable)
-            MemorySegment demodInput;
-            int demodInputSamples;
-
-            if (decimator != null) {
-                int maxDecimatedSize = (int) (numSamples / decimationRatio) + 64;
-                MemorySegment decimatedBuffer = bufferPool.getComplexBuffer(BUF_DECIMATED, maxDecimatedSize);
-
-                LiquidDsp.msresamp_crcf_execute(decimator, filteredBuffer, numSamples,
-                        decimatedBuffer, numDecimatedSamples);
-                demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
-                demodInput = decimatedBuffer;
-            } else {
-                demodInput = filteredBuffer;
-                demodInputSamples = numSamples;
-            }
-
-            // Step 4: Demodulate
-            float[] audio = demodulator.demodulate(demodInput, demodInputSamples);
-
-            // Step 5: Apply VFO gain
-            if (gain != 1.0f && audio != null) {
-                for (int i = 0; i < audio.length; i++) {
-                    audio[i] *= gain;
-                }
-            }
-
-            // Cache stereo flag while we hold the lock
-            cachedIsStereo = demodulator.isStereo();
-
-            return audio;
-        } finally {
-            processLock.unlock();
-        }
-    }
-
-    /**
-     * Process IQ samples and write directly to an output buffer.
-     * This is the zero-allocation version for hot paths.
+     * Process IQ samples and write audio to output buffer.
+     * Zero-allocation: uses pre-allocated buffers throughout.
      *
      * @param iqSamples input IQ samples
      * @param numSamples number of complex samples

@@ -154,18 +154,28 @@ public class AudioOutput implements AutoCloseable {
      * Write audio samples to the output.
      * This method is non-blocking; samples are queued for playback.
      *
-     * Uses pre-allocated buffers to minimize allocations.
-     *
      * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
      */
     public void write(float[] samples) {
-        if (!running.get() || samples == null || samples.length == 0) {
+        if (samples == null) return;
+        write(samples, samples.length);
+    }
+
+    /**
+     * Write audio samples to the output with explicit length.
+     * Zero-allocation: uses pre-allocated conversion buffer.
+     *
+     * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
+     * @param length number of valid samples in the buffer
+     */
+    public void write(float[] samples, int length) {
+        if (!running.get() || samples == null || length == 0) {
             return;
         }
 
         // Ensure frame alignment: for stereo (2 channels), we need an even number of samples
         int frameSize = channels; // samples per frame
-        int alignedLength = (samples.length / frameSize) * frameSize;
+        int alignedLength = (length / frameSize) * frameSize;
         if (alignedLength == 0) {
             return; // Not enough samples for even one frame
         }

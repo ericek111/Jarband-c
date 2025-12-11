@@ -16,8 +16,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * - Notify listeners of VFO changes
  *
  * Buffer management:
- * - Uses pre-allocated mixing buffer to avoid allocations in hot path
- * - Reuses VFO output buffers when possible
+ * - Zero-allocation during normal operation
+ * - Pre-allocated buffers grow on demand but are never shrunk
+ * - Output is written directly to internal buffer, returned as slice
  */
 public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
 
@@ -42,14 +43,16 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     /** Maximum number of VFOs allowed */
     private static final int MAX_VFOS = 16;
 
-    /** Pre-allocated mixing buffer for stereo output */
-    private float[] mixingBuffer;
-    private int mixingBufferCapacity;
+    /** Pre-allocated output buffer for stereo audio (also used for mixing) */
+    private float[] outputBuffer;
+    private int outputBufferCapacity;
 
     /** Pre-allocated per-VFO audio buffers */
     private final float[][] vfoAudioBuffers = new float[MAX_VFOS][];
-    private final int[] vfoAudioLengths = new int[MAX_VFOS];
-    private final boolean[] vfoStereoFlags = new boolean[MAX_VFOS];
+    private final int[] vfoBufferCapacities = new int[MAX_VFOS];
+
+    /** Result of last processAll() - contains buffer and valid length */
+    private final AudioBuffer lastResult = new AudioBuffer();
 
     /**
      * Create a VFO manager.
@@ -60,9 +63,9 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     public VFOManager(double inputSampleRate, double outputSampleRate) {
         this.inputSampleRate = inputSampleRate;
         this.outputSampleRate = outputSampleRate;
-        // Initial mixing buffer size (will grow as needed)
-        this.mixingBufferCapacity = 8192;
-        this.mixingBuffer = new float[mixingBufferCapacity];
+        // Initial buffer size (will grow as needed)
+        this.outputBufferCapacity = 8192;
+        this.outputBuffer = new float[outputBufferCapacity];
     }
 
     /**
@@ -216,85 +219,95 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
 
     /**
      * Process IQ samples through all VFOs and mix the audio.
-     * Always outputs stereo interleaved audio for consistent AudioOutput interface.
+     * Zero-allocation: returns a reference to an internal buffer with valid length.
      *
-     * This implementation uses pre-allocated buffers to minimize allocations.
+     * IMPORTANT: The returned AudioBuffer is reused on the next call.
+     * Process or copy the data before calling processAll() again.
      *
      * @param iqSamples input IQ samples
      * @param numSamples number of complex samples
-     * @return mixed stereo audio (interleaved L/R samples)
+     * @return AudioBuffer containing stereo interleaved audio (L/R samples)
      */
-    public float[] processAll(MemorySegment iqSamples, int numSamples) {
+    public AudioBuffer processAll(MemorySegment iqSamples, int numSamples) {
         if (vfos.isEmpty()) {
-            return new float[0];
+            lastResult.samples = outputBuffer;
+            lastResult.length = 0;
+            return lastResult;
         }
 
-        // Process each VFO and collect audio
+        // Calculate max expected output size and ensure buffers are large enough
+        int maxExpectedStereo = 0;
+        for (VFO vfo : vfos) {
+            if (vfo.isEnabled() && !vfo.isMuted()) {
+                int expected = vfo.getExpectedOutputSamples(numSamples);
+                // Convert to stereo equivalent
+                int stereoExpected = vfo.isStereoOutput() ? expected : expected * 2;
+                maxExpectedStereo = Math.max(maxExpectedStereo, stereoExpected);
+            }
+        }
+
+        // Ensure output buffer is large enough
+        ensureOutputCapacity(maxExpectedStereo);
+
+        // Process each VFO
         int activeVfoCount = 0;
         int maxMonoLength = 0;
+        int[] vfoLengths = new int[MAX_VFOS];
+        boolean[] vfoStereo = new boolean[MAX_VFOS];
 
         for (int i = 0; i < vfos.size() && i < MAX_VFOS; i++) {
             VFO vfo = vfos.get(i);
-            if (vfo.isEnabled() && !vfo.isMuted()) {
-                // Ensure we have a buffer for this VFO
-                int expectedSamples = vfo.getExpectedOutputSamples(numSamples);
-                if (vfoAudioBuffers[activeVfoCount] == null ||
-                    vfoAudioBuffers[activeVfoCount].length < expectedSamples) {
-                    vfoAudioBuffers[activeVfoCount] = new float[roundUpToPowerOf2(expectedSamples)];
-                }
+            if (!vfo.isEnabled() || vfo.isMuted()) {
+                continue;
+            }
 
-                // Process VFO into pre-allocated buffer
-                float[] audio = vfo.process(iqSamples, numSamples);
-                if (audio != null && audio.length > 0) {
-                    // Copy to our buffer if needed (demodulator may have returned pooled array)
-                    if (audio.length > vfoAudioBuffers[activeVfoCount].length) {
-                        vfoAudioBuffers[activeVfoCount] = new float[roundUpToPowerOf2(audio.length)];
-                    }
-                    System.arraycopy(audio, 0, vfoAudioBuffers[activeVfoCount], 0, audio.length);
-                    vfoAudioLengths[activeVfoCount] = audio.length;
-                    vfoStereoFlags[activeVfoCount] = vfo.isStereoOutput();
+            // Ensure VFO buffer is large enough
+            int expectedSamples = vfo.getExpectedOutputSamples(numSamples);
+            ensureVfoBufferCapacity(activeVfoCount, expectedSamples);
 
-                    // Calculate equivalent mono length
-                    int monoEquivalent = vfo.isStereoOutput() ? audio.length / 2 : audio.length;
-                    maxMonoLength = Math.max(maxMonoLength, monoEquivalent);
-                    activeVfoCount++;
-                }
+            // Process directly into pre-allocated buffer
+            int audioSamples = vfo.processInto(iqSamples, numSamples, vfoAudioBuffers[activeVfoCount]);
+
+            if (audioSamples > 0) {
+                vfoLengths[activeVfoCount] = audioSamples;
+                vfoStereo[activeVfoCount] = vfo.isStereoOutput();
+
+                int monoEquivalent = vfoStereo[activeVfoCount] ? audioSamples / 2 : audioSamples;
+                maxMonoLength = Math.max(maxMonoLength, monoEquivalent);
+                activeVfoCount++;
             }
         }
 
         if (activeVfoCount == 0) {
-            return new float[0];
+            lastResult.samples = outputBuffer;
+            lastResult.length = 0;
+            return lastResult;
         }
 
-        // Ensure mixing buffer is large enough (stereo = 2x mono)
+        // Mix to stereo output
         int stereoLength = maxMonoLength * 2;
-        if (stereoLength > mixingBufferCapacity) {
-            mixingBufferCapacity = roundUpToPowerOf2(stereoLength);
-            mixingBuffer = new float[mixingBufferCapacity];
-        }
+        float scale = 1.0f / activeVfoCount;
 
-        // Clear mixing buffer
-        java.util.Arrays.fill(mixingBuffer, 0, stereoLength, 0.0f);
+        // Clear output buffer
+        java.util.Arrays.fill(outputBuffer, 0, stereoLength, 0.0f);
 
-        // Mix all VFO outputs to stereo
-        float scale = 1.0f / Math.max(1, activeVfoCount);
-
+        // Mix all VFO outputs
         for (int v = 0; v < activeVfoCount; v++) {
             float[] buffer = vfoAudioBuffers[v];
-            int length = vfoAudioLengths[v];
-            boolean isStereo = vfoStereoFlags[v];
+            int length = vfoLengths[v];
+            boolean isStereo = vfoStereo[v];
 
             if (isStereo) {
                 // Already stereo interleaved
                 for (int i = 0; i < length && i < stereoLength; i++) {
-                    mixingBuffer[i] += buffer[i] * scale;
+                    outputBuffer[i] += buffer[i] * scale;
                 }
             } else {
                 // Mono - duplicate to both channels
                 for (int i = 0; i < length && i * 2 + 1 < stereoLength; i++) {
                     float sample = buffer[i] * scale;
-                    mixingBuffer[i * 2] += sample;
-                    mixingBuffer[i * 2 + 1] += sample;
+                    outputBuffer[i * 2] += sample;
+                    outputBuffer[i * 2 + 1] += sample;
                 }
             }
         }
@@ -302,14 +315,34 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
         // Apply master gain
         if (masterGain != 1.0f) {
             for (int i = 0; i < stereoLength; i++) {
-                mixingBuffer[i] *= masterGain;
+                outputBuffer[i] *= masterGain;
             }
         }
 
-        // Return correctly sized array (unfortunately requires copy for API compatibility)
-        float[] result = new float[stereoLength];
-        System.arraycopy(mixingBuffer, 0, result, 0, stereoLength);
-        return result;
+        lastResult.samples = outputBuffer;
+        lastResult.length = stereoLength;
+        return lastResult;
+    }
+
+    /**
+     * Ensure output buffer has sufficient capacity.
+     */
+    private void ensureOutputCapacity(int required) {
+        if (required > outputBufferCapacity) {
+            outputBufferCapacity = roundUpToPowerOf2(required);
+            outputBuffer = new float[outputBufferCapacity];
+        }
+    }
+
+    /**
+     * Ensure VFO buffer at index has sufficient capacity.
+     */
+    private void ensureVfoBufferCapacity(int index, int required) {
+        if (vfoAudioBuffers[index] == null || vfoBufferCapacities[index] < required) {
+            int newCapacity = roundUpToPowerOf2(required);
+            vfoAudioBuffers[index] = new float[newCapacity];
+            vfoBufferCapacities[index] = newCapacity;
+        }
     }
 
     /**
@@ -403,6 +436,17 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
         default void onVFORemoved(VFO vfo) {}
         default void onVFOChanged(VFO vfo) {}
         default void onVFOSelectionChanged(VFO selectedVfo) {}
+    }
+
+    /**
+     * Audio buffer result - contains a reference to internal buffer and valid length.
+     * Reused across calls to avoid allocation.
+     */
+    public static class AudioBuffer {
+        /** The sample buffer (may be larger than length) */
+        public float[] samples;
+        /** Number of valid samples in the buffer */
+        public int length;
     }
 
     @Override
