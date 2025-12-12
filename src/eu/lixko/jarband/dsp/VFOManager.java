@@ -25,12 +25,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     /** Maximum number of VFOs allowed */
     private static final int MAX_VFOS = 16;
 
-    /** Maximum number of listeners */
-    private static final int MAX_LISTENERS = 16;
-
-    /** Fixed-size array of VFOs (avoids iterator allocation) */
-    private final VFO[] vfos = new VFO[MAX_VFOS];
-    private int vfoCount = 0;
+    /** List of all VFOs - use indexed access to avoid iterator allocation */
+    private final List<VFO> vfos = Collections.synchronizedList(new ArrayList<>());
 
     /** Currently selected VFO (for UI interaction) */
     private VFO selectedVfo = null;
@@ -44,9 +40,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     /** Master gain for mixed audio */
     private float masterGain = 1.0f;
 
-    /** Fixed-size array of listeners (avoids iterator allocation) */
-    private final VFOManagerListener[] listeners = new VFOManagerListener[MAX_LISTENERS];
-    private int listenerCount = 0;
+    /** Listeners for VFO manager events - use indexed access to avoid iterator allocation */
+    private final List<VFOManagerListener> listeners = Collections.synchronizedList(new ArrayList<>());
 
     /** Pre-allocated output buffer for stereo audio (also used for mixing) */
     private float[] outputBuffer;
@@ -85,7 +80,7 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * @return the created VFO, or null if max VFOs reached
      */
     public VFO createVFO(double frequencyOffset, DemodulatorType type) {
-        if (vfoCount >= MAX_VFOS) {
+        if (vfos.size() >= MAX_VFOS) {
             return null;
         }
 
@@ -93,10 +88,10 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
         vfo.setChangeListener(this);
         vfo.initialize();
 
-        vfos[vfoCount++] = vfo;
+        vfos.add(vfo);
 
         // Auto-select if this is the only VFO
-        if (vfoCount == 1) {
+        if (vfos.size() == 1) {
             setSelectedVFO(vfo);
         }
 
@@ -108,24 +103,10 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * Remove a VFO.
      */
     public void removeVFO(VFO vfo) {
-        int index = -1;
-        for (int i = 0; i < vfoCount; i++) {
-            if (vfos[i] == vfo) {
-                index = i;
-                break;
-            }
-        }
-
-        if (index >= 0) {
-            // Shift elements down
-            for (int i = index; i < vfoCount - 1; i++) {
-                vfos[i] = vfos[i + 1];
-            }
-            vfos[--vfoCount] = null;
-
+        if (vfos.remove(vfo)) {
             // Update selection if needed
             if (selectedVfo == vfo) {
-                selectedVfo = vfoCount == 0 ? null : vfos[0];
+                selectedVfo = vfos.isEmpty() ? null : vfos.get(0);
                 if (selectedVfo != null) {
                     selectedVfo.setSelected(true);
                 }
@@ -150,30 +131,28 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * Get a VFO by ID.
      */
     public VFO getVFO(int vfoId) {
-        for (int i = 0; i < vfoCount; i++) {
-            if (vfos[i].getId() == vfoId) {
-                return vfos[i];
+        int size = vfos.size();
+        for (int i = 0; i < size; i++) {
+            VFO vfo = vfos.get(i);
+            if (vfo.getId() == vfoId) {
+                return vfo;
             }
         }
         return null;
     }
 
     /**
-     * Get all VFOs as a list (creates a new list - not for hot path use).
+     * Get all VFOs (unmodifiable view).
      */
     public List<VFO> getVFOs() {
-        List<VFO> list = new ArrayList<>(vfoCount);
-        for (int i = 0; i < vfoCount; i++) {
-            list.add(vfos[i]);
-        }
-        return Collections.unmodifiableList(list);
+        return Collections.unmodifiableList(vfos);
     }
 
     /**
      * Get the number of VFOs.
      */
     public int getVFOCount() {
-        return vfoCount;
+        return vfos.size();
     }
 
     /**
@@ -214,9 +193,11 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * @return the VFO containing this frequency, or null
      */
     public VFO findVFOAtFrequency(double frequencyOffset) {
-        for (int i = 0; i < vfoCount; i++) {
-            if (vfos[i].containsFrequency(frequencyOffset)) {
-                return vfos[i];
+        int size = vfos.size();
+        for (int i = 0; i < size; i++) {
+            VFO vfo = vfos.get(i);
+            if (vfo.containsFrequency(frequencyOffset)) {
+                return vfo;
             }
         }
         return null;
@@ -230,8 +211,9 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * @return array of [VFO, edge] where edge is -1 for left, 0 for center, 1 for right, or null
      */
     public Object[] findVFONearEdge(double frequencyOffset, double tolerance) {
-        for (int i = 0; i < vfoCount; i++) {
-            VFO vfo = vfos[i];
+        int size = vfos.size();
+        for (int i = 0; i < size; i++) {
+            VFO vfo = vfos.get(i);
             if (vfo.isNearLeftEdge(frequencyOffset, tolerance)) {
                 return new Object[]{vfo, -1};
             }
@@ -257,7 +239,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * @return AudioBuffer containing stereo interleaved audio (L/R samples)
      */
     public AudioBuffer processAll(MemorySegment iqSamples, int numSamples) {
-        if (vfoCount == 0) {
+        int size = vfos.size();
+        if (size == 0) {
             lastResult.samples = outputBuffer;
             lastResult.length = 0;
             return lastResult;
@@ -265,8 +248,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
 
         // Calculate max expected output size and ensure buffers are large enough
         int maxExpectedStereo = 0;
-        for (int i = 0; i < vfoCount; i++) {
-            VFO vfo = vfos[i];
+        for (int i = 0; i < size; i++) {
+            VFO vfo = vfos.get(i);
             if (vfo.isEnabled() && !vfo.isMuted()) {
                 int expected = vfo.getExpectedOutputSamples(numSamples);
                 // Convert to stereo equivalent
@@ -282,8 +265,8 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
         int activeVfoCount = 0;
         int maxMonoLength = 0;
 
-        for (int i = 0; i < vfoCount; i++) {
-            VFO vfo = vfos[i];
+        for (int i = 0; i < size && activeVfoCount < MAX_VFOS; i++) {
+            VFO vfo = vfos.get(i);
             if (!vfo.isEnabled() || vfo.isMuted()) {
                 continue;
             }
@@ -392,8 +375,9 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     public void setInputSampleRate(double sampleRate) {
         if (this.inputSampleRate != sampleRate) {
             this.inputSampleRate = sampleRate;
-            for (int i = 0; i < vfoCount; i++) {
-                vfos[i].setInputSampleRate(sampleRate);
+            int size = vfos.size();
+            for (int i = 0; i < size; i++) {
+                vfos.get(i).setInputSampleRate(sampleRate);
             }
         }
     }
@@ -424,45 +408,38 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     // ========== Manager Listeners ==========
 
     public void addListener(VFOManagerListener listener) {
-        if (listenerCount < MAX_LISTENERS) {
-            listeners[listenerCount++] = listener;
-        }
+        listeners.add(listener);
     }
 
     public void removeListener(VFOManagerListener listener) {
-        for (int i = 0; i < listenerCount; i++) {
-            if (listeners[i] == listener) {
-                // Shift elements down
-                for (int j = i; j < listenerCount - 1; j++) {
-                    listeners[j] = listeners[j + 1];
-                }
-                listeners[--listenerCount] = null;
-                break;
-            }
-        }
+        listeners.remove(listener);
     }
 
     private void notifyVFOAdded(VFO vfo) {
-        for (int i = 0; i < listenerCount; i++) {
-            listeners[i].onVFOAdded(vfo);
+        int size = listeners.size();
+        for (int i = 0; i < size; i++) {
+            listeners.get(i).onVFOAdded(vfo);
         }
     }
 
     private void notifyVFORemoved(VFO vfo) {
-        for (int i = 0; i < listenerCount; i++) {
-            listeners[i].onVFORemoved(vfo);
+        int size = listeners.size();
+        for (int i = 0; i < size; i++) {
+            listeners.get(i).onVFORemoved(vfo);
         }
     }
 
     private void notifyVFOChanged(VFO vfo) {
-        for (int i = 0; i < listenerCount; i++) {
-            listeners[i].onVFOChanged(vfo);
+        int size = listeners.size();
+        for (int i = 0; i < size; i++) {
+            listeners.get(i).onVFOChanged(vfo);
         }
     }
 
     private void notifySelectionChanged(VFO vfo) {
-        for (int i = 0; i < listenerCount; i++) {
-            listeners[i].onVFOSelectionChanged(vfo);
+        int size = listeners.size();
+        for (int i = 0; i < size; i++) {
+            listeners.get(i).onVFOSelectionChanged(vfo);
         }
     }
 
@@ -489,11 +466,11 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
 
     @Override
     public void close() {
-        for (int i = 0; i < vfoCount; i++) {
-            vfos[i].close();
-            vfos[i] = null;
+        int size = vfos.size();
+        for (int i = 0; i < size; i++) {
+            vfos.get(i).close();
         }
-        vfoCount = 0;
+        vfos.clear();
         selectedVfo = null;
     }
 }
