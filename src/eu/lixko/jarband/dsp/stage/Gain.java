@@ -46,8 +46,7 @@ public class Gain extends AbstractDspStage implements RealToRealStage {
     @Override
     public int process(MemorySegment input, int numSamples, MemorySegment output) {
         if (gain == 1.0f) {
-            // Unity gain: use VOLK optimized copy
-            Volk.volk_32f_copy(output, input, numSamples);
+            MemorySegment.copy(input, 0, output, 0, numSamples * Float.BYTES);
         } else {
             // Use VOLK SIMD-optimized scalar multiply
             Volk.volk_32f_s32f_multiply_32f(output, input, gain, numSamples);

@@ -237,23 +237,6 @@ public class Volk {
 		}
     }
 
-    // ========== Copy memory (optimized memcpy) ==========
-    private static ApiMethod volk_32f_copy = new ApiMethod(1, "volk_32f_copy", FunctionDescriptor.ofVoid(
-        ValueLayout.ADDRESS,
-        ValueLayout.ADDRESS,
-        ValueLayout.JAVA_INT
-    ));
-    /**
-     * Copy real vector: dst[i] = src[i]
-     */
-    public static void volk_32f_copy(MemorySegment dst, MemorySegment src, int num_points) {
-        try {
-			volk_32f_copy.HANDLE.invokeExact(dst, src, num_points);
-		} catch (Throwable e) {
-			throw new RuntimeException(e);
-		}
-    }
-
     // ========== Square root (for magnitude from squared) ==========
     private static ApiMethod volk_32f_sqrt_32f = new ApiMethod(1, "volk_32f_sqrt_32f", FunctionDescriptor.ofVoid(
         ValueLayout.ADDRESS,
