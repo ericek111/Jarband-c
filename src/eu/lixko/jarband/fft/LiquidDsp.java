@@ -813,6 +813,200 @@ public class LiquidDsp {
 		}
     }
 
+    private static ApiMethod nco_crcf_step = new ApiMethod("nco_crcf_step", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS
+    ));
+    /**
+     * Step the NCO forward by one sample.
+     */
+    public static int nco_crcf_step(MemorySegment q) {
+        try {
+            return (int) nco_crcf_step.HANDLE.invokeExact(q);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static ApiMethod nco_crcf_cexpf = new ApiMethod("nco_crcf_cexpf", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS
+    ));
+    /**
+     * Get the current NCO output as complex exponential.
+     * @param q NCO object
+     * @param y output complex sample (2 floats: real, imag)
+     */
+    public static int nco_crcf_cexpf(MemorySegment q, MemorySegment y) {
+        try {
+            return (int) nco_crcf_cexpf.HANDLE.invokeExact(q, y);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static ApiMethod nco_crcf_pll_step = new ApiMethod("nco_crcf_pll_step", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_FLOAT
+    ));
+    /**
+     * Step the NCO's internal PLL with phase error.
+     * @param q NCO object
+     * @param dphi phase error
+     */
+    public static int nco_crcf_pll_step(MemorySegment q, float dphi) {
+        try {
+            return (int) nco_crcf_pll_step.HANDLE.invokeExact(q, dphi);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static ApiMethod nco_crcf_pll_set_bandwidth = new ApiMethod("nco_crcf_pll_set_bandwidth", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_FLOAT
+    ));
+    /**
+     * Set the PLL bandwidth.
+     */
+    public static int nco_crcf_pll_set_bandwidth(MemorySegment q, float bw) {
+        try {
+            return (int) nco_crcf_pll_set_bandwidth.HANDLE.invokeExact(q, bw);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static ApiMethod nco_crcf_mix_down = new ApiMethod("nco_crcf_mix_down", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS
+    ));
+    /**
+     * Mix down a single complex sample.
+     * @param q NCO object
+     * @param x input complex sample
+     * @param y output complex sample
+     */
+    public static int nco_crcf_mix_down(MemorySegment q, MemorySegment x, MemorySegment y) {
+        try {
+            return (int) nco_crcf_mix_down.HANDLE.invokeExact(q, x, y);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    // ========== Hilbert Transform single-sample operations ==========
+
+    private static ApiMethod firhilbf_r2c_execute = new ApiMethod("firhilbf_r2c_execute", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_FLOAT,
+        ValueLayout.ADDRESS
+    ));
+    /**
+     * Execute Hilbert transform: real to complex (single sample).
+     * @param q hilbert object
+     * @param x input real sample
+     * @param y output complex sample (2 floats: real, imag)
+     */
+    public static int firhilbf_r2c_execute(MemorySegment q, float x, MemorySegment y) {
+        try {
+            return (int) firhilbf_r2c_execute.HANDLE.invokeExact(q, x, y);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static ApiMethod firhilbf_c2r_execute = new ApiMethod("firhilbf_c2r_execute", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS
+    ));
+    /**
+     * Execute Hilbert transform: complex to real (single sample).
+     * @param q hilbert object
+     * @param x input complex sample (2 floats: real, imag)
+     * @param y output real sample (pointer to float)
+     */
+    public static int firhilbf_c2r_execute(MemorySegment q, MemorySegment x, MemorySegment y) {
+        try {
+            return (int) firhilbf_c2r_execute.HANDLE.invokeExact(q, x, y);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    // ========== IIR Filter (iirfilt_crcf) - Complex input, complex output ==========
+
+    private static ApiMethod iirfilt_crcf_create_prototype = new ApiMethod("iirfilt_crcf_create_prototype", FunctionDescriptor.of(
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT,   // ftype (butter=0, cheby1=1, etc)
+        ValueLayout.JAVA_INT,   // btype (lowpass=0, highpass=1, bandpass=2, bandstop=3)
+        ValueLayout.JAVA_INT,   // format (sos=0, tf=1)
+        ValueLayout.JAVA_INT,   // order
+        ValueLayout.JAVA_FLOAT, // fc (cutoff)
+        ValueLayout.JAVA_FLOAT, // f0 (center for bandpass)
+        ValueLayout.JAVA_FLOAT, // Ap (passband ripple)
+        ValueLayout.JAVA_FLOAT  // As (stopband attenuation)
+    ));
+    /**
+     * Create a complex IIR filter using standard prototype.
+     * @param ftype filter type: 0=butter, 1=cheby1, 2=cheby2, 3=ellip, 4=bessel
+     * @param btype band type: 0=lowpass, 1=highpass, 2=bandpass, 3=bandstop
+     * @param format 0=second-order sections, 1=transfer function
+     * @param order filter order
+     * @param fc cutoff frequency (normalized, 0 < fc < 0.5)
+     * @param f0 center frequency for bandpass/bandstop
+     * @param Ap passband ripple in dB
+     * @param As stopband attenuation in dB
+     */
+    public static MemorySegment iirfilt_crcf_create_prototype(int ftype, int btype, int format,
+            int order, float fc, float f0, float Ap, float As) {
+        return (MemorySegment) NativeUtils.call(iirfilt_crcf_create_prototype, ftype, btype, format, order, fc, f0, Ap, As);
+    }
+
+    private static ApiMethod iirfilt_crcf_destroy = new ApiMethod("iirfilt_crcf_destroy", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS
+    ));
+    public static int iirfilt_crcf_destroy(MemorySegment q) {
+        return (int) NativeUtils.call(iirfilt_crcf_destroy, q);
+    }
+
+    private static ApiMethod iirfilt_crcf_reset = new ApiMethod("iirfilt_crcf_reset", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS
+    ));
+    public static int iirfilt_crcf_reset(MemorySegment q) {
+        return (int) NativeUtils.call(iirfilt_crcf_reset, q);
+    }
+
+    private static ApiMethod iirfilt_crcf_execute = new ApiMethod("iirfilt_crcf_execute", FunctionDescriptor.of(
+        ValueLayout.JAVA_INT,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS
+    ));
+    /**
+     * Execute IIR filter on a single complex sample.
+     * @param q filter object
+     * @param x input complex sample (2 floats)
+     * @param y output complex sample (2 floats)
+     */
+    public static int iirfilt_crcf_execute(MemorySegment q, MemorySegment x, MemorySegment y) {
+        try {
+            return (int) iirfilt_crcf_execute.HANDLE.invokeExact(q, x, y);
+        } catch (Throwable e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     // ========== Amplitude Demodulator (ampmodem) ==========
 
     private static ApiMethod ampmodem_create = new ApiMethod("ampmodem_create", FunctionDescriptor.of(

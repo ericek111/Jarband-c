@@ -8,24 +8,26 @@ import eu.lixko.jarband.fft.LiquidDsp;
 import eu.lixko.jarband.fft.Volk;
 
 /**
- * FM Stereo Multiplex decoder using VOLK SIMD operations.
+ * FM Stereo Multiplex decoder using PLL-based pilot tracking.
+ * Based on CubicSDR's approach for better stereo separation and lock.
  *
  * Decodes FM stereo multiplex signal structure:
  * - L+R (mono): 30 Hz - 15 kHz
  * - Pilot tone: 19 kHz
  * - L-R (stereo difference): 23-53 kHz (38 kHz ± 15 kHz)
  *
- * Outputs to SEPARATE left and right buffers (not interleaved).
- * This allows downstream processing (de-emphasis, resampling) to work
- * on each channel independently without wasteful interleave/deinterleave cycles.
+ * Processing:
+ * 1. Hilbert transform (real → analytic signal)
+ * 2. Bandpass filter to extract 19 kHz pilot
+ * 3. PLL locks onto pilot for coherent demodulation
+ * 4. Double mix-down (2×19 kHz = 38 kHz) extracts L-R
+ * 5. Hilbert transform back to real
+ * 6. Stereo matrix: L = mono + diff, R = mono - diff
  */
 public class StereoDecoder implements AutoCloseable {
 
     /** Pilot tone frequency */
     private static final double PILOT_FREQ = 19000.0;
-
-    /** Stereo subcarrier frequency (2x pilot) */
-    private static final double STEREO_FREQ = 38000.0;
 
     /** Audio bandwidth */
     private static final double AUDIO_BANDWIDTH = 15000.0;
@@ -34,20 +36,28 @@ public class StereoDecoder implements AutoCloseable {
     private final double sampleRate;
 
     // DSP components
-    private MemorySegment monoFilter;       // L+R extraction
-    private MemorySegment stereoNco;        // 38 kHz oscillator
-    private MemorySegment stereoLpFilter;   // L-R extraction
+    private MemorySegment monoFilter;        // L+R low-pass
+    private MemorySegment hilbertR2C;        // Real to complex Hilbert
+    private MemorySegment hilbertC2R;        // Complex to real Hilbert
+    private MemorySegment pilotBpf;          // 19 kHz pilot bandpass (IIR)
+    private MemorySegment pilotPll;          // PLL NCO locked to pilot
+    private MemorySegment stereoLpFilter;    // L-R low-pass after demod
 
-    // Working buffers
+    // Working buffers - single complex samples for per-sample processing
+    private MemorySegment complexSample;     // Complex sample (2 floats)
+    private MemorySegment complexSample2;    // Second complex sample
+    private MemorySegment complexSample3;    // Third complex sample
+    private MemorySegment realSample;        // Single real sample
+
+    // Bulk working buffers
     private MemorySegment monoBuffer;
     private MemorySegment stereoDiffBuffer;
     private MemorySegment scaledDiffBuffer;
-    private MemorySegment mixedBuffer;      // Complex buffer for NCO mixing
 
-    // Pilot detection state
-    private float pilotPhase = 0.0f;
+    // State
     private boolean stereoDetected = false;
     private float stereoBlend = 0.0f;
+    private float pilotLevel = 0.0f;
 
     // Buffer size tracking
     private int currentBufferSize = 0;
@@ -65,21 +75,47 @@ public class StereoDecoder implements AutoCloseable {
     }
 
     /**
-     * Initialize the decoder. Called automatically on first process.
+     * Initialize the decoder.
      */
     public void initialize() {
         if (initialized) return;
 
-        // Mono (L+R) filter - 15 kHz low-pass
+        // Allocate single-sample buffers for per-sample processing
+        complexSample = arena.allocate(2 * Float.BYTES);
+        complexSample2 = arena.allocate(2 * Float.BYTES);
+        complexSample3 = arena.allocate(2 * Float.BYTES);
+        realSample = arena.allocate(Float.BYTES);
+
+        // Mono (L+R) low-pass filter - 15 kHz
         float monoNormalized = (float) (AUDIO_BANDWIDTH / sampleRate);
         monoFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, monoNormalized, 60.0f, 0.0f);
 
-        // NCO for stereo subcarrier
-        stereoNco = LiquidDsp.nco_crcf_create(0);
-        float stereoFreq = (float) (2.0 * Math.PI * STEREO_FREQ / sampleRate);
-        LiquidDsp.nco_crcf_set_frequency(stereoNco, stereoFreq);
+        // Hilbert transforms for real ↔ complex conversion
+        hilbertR2C = LiquidDsp.firhilbf_create(5, 60.0f);
+        hilbertC2R = LiquidDsp.firhilbf_create(5, 60.0f);
 
-        // Stereo difference low-pass filter
+        // Pilot bandpass filter (IIR) - narrow band around 19 kHz
+        // Using Butterworth bandpass: order 4, centered at 19kHz, bandwidth ~200Hz
+        float pilotNormalized = (float) (PILOT_FREQ / sampleRate);
+        float pilotBw = (float) (200.0 / sampleRate); // Narrow bandwidth
+        pilotBpf = LiquidDsp.iirfilt_crcf_create_prototype(
+            0,  // Butterworth
+            2,  // Bandpass
+            0,  // Second-order sections
+            4,  // Order
+            pilotBw,           // Bandwidth (fc)
+            pilotNormalized,   // Center frequency (f0)
+            1.0f,              // Passband ripple (not used for Butterworth)
+            40.0f              // Stopband attenuation
+        );
+
+        // PLL NCO for pilot tracking - starts at 19 kHz
+        pilotPll = LiquidDsp.nco_crcf_create(0);
+        float pilotOmega = (float) (2.0 * Math.PI * PILOT_FREQ / sampleRate);
+        LiquidDsp.nco_crcf_set_frequency(pilotPll, pilotOmega);
+        LiquidDsp.nco_crcf_pll_set_bandwidth(pilotPll, 0.001f); // Tight PLL bandwidth
+
+        // Stereo difference low-pass filter - 15 kHz
         float stereoNormalized = (float) (AUDIO_BANDWIDTH / sampleRate);
         stereoLpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, stereoNormalized, 60.0f, 0.0f);
 
@@ -87,7 +123,7 @@ public class StereoDecoder implements AutoCloseable {
     }
 
     /**
-     * Process MPX input and output to SEPARATE left and right buffers.
+     * Process MPX input and output to separate left and right buffers.
      *
      * @param mpxInput demodulated FM multiplex signal
      * @param numSamples number of input samples
@@ -99,86 +135,88 @@ public class StereoDecoder implements AutoCloseable {
         if (!initialized) initialize();
         ensureBuffers(numSamples);
 
-        // Extract mono (L+R)
+        // Extract mono (L+R) with low-pass filter
         LiquidDsp.firfilt_rrrf_execute_block(monoFilter, mpxInput, numSamples, monoBuffer);
 
-        // Detect pilot tone
-        detectPilot(mpxInput, numSamples);
+        // Process stereo difference with PLL-based pilot tracking
+        float pilotEnergySum = 0.0f;
 
-        // Extract stereo difference (L-R) via 38 kHz mixing
-        extractStereoDiff(mpxInput, numSamples);
+        for (int i = 0; i < numSamples; i++) {
+            float sample = mpxInput.getAtIndex(ValueLayout.JAVA_FLOAT, i);
 
-        // Stereo matrix using VOLK SIMD operations:
-        // L = mono + blend * diff
-        // R = mono - blend * diff
+            // Real → Complex via Hilbert transform
+            LiquidDsp.firhilbf_r2c_execute(hilbertR2C, sample, complexSample);
 
-        // Scale diff by stereo blend factor
-        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, stereoDiffBuffer, stereoBlend, numSamples);
+            // Bandpass filter to extract 19 kHz pilot
+            LiquidDsp.iirfilt_crcf_execute(pilotBpf, complexSample, complexSample2);
 
-        // L = mono + scaledDiff (output directly to leftOut)
+            // Get current PLL output
+            LiquidDsp.nco_crcf_cexpf(pilotPll, complexSample3);
+
+            // Conjugate multiply: u = v * conj(w) for phase error
+            float vr = complexSample2.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
+            float vi = complexSample2.getAtIndex(ValueLayout.JAVA_FLOAT, 1);
+            float wr = complexSample3.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
+            float wi = -complexSample3.getAtIndex(ValueLayout.JAVA_FLOAT, 1); // conjugate
+
+            float ur = vr * wr - vi * wi;
+            float ui = vr * wi + vi * wr;
+
+            // Track pilot energy for stereo detection
+            pilotEnergySum += vr * vr + vi * vi;
+
+            // Phase error = atan2(ui, ur)
+            float phaseError = (float) Math.atan2(ui, ur);
+
+            // Step PLL
+            LiquidDsp.nco_crcf_pll_step(pilotPll, phaseError);
+            LiquidDsp.nco_crcf_step(pilotPll);
+
+            // Double mix-down at 38 kHz (2 × 19 kHz)
+            // First mix
+            LiquidDsp.nco_crcf_mix_down(pilotPll, complexSample, complexSample2);
+            // Second mix (doubles frequency)
+            LiquidDsp.nco_crcf_mix_down(pilotPll, complexSample2, complexSample3);
+
+            // Complex → Real via Hilbert transform
+            LiquidDsp.firhilbf_c2r_execute(hilbertC2R, complexSample3, realSample);
+
+            // Store stereo diff sample
+            stereoDiffBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i,
+                realSample.getAtIndex(ValueLayout.JAVA_FLOAT, 0));
+        }
+
+        // Update pilot detection state
+        pilotLevel = pilotEnergySum / numSamples;
+        updateStereoBlend();
+
+        // Low-pass filter the stereo difference
+        LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, scaledDiffBuffer);
+
+        // Scale by stereo blend and factor of 2 (stereo encoding gain)
+        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, scaledDiffBuffer, 2.0f * stereoBlend, numSamples);
+
+        // Stereo matrix:
+        // L = mono + diff
+        // R = mono - diff
         Volk.volk_32f_x2_add_32f(leftOut, monoBuffer, scaledDiffBuffer, numSamples);
-
-        // R = mono - scaledDiff (output directly to rightOut)
         Volk.volk_32f_x2_subtract_32f(rightOut, monoBuffer, scaledDiffBuffer, numSamples);
 
         return numSamples;
     }
 
     /**
-     * Detect pilot tone and update stereo blend.
+     * Update stereo blend based on pilot detection.
      */
-    private void detectPilot(MemorySegment demodSamples, int numSamples) {
-        double pilotEnergy = 0.0;
-        double totalEnergy = 0.0;
-
-        float omega = (float) (2.0 * Math.PI * PILOT_FREQ / sampleRate);
-
-        for (int i = 0; i < numSamples; i++) {
-            float sample = demodSamples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            totalEnergy += sample * sample;
-
-            float sinVal = (float) Math.sin(pilotPhase);
-            pilotEnergy += sample * sinVal;
-
-            pilotPhase += omega;
-            if (pilotPhase > 2.0 * Math.PI) {
-                pilotPhase -= (float) (2.0 * Math.PI);
-            }
-        }
-
-        double pilotStrength = Math.abs(pilotEnergy) / Math.sqrt(totalEnergy + 1e-10);
-
-        // Smooth stereo blend based on pilot detection
-        if (pilotStrength > 0.02) {
+    private void updateStereoBlend() {
+        // Threshold for pilot detection
+        if (pilotLevel > 0.0001f) {
             stereoDetected = true;
-            stereoBlend = 0.99f * stereoBlend + 0.01f;
-        } else if (pilotStrength < 0.01) {
+            stereoBlend = Math.min(1.0f, stereoBlend + 0.02f);
+        } else {
             stereoDetected = false;
-            stereoBlend = 0.99f * stereoBlend;
+            stereoBlend = Math.max(0.0f, stereoBlend - 0.02f);
         }
-
-        stereoBlend = Math.clamp(stereoBlend, 0.0f, 1.0f);
-    }
-
-    /**
-     * Extract stereo difference signal by mixing with 38 kHz.
-     */
-    private void extractStereoDiff(MemorySegment input, int numSamples) {
-        // Convert real input to complex (real, 0) - reuse scaledDiffBuffer as zero buffer
-        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, scaledDiffBuffer, 0.0f, numSamples);
-        Volk.volk_32f_x2_interleave_32fc(mixedBuffer, input, scaledDiffBuffer, numSamples);
-
-        // Mix down with NCO
-        LiquidDsp.nco_crcf_mix_block_down(stereoNco, mixedBuffer, mixedBuffer, numSamples);
-
-        // Extract real part using VOLK
-        Volk.volk_32fc_deinterleave_real_32f(stereoDiffBuffer, mixedBuffer, numSamples);
-
-        // Scale by 2 (stereo encoding factor) using VOLK
-        Volk.volk_32f_s32f_multiply_32f(stereoDiffBuffer, stereoDiffBuffer, 2.0f, numSamples);
-
-        // Low-pass filter the stereo difference
-        LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, stereoDiffBuffer);
     }
 
     /**
@@ -189,7 +227,6 @@ public class StereoDecoder implements AutoCloseable {
             monoBuffer = arena.allocate((long) numSamples * Float.BYTES);
             stereoDiffBuffer = arena.allocate((long) numSamples * Float.BYTES);
             scaledDiffBuffer = arena.allocate((long) numSamples * Float.BYTES);
-            mixedBuffer = arena.allocate((long) numSamples * Float.BYTES * 2); // Complex
             currentBufferSize = numSamples;
         }
     }
@@ -199,11 +236,14 @@ public class StereoDecoder implements AutoCloseable {
      */
     public void reset() {
         if (monoFilter != null) LiquidDsp.firfilt_rrrf_reset(monoFilter);
-        if (stereoNco != null) LiquidDsp.nco_crcf_reset(stereoNco);
+        if (hilbertR2C != null) LiquidDsp.firhilbf_reset(hilbertR2C);
+        if (hilbertC2R != null) LiquidDsp.firhilbf_reset(hilbertC2R);
+        if (pilotBpf != null) LiquidDsp.iirfilt_crcf_reset(pilotBpf);
+        if (pilotPll != null) LiquidDsp.nco_crcf_reset(pilotPll);
         if (stereoLpFilter != null) LiquidDsp.firfilt_rrrf_reset(stereoLpFilter);
-        pilotPhase = 0.0f;
         stereoDetected = false;
         stereoBlend = 0.0f;
+        pilotLevel = 0.0f;
     }
 
     /**
@@ -226,9 +266,21 @@ public class StereoDecoder implements AutoCloseable {
             LiquidDsp.firfilt_rrrf_destroy(monoFilter);
             monoFilter = null;
         }
-        if (stereoNco != null) {
-            LiquidDsp.nco_crcf_destroy(stereoNco);
-            stereoNco = null;
+        if (hilbertR2C != null) {
+            LiquidDsp.firhilbf_destroy(hilbertR2C);
+            hilbertR2C = null;
+        }
+        if (hilbertC2R != null) {
+            LiquidDsp.firhilbf_destroy(hilbertC2R);
+            hilbertC2R = null;
+        }
+        if (pilotBpf != null) {
+            LiquidDsp.iirfilt_crcf_destroy(pilotBpf);
+            pilotBpf = null;
+        }
+        if (pilotPll != null) {
+            LiquidDsp.nco_crcf_destroy(pilotPll);
+            pilotPll = null;
         }
         if (stereoLpFilter != null) {
             LiquidDsp.firfilt_rrrf_destroy(stereoLpFilter);
