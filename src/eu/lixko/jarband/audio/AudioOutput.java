@@ -1,9 +1,8 @@
 package eu.lixko.jarband.audio;
 
 import javax.sound.sampled.*;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 /**
@@ -12,8 +11,12 @@ import java.util.stream.Stream;
  * Features:
  * - Supports mono and stereo output
  * - Buffered playback with configurable latency
- * - Non-blocking write with internal queue
- * - Automatic buffer management
+ * - Lock-free ring buffer for zero-allocation streaming
+ *
+ * Buffer design:
+ * - Single pre-allocated ring buffer shared between producer and consumer
+ * - Atomic read/write positions for lock-free operation
+ * - No allocations during normal operation
  */
 public class AudioOutput implements AutoCloseable {
 
@@ -31,23 +34,30 @@ public class AudioOutput implements AutoCloseable {
     /** Whether the output is running */
     private final AtomicBoolean running = new AtomicBoolean(false);
 
-    /** Audio buffer queue */
-    private final BlockingQueue<byte[]> audioQueue = new LinkedBlockingQueue<>(100);
-
     /** Playback thread */
     private Thread playbackThread;
-
-    /** Buffer size in frames (samples per channel) */
-    private int bufferSizeFrames;
 
     /** Target latency in milliseconds */
     private int targetLatencyMs = 50;
 
     /** Volume (0.0 to 1.0) */
-    private float volume = 1.0f;
+    private volatile float volume = 1.0f;
 
     /** Muted state */
-    private boolean muted = false;
+    private volatile boolean muted = false;
+
+    /** Ring buffer for audio data (bytes) */
+    private byte[] ringBuffer;
+    private final AtomicInteger writePos = new AtomicInteger(0);
+    private final AtomicInteger readPos = new AtomicInteger(0);
+
+    /** Ring buffer size (must be power of 2 for efficient masking) */
+    private int ringBufferSize;
+    private int ringBufferMask;
+
+    /** Temporary buffer for playback thread to read chunks */
+    private byte[] playbackBuffer;
+    private static final int PLAYBACK_CHUNK_SIZE = 2048; // bytes
 
     /**
      * Create an audio output.
@@ -58,7 +68,14 @@ public class AudioOutput implements AutoCloseable {
     public AudioOutput(int sampleRate, boolean stereo) {
         this.sampleRate = sampleRate;
         this.channels = stereo ? 2 : 1;
-        this.bufferSizeFrames = (sampleRate * targetLatencyMs) / 1000;
+
+        // Calculate ring buffer size: enough for ~200ms of audio, power of 2
+        int bytesPerSample = channels * (bitsPerSample / 8);
+        int samplesFor200ms = (sampleRate * 200) / 1000;
+        this.ringBufferSize = roundUpToPowerOf2(samplesFor200ms * bytesPerSample);
+        this.ringBufferMask = ringBufferSize - 1;
+        this.ringBuffer = new byte[ringBufferSize];
+        this.playbackBuffer = new byte[PLAYBACK_CHUNK_SIZE];
     }
 
     /**
@@ -98,7 +115,8 @@ public class AudioOutput implements AutoCloseable {
             audioLine = (SourceDataLine) AudioSystem.getLine(info);
         }
 
-        // Open with buffer size
+        // Open with buffer size based on target latency
+        int bufferSizeFrames = (sampleRate * targetLatencyMs) / 1000;
         int bufferBytes = bufferSizeFrames * channels * (bitsPerSample / 8) * 4;
         audioLine.open(audioFormat, bufferBytes);
         audioLine.start();
@@ -136,32 +154,68 @@ public class AudioOutput implements AutoCloseable {
             audioLine = null;
         }
 
-        audioQueue.clear();
+        // Reset ring buffer positions
+        writePos.set(0);
+        readPos.set(0);
     }
 
     /**
      * Write audio samples to the output.
-     * This method is non-blocking; samples are queued for playback.
+     * This method is non-blocking; samples are written to ring buffer.
      *
      * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
      */
     public void write(float[] samples) {
-        if (!running.get() || samples == null || samples.length == 0) {
+        if (samples == null) return;
+        write(samples, samples.length);
+    }
+
+    /**
+     * Write audio samples to the output with explicit length.
+     * Zero-allocation: converts and writes directly to ring buffer.
+     *
+     * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
+     * @param length number of valid samples in the buffer
+     */
+    public void write(float[] samples, int length) {
+        if (!running.get() || samples == null || length == 0) {
             return;
         }
 
-        // Ensure frame alignment: for stereo (2 channels), we need an even number of samples
-        int frameSize = channels; // samples per frame
-        int alignedLength = (samples.length / frameSize) * frameSize;
+        // Ensure frame alignment
+        int frameSize = channels;
+        int alignedLength = (length / frameSize) * frameSize;
         if (alignedLength == 0) {
-            return; // Not enough samples for even one frame
+            return;
         }
 
-        // Convert float samples to 16-bit PCM bytes
-        byte[] bytes = floatToPCM16(samples, alignedLength);
+        int bytesNeeded = alignedLength * 2; // 16-bit = 2 bytes per sample
+        int currentWrite = writePos.get();
+        int currentRead = readPos.get();
 
-        // Queue for playback (drop if queue is full to avoid latency buildup)
-        audioQueue.offer(bytes);
+        // Calculate available space in ring buffer
+        int available = ringBufferSize - ((currentWrite - currentRead) & ringBufferMask) - 1;
+
+        if (bytesNeeded > available) {
+            // Buffer overflow - drop oldest samples by advancing read position
+            int bytesToDrop = bytesNeeded - available;
+            readPos.addAndGet(bytesToDrop);
+        }
+
+        // Convert and write directly to ring buffer
+        float effectiveVolume = muted ? 0.0f : volume;
+
+        for (int i = 0; i < alignedLength; i++) {
+            float sample = samples[i] * effectiveVolume;
+            sample = Math.clamp(sample, -1.0f, 1.0f);
+            short pcm = (short) (sample * 32767);
+
+            int pos = (currentWrite + i * 2) & ringBufferMask;
+            ringBuffer[pos] = (byte) (pcm & 0xFF);
+            ringBuffer[(pos + 1) & ringBufferMask] = (byte) ((pcm >> 8) & 0xFF);
+        }
+
+        writePos.set((currentWrite + bytesNeeded) & ringBufferMask);
     }
 
     /**
@@ -169,45 +223,52 @@ public class AudioOutput implements AutoCloseable {
      */
     private void playbackLoop() {
         while (running.get()) {
-            try {
-                byte[] buffer = audioQueue.take();
+            int currentWrite = writePos.get();
+            int currentRead = readPos.get();
 
-                if (muted) {
-                    // Write silence when muted
-                    java.util.Arrays.fill(buffer, (byte) 0);
-                }
+            // Calculate available bytes to read
+            int available = (currentWrite - currentRead) & ringBufferMask;
 
-                audioLine.write(buffer, 0, buffer.length);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
+            if (available == 0) {
+                // No data available, write silence to prevent underrun
+                java.util.Arrays.fill(playbackBuffer, (byte) 0);
+                audioLine.write(playbackBuffer, 0, PLAYBACK_CHUNK_SIZE);
+                continue;
             }
+
+            // Read up to PLAYBACK_CHUNK_SIZE bytes
+            int toRead = Math.min(available, PLAYBACK_CHUNK_SIZE);
+
+            // Copy from ring buffer to playback buffer
+            for (int i = 0; i < toRead; i++) {
+                playbackBuffer[i] = ringBuffer[(currentRead + i) & ringBufferMask];
+            }
+
+            // Pad with silence if we don't have enough
+            if (toRead < PLAYBACK_CHUNK_SIZE) {
+                java.util.Arrays.fill(playbackBuffer, toRead, PLAYBACK_CHUNK_SIZE, (byte) 0);
+            }
+
+            // Update read position
+            readPos.set((currentRead + toRead) & ringBufferMask);
+
+            // Write to audio line (this blocks until the audio system is ready)
+            audioLine.write(playbackBuffer, 0, PLAYBACK_CHUNK_SIZE);
         }
     }
 
     /**
-     * Convert float samples to 16-bit PCM bytes.
-     *
-     * @param samples the float samples to convert
-     * @param length the number of samples to convert (must be frame-aligned)
+     * Round up to the next power of 2.
      */
-    private byte[] floatToPCM16(float[] samples, int length) {
-        byte[] bytes = new byte[length * 2];
-
-        float effectiveVolume = muted ? 0.0f : volume;
-
-        for (int i = 0; i < length; i++) {
-            // Clamp and scale to 16-bit range
-            float sample = samples[i] * effectiveVolume;
-            sample = Math.clamp(sample, -1.0f, 1.0f);
-            short pcm = (short) (sample * 32767);
-
-            // Little-endian byte order
-            bytes[i * 2] = (byte) (pcm & 0xFF);
-            bytes[i * 2 + 1] = (byte) ((pcm >> 8) & 0xFF);
-        }
-
-        return bytes;
+    private static int roundUpToPowerOf2(int n) {
+        if (n <= 0) return 1;
+        n--;
+        n |= n >> 1;
+        n |= n >> 2;
+        n |= n >> 4;
+        n |= n >> 8;
+        n |= n >> 16;
+        return n + 1;
     }
 
     /**
@@ -285,33 +346,24 @@ public class AudioOutput implements AutoCloseable {
      */
     public void setTargetLatencyMs(int latencyMs) {
         this.targetLatencyMs = Math.max(10, Math.min(500, latencyMs));
-        this.bufferSizeFrames = (sampleRate * targetLatencyMs) / 1000;
     }
 
     /**
      * Get the current buffer fill level (0.0 to 1.0).
      */
     public float getBufferLevel() {
-        if (audioLine == null) {
-            return 0.0f;
-        }
-        int bufferSize = audioLine.getBufferSize();
-        int available = audioLine.available();
-        return 1.0f - ((float) available / bufferSize);
+        int currentWrite = writePos.get();
+        int currentRead = readPos.get();
+        int available = (currentWrite - currentRead) & ringBufferMask;
+        return (float) available / ringBufferSize;
     }
 
     /**
-     * Get the number of queued buffers.
-     */
-    public int getQueuedBuffers() {
-        return audioQueue.size();
-    }
-
-    /**
-     * Flush all queued audio.
+     * Flush all buffered audio.
      */
     public void flush() {
-        audioQueue.clear();
+        writePos.set(0);
+        readPos.set(0);
         if (audioLine != null) {
             audioLine.flush();
         }

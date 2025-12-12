@@ -14,8 +14,18 @@ import eu.lixko.jarband.fft.LiquidDsp;
  * 3. Weaver method demodulation (multiply by carrier, low-pass filter, extract real part)
  * 4. Audio filter
  * 5. Resample to output audio rate
+ *
+ * Buffer allocation strategy:
+ * - All intermediate buffers use BufferPool from base class
+ * - No allocations during normal operation after initialization
  */
 public class SSBDemodulator extends Demodulator {
+
+    // Buffer indices (starting after base class indices)
+    private static final int BUF_AGC = 8;
+    private static final int BUF_MIXED = 9;
+    private static final int BUF_LP = 10;
+    private static final int BUF_AUDIO = 11;
 
     /** Whether this is USB (true) or LSB (false) */
     private final boolean upperSideband;
@@ -38,22 +48,6 @@ public class SSBDemodulator extends Demodulator {
     /** Audio filter */
     private MemorySegment audioFilter;
 
-    /** Intermediate buffers */
-    private MemorySegment filteredBuffer;
-    private MemorySegment agcBuffer;
-    private MemorySegment mixedBuffer;
-    private MemorySegment lpBuffer;
-    private MemorySegment audioBuffer;
-    private MemorySegment resampledBuffer;
-    private MemorySegment audioFilteredBuffer;
-    private MemorySegment numOutputSamples;
-
-    /** Current buffer size */
-    private int bufferSize;
-
-    /** Maximum resampled buffer size */
-    private int maxResampledSize;
-
     /** Resample ratio */
     private float resampleRatio;
 
@@ -67,15 +61,9 @@ public class SSBDemodulator extends Demodulator {
 
     @Override
     public void initialize() {
-        // Clean up previous state
         cleanup();
 
         // For SSB, we need an asymmetric filter
-        // USB: pass 300-2700 Hz (or based on bandwidth)
-        // LSB: pass -2700 to -300 Hz (or based on bandwidth)
-
-        // Create bandpass filter using a low-pass and frequency shift
-        // Filter bandwidth / 2, then shift
         float halfBw = (float) (bandwidth / 2.0 / inputSampleRate);
         halfBw = Math.min(halfBw, 0.45f);
 
@@ -87,8 +75,6 @@ public class SSBDemodulator extends Demodulator {
         LiquidDsp.agc_crcf_set_bandwidth(agc, 0.01f);
 
         // Create NCO for Weaver method
-        // For USB: shift down by audio center frequency
-        // For LSB: shift up by audio center frequency
         nco = LiquidDsp.nco_crcf_create(0);
         float carrierFreq = (float) (2.0 * Math.PI * AUDIO_CENTER / inputSampleRate);
         if (!upperSideband) {
@@ -102,25 +88,12 @@ public class SSBDemodulator extends Demodulator {
         lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(filterLen, audioCutoff, 60.0f, 0.0f);
 
         // Calculate resample ratio
-        resampleRatio = (float) (outputSampleRate / inputSampleRate);
+        resampleRatio = getResampleRatio();
         resampler = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
 
         // Audio low-pass filter
         float audioLpCutoff = (float) (3000.0 / outputSampleRate);
         audioFilter = LiquidDsp.firfilt_rrrf_create_kaiser(33, audioLpCutoff, 40.0f, 0.0f);
-
-        // Allocate buffers
-        bufferSize = 8192;
-        filteredBuffer = allocateComplexBuffer(bufferSize);
-        agcBuffer = allocateComplexBuffer(bufferSize);
-        mixedBuffer = allocateComplexBuffer(bufferSize);
-        lpBuffer = allocateComplexBuffer(bufferSize);
-        audioBuffer = allocateRealBuffer(bufferSize);
-
-        maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
-        resampledBuffer = allocateRealBuffer(maxResampledSize);
-        audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
-        numOutputSamples = allocateUInt();
 
         initialized = true;
     }
@@ -136,24 +109,21 @@ public class SSBDemodulator extends Demodulator {
     }
 
     @Override
-    public float[] demodulate(MemorySegment iqSamples, int numSamples) {
+    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
         if (!initialized) {
             initialize();
         }
 
-        // Ensure buffers are large enough
-        if (numSamples > bufferSize) {
-            bufferSize = numSamples;
-            filteredBuffer = allocateComplexBuffer(bufferSize);
-            agcBuffer = allocateComplexBuffer(bufferSize);
-            mixedBuffer = allocateComplexBuffer(bufferSize);
-            lpBuffer = allocateComplexBuffer(bufferSize);
-            audioBuffer = allocateRealBuffer(bufferSize);
+        // Get buffers from pool
+        MemorySegment filteredBuffer = getComplexBuffer(BUF_FILTERED, numSamples);
+        MemorySegment agcBuffer = getComplexBuffer(BUF_AGC, numSamples);
+        MemorySegment mixedBuffer = getComplexBuffer(BUF_MIXED, numSamples);
+        MemorySegment lpBuffer = getComplexBuffer(BUF_LP, numSamples);
+        MemorySegment audioBuffer = getRealBuffer(BUF_AUDIO, numSamples);
 
-            maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
-            resampledBuffer = allocateRealBuffer(maxResampledSize);
-            audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
-        }
+        int maxResampledSize = getMaxResampledSize(numSamples);
+        MemorySegment resampledBuffer = getRealBuffer(BUF_RESAMPLED, maxResampledSize);
+        MemorySegment audioFilteredBuffer = getRealBuffer(BUF_AUDIO_FILTERED, maxResampledSize);
 
         // Step 1: Bandpass filter
         LiquidDsp.firfilt_crcf_execute_block(bpFilter, iqSamples, numSamples, filteredBuffer);
@@ -170,8 +140,6 @@ public class SSBDemodulator extends Demodulator {
         // Step 5: Extract audio (real part of complex signal)
         for (int i = 0; i < numSamples; i++) {
             float real = lpBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            // For LSB, we need to flip the spectrum (negate imaginary or use negative frequency)
-            // This is handled by the NCO frequency sign
             audioBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, real);
         }
 
@@ -183,13 +151,13 @@ public class SSBDemodulator extends Demodulator {
         // Step 7: Audio low-pass filter
         LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
 
-        // Copy to output array
-        float[] output = copyFromSegment(audioFilteredBuffer, outputCount);
+        // Copy to output array using bulk copy
+        BufferPool.copyToFloatArray(audioFilteredBuffer, output, outputCount);
 
         // Apply gain
-        applyGain(output);
+        applyGain(output, outputCount);
 
-        return output;
+        return outputCount;
     }
 
     @Override

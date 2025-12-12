@@ -6,7 +6,12 @@ import java.lang.foreign.ValueLayout;
 
 /**
  * Abstract base class for all demodulators.
- * Provides common functionality for frequency translation, filtering, and resampling.
+ * Provides common functionality for filtering, resampling, and buffer management.
+ *
+ * Buffer management strategy:
+ * - All intermediate buffers are managed by a BufferPool
+ * - Output audio is written to a caller-provided buffer (zero-allocation demodulation)
+ * - Buffers grow as needed but are never shrunk (reduces allocation churn)
  *
  * Subclasses implement the actual demodulation algorithm for specific modulation types.
  */
@@ -27,6 +32,9 @@ public abstract class Demodulator implements AutoCloseable {
     /** Memory arena for native allocations */
     protected final Arena arena;
 
+    /** Buffer pool for intermediate DSP buffers */
+    protected final BufferPool bufferPool;
+
     /** Whether the demodulator has been initialized */
     protected boolean initialized = false;
 
@@ -38,6 +46,19 @@ public abstract class Demodulator implements AutoCloseable {
 
     /** Whether squelch is currently open */
     protected boolean squelchOpen = true;
+
+    /** Buffer indices for the common buffers in BufferPool */
+    protected static final int BUF_FILTERED = 0;
+    protected static final int BUF_RESAMPLED = 1;
+    protected static final int BUF_AUDIO_FILTERED = 2;
+    protected static final int BUF_TEMP1 = 3;
+    protected static final int BUF_TEMP2 = 4;
+    protected static final int BUF_TEMP3 = 5;
+    protected static final int BUF_TEMP4 = 6;
+    protected static final int BUF_TEMP5 = 7;
+
+    /** Holder for number of output samples from resamplers */
+    protected MemorySegment numOutputSamples;
 
     /**
      * Create a new demodulator.
@@ -52,6 +73,8 @@ public abstract class Demodulator implements AutoCloseable {
         this.outputSampleRate = outputSampleRate;
         this.bandwidth = type.getDefaultBandwidth();
         this.arena = Arena.ofShared();
+        this.bufferPool = new BufferPool(arena, 16);
+        this.numOutputSamples = arena.allocate(ValueLayout.JAVA_INT);
     }
 
     /**
@@ -66,22 +89,15 @@ public abstract class Demodulator implements AutoCloseable {
     public abstract void reset();
 
     /**
-     * Process IQ samples and produce audio samples.
+     * Process IQ samples and write audio to a pre-allocated buffer.
+     * Zero-allocation: all intermediate buffers are reused.
      *
      * @param iqSamples input IQ samples (interleaved I, Q as floats)
-     * @param numSamples number of complex samples (iqSamples.length / 2)
-     * @return audio samples (mono for most modes, stereo interleaved L,R for WFM)
+     * @param numSamples number of complex samples
+     * @param output pre-allocated output buffer (must be large enough)
+     * @return number of audio samples written to output
      */
-    public abstract float[] demodulate(MemorySegment iqSamples, int numSamples);
-
-    /**
-     * Convenience method to demodulate from a float array.
-     */
-    public float[] demodulate(float[] iqSamples) {
-        MemorySegment segment = arena.allocate(iqSamples.length * Float.BYTES);
-        segment.copyFrom(MemorySegment.ofArray(iqSamples));
-        return demodulate(segment, iqSamples.length / 2);
-    }
+    public abstract int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output);
 
     /**
      * Get the demodulator type.
@@ -199,59 +215,54 @@ public abstract class Demodulator implements AutoCloseable {
      */
     public int getExpectedOutputSamples(int inputSamples) {
         double ratio = outputSampleRate / inputSampleRate;
-        return (int) Math.ceil(inputSamples * ratio) + 16; // Add margin for resampler
+        int baseSamples = (int) Math.ceil(inputSamples * ratio) + 16;
+        return isStereo() ? baseSamples * 2 : baseSamples;
     }
 
     /**
-     * Allocate a native buffer for the given number of complex samples.
+     * Get a complex buffer from the pool.
      */
-    protected MemorySegment allocateComplexBuffer(int numSamples) {
-        return arena.allocate((long) numSamples * Float.BYTES * 2);
+    protected MemorySegment getComplexBuffer(int index, int numSamples) {
+        return bufferPool.getComplexBuffer(index, numSamples);
     }
 
     /**
-     * Allocate a native buffer for the given number of real samples.
+     * Get a real buffer from the pool.
      */
-    protected MemorySegment allocateRealBuffer(int numSamples) {
-        return arena.allocate((long) numSamples * Float.BYTES);
-    }
-
-    /**
-     * Allocate a native buffer for an unsigned int.
-     */
-    protected MemorySegment allocateUInt() {
-        return arena.allocate(ValueLayout.JAVA_INT);
-    }
-
-    /**
-     * Copy float array to memory segment.
-     */
-    protected void copyToSegment(float[] src, MemorySegment dst) {
-        for (int i = 0; i < src.length; i++) {
-            dst.setAtIndex(ValueLayout.JAVA_FLOAT, i, src[i]);
-        }
-    }
-
-    /**
-     * Copy memory segment to float array.
-     */
-    protected float[] copyFromSegment(MemorySegment src, int count) {
-        float[] result = new float[count];
-        for (int i = 0; i < count; i++) {
-            result[i] = src.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-        }
-        return result;
+    protected MemorySegment getRealBuffer(int index, int numSamples) {
+        return bufferPool.getRealBuffer(index, numSamples);
     }
 
     /**
      * Apply gain to audio samples in place.
      */
-    protected void applyGain(float[] samples) {
+    protected void applyGain(float[] samples, int count) {
         if (gain != 1.0f) {
-            for (int i = 0; i < samples.length; i++) {
+            for (int i = 0; i < count; i++) {
                 samples[i] *= gain;
             }
         }
+    }
+
+    /**
+     * Apply gain to audio samples in place (convenience overload).
+     */
+    protected void applyGain(float[] samples) {
+        applyGain(samples, samples.length);
+    }
+
+    /**
+     * Get the resample ratio (output rate / input rate).
+     */
+    protected float getResampleRatio() {
+        return (float) (outputSampleRate / inputSampleRate);
+    }
+
+    /**
+     * Calculate the maximum resampled buffer size for a given input size.
+     */
+    protected int getMaxResampledSize(int inputSamples) {
+        return (int) (inputSamples * getResampleRatio()) + 64;
     }
 
     /**

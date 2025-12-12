@@ -298,9 +298,9 @@ public class SoapyRxFft extends JFrame {
 							// Process VFO buffer when full
 							if (vfoBufferPos >= vfoBufferSize) {
 								// Process all VFOs and mix audio
-								float[] audioSamples = vfoManager.processAll(vfoBuffer, vfoBufferPos);
-								if (audioSamples != null && audioSamples.length > 0) {
-									audioOutput.write(audioSamples);
+								var audioResult = vfoManager.processAll(vfoBuffer, vfoBufferPos);
+								if (audioResult.length > 0) {
+									audioOutput.write(audioResult.samples, audioResult.length);
 								}
 								vfoBufferPos = 0;
 							}

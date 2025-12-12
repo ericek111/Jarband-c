@@ -21,6 +21,10 @@ import eu.lixko.jarband.fft.LiquidDsp;
  * The VFO can be controlled by dragging on the waterfall:
  * - Drag center to retune
  * - Drag edges to change filter width
+ *
+ * Buffer management:
+ * - Uses BufferPool for zero-allocation DSP processing
+ * - Pre-allocated output buffer reused across calls
  */
 public class VFO implements AutoCloseable {
 
@@ -66,6 +70,9 @@ public class VFO implements AutoCloseable {
     /** Memory arena for native allocations */
     private final Arena arena;
 
+    /** Buffer pool for DSP processing */
+    private final BufferPool bufferPool;
+
     /** Whether this VFO is enabled (processing audio) */
     private boolean enabled = true;
 
@@ -81,20 +88,13 @@ public class VFO implements AutoCloseable {
     /** Display color for waterfall overlay */
     private Color color;
 
-    /** Buffer for frequency-translated samples */
-    private MemorySegment translatedBuffer;
-
-    /** Buffer for filtered samples (after channel filter) */
-    private MemorySegment filteredBuffer;
-
-    /** Buffer for decimated samples */
-    private MemorySegment decimatedBuffer;
+    /** Buffer indices */
+    private static final int BUF_TRANSLATED = 0;
+    private static final int BUF_FILTERED = 1;
+    private static final int BUF_DECIMATED = 2;
 
     /** Buffer to hold number of output samples from decimator */
     private MemorySegment numDecimatedSamples;
-
-    /** Current buffer size */
-    private int bufferSize;
 
     /** Decimation ratio */
     private float decimationRatio;
@@ -138,6 +138,7 @@ public class VFO implements AutoCloseable {
         this.inputSampleRate = inputSampleRate;
         this.outputSampleRate = outputSampleRate;
         this.arena = Arena.ofShared();
+        this.bufferPool = new BufferPool(arena, 8);
         this.color = VFO_COLORS[id % VFO_COLORS.length];
     }
 
@@ -188,6 +189,7 @@ public class VFO implements AutoCloseable {
         // Create decimator
         if (decimationRatio > 1.0f) {
             decimator = LiquidDsp.msresamp_crcf_create(1.0f / decimationRatio, 60.0f);
+            numDecimatedSamples = arena.allocate(ValueLayout.JAVA_INT);
         }
 
         // Create demodulator
@@ -196,67 +198,51 @@ public class VFO implements AutoCloseable {
         demodulator.initialize();
         cachedIsStereo = demodulator.isStereo();
 
-        // Allocate buffers
-        bufferSize = 8192;
-        translatedBuffer = allocateComplexBuffer(bufferSize);
-        filteredBuffer = allocateComplexBuffer(bufferSize);
-
-        if (decimator != null) {
-            int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
-            decimatedBuffer = allocateComplexBuffer(maxDecimatedSize);
-            numDecimatedSamples = arena.allocate(ValueLayout.JAVA_INT);
-        }
-
         initialized = true;
     }
 
     /**
-     * Process IQ samples through this VFO.
-     * Thread-safe: uses lock to prevent concurrent access during reinitialization.
+     * Process IQ samples and write audio to output buffer.
+     * Zero-allocation: uses pre-allocated buffers throughout.
      *
-     * @param iqSamples input IQ samples (interleaved I, Q floats)
+     * @param iqSamples input IQ samples
      * @param numSamples number of complex samples
-     * @return demodulated audio samples, or null if muted/disabled
+     * @param output pre-allocated output buffer
+     * @return number of audio samples written, or -1 if muted/disabled
      */
-    public float[] process(MemorySegment iqSamples, int numSamples) {
+    public int processInto(MemorySegment iqSamples, int numSamples, float[] output) {
         if (!enabled || muted) {
-            return null;
+            return -1;
         }
 
         processLock.lock();
         try {
-            // Check again after acquiring lock (state may have changed)
             if (!enabled || muted) {
-                return null;
+                return -1;
             }
 
             if (!initialized) {
                 initializeInternal();
             }
 
-            // Ensure buffers are large enough
-            if (numSamples > bufferSize) {
-                bufferSize = numSamples;
-                translatedBuffer = allocateComplexBuffer(bufferSize);
-                filteredBuffer = allocateComplexBuffer(bufferSize);
+            // Get buffers from pool
+            MemorySegment translatedBuffer = bufferPool.getComplexBuffer(BUF_TRANSLATED, numSamples);
+            MemorySegment filteredBuffer = bufferPool.getComplexBuffer(BUF_FILTERED, numSamples);
 
-                if (decimator != null) {
-                    int maxDecimatedSize = (int) (bufferSize / decimationRatio) + 64;
-                    decimatedBuffer = allocateComplexBuffer(maxDecimatedSize);
-                }
-            }
-
-            // Step 1: Frequency translation (mix down to baseband)
+            // Step 1: Frequency translation
             LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples, translatedBuffer, numSamples);
 
             // Step 2: Channel filter
             LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filteredBuffer);
 
-            // Step 3: Decimation (if applicable)
+            // Step 3: Decimation
             MemorySegment demodInput;
             int demodInputSamples;
 
             if (decimator != null) {
+                int maxDecimatedSize = (int) (numSamples / decimationRatio) + 64;
+                MemorySegment decimatedBuffer = bufferPool.getComplexBuffer(BUF_DECIMATED, maxDecimatedSize);
+
                 LiquidDsp.msresamp_crcf_execute(decimator, filteredBuffer, numSamples,
                         decimatedBuffer, numDecimatedSamples);
                 demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
@@ -266,20 +252,20 @@ public class VFO implements AutoCloseable {
                 demodInputSamples = numSamples;
             }
 
-            // Step 4: Demodulate
-            float[] audio = demodulator.demodulate(demodInput, demodInputSamples);
+            // Step 4: Demodulate into output buffer
+            int audioSamples = demodulator.demodulateInto(demodInput, demodInputSamples, output);
 
             // Step 5: Apply VFO gain
-            if (gain != 1.0f && audio != null) {
-                for (int i = 0; i < audio.length; i++) {
-                    audio[i] *= gain;
+            if (gain != 1.0f && audioSamples > 0) {
+                for (int i = 0; i < audioSamples; i++) {
+                    output[i] *= gain;
                 }
             }
 
-            // Cache stereo flag while we hold the lock
+            // Cache stereo flag
             cachedIsStereo = demodulator.isStereo();
 
-            return audio;
+            return audioSamples;
         } finally {
             processLock.unlock();
         }
@@ -287,13 +273,6 @@ public class VFO implements AutoCloseable {
 
     /** Cached stereo flag, updated during process() while holding lock */
     private volatile boolean cachedIsStereo = false;
-
-    /**
-     * Allocate a buffer for complex samples.
-     */
-    private MemorySegment allocateComplexBuffer(int numSamples) {
-        return arena.allocate((long) numSamples * Float.BYTES * 2);
-    }
 
     // ========== Getters and Setters ==========
 
@@ -397,6 +376,17 @@ public class VFO implements AutoCloseable {
      */
     public boolean isStereoOutput() {
         return cachedIsStereo;
+    }
+
+    /**
+     * Get the expected number of output samples for a given input size.
+     */
+    public int getExpectedOutputSamples(int inputSamples) {
+        if (demodulator == null) return 0;
+        int decimatedSamples = decimator != null
+            ? (int) (inputSamples / decimationRatio) + 64
+            : inputSamples;
+        return demodulator.getExpectedOutputSamples(decimatedSamples);
     }
 
     public boolean isEnabled() {

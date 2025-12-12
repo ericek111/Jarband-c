@@ -15,8 +15,16 @@ import eu.lixko.jarband.fft.LiquidDsp;
  * 4. Audio low-pass filter
  * 5. Resample to output audio rate
  * 6. Squelch (mute when signal is weak)
+ *
+ * Buffer allocation strategy:
+ * - All intermediate buffers use BufferPool from base class
+ * - No allocations during normal operation after initialization
  */
 public class NFMDemodulator extends Demodulator {
+
+    // Buffer indices (starting after base class indices)
+    private static final int BUF_DEMOD = 8;
+    private static final int BUF_DEEMPH = 9;
 
     /** Low-pass filter for channel isolation */
     private MemorySegment lpFilter;
@@ -32,20 +40,6 @@ public class NFMDemodulator extends Demodulator {
 
     /** Audio low-pass filter */
     private MemorySegment audioFilter;
-
-    /** Intermediate buffers */
-    private MemorySegment filteredBuffer;
-    private MemorySegment demodBuffer;
-    private MemorySegment deemphBuffer;
-    private MemorySegment resampledBuffer;
-    private MemorySegment audioFilteredBuffer;
-    private MemorySegment numOutputSamples;
-
-    /** Current buffer size */
-    private int bufferSize;
-
-    /** Maximum resampled buffer size */
-    private int maxResampledSize;
 
     /** Resample ratio */
     private float resampleRatio;
@@ -67,7 +61,6 @@ public class NFMDemodulator extends Demodulator {
 
     @Override
     public void initialize() {
-        // Clean up previous state
         cleanup();
 
         // Calculate normalized cutoff frequency
@@ -75,16 +68,13 @@ public class NFMDemodulator extends Demodulator {
         cutoffNormalized = Math.min(cutoffNormalized, 0.45f);
 
         // Create low-pass filter
-        int filterLen = 65;
-        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(filterLen, cutoffNormalized, 60.0f, 0.0f);
+        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, cutoffNormalized, 60.0f, 0.0f);
 
         // Create FM demodulator
-        // kf = max_deviation / sample_rate (modulation index)
         float kf = maxDeviation / (float) inputSampleRate;
         freqDem = LiquidDsp.freqdem_create(kf);
 
         // Create de-emphasis filter
-        // fc = 1 / (2 * pi * tau)
         float deemphFc = (float) (1.0 / (2.0 * Math.PI * deemphasisTau * 1e-6));
         float deemphNormalized = deemphFc / (float) inputSampleRate;
         deemphNormalized = Math.min(deemphNormalized, 0.45f);
@@ -93,23 +83,12 @@ public class NFMDemodulator extends Demodulator {
         }
 
         // Calculate resample ratio
-        resampleRatio = (float) (outputSampleRate / inputSampleRate);
+        resampleRatio = getResampleRatio();
         resampler = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
 
         // Audio low-pass filter (audio bandwidth, typically 3-4 kHz for voice)
         float audioCutoff = (float) Math.min(4000.0, bandwidth / 4.0) / (float) outputSampleRate;
         audioFilter = LiquidDsp.firfilt_rrrf_create_kaiser(33, audioCutoff, 40.0f, 0.0f);
-
-        // Allocate buffers
-        bufferSize = 8192;
-        filteredBuffer = allocateComplexBuffer(bufferSize);
-        demodBuffer = allocateRealBuffer(bufferSize);
-        deemphBuffer = allocateRealBuffer(bufferSize);
-
-        maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
-        resampledBuffer = allocateRealBuffer(maxResampledSize);
-        audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
-        numOutputSamples = allocateUInt();
 
         initialized = true;
     }
@@ -125,22 +104,19 @@ public class NFMDemodulator extends Demodulator {
     }
 
     @Override
-    public float[] demodulate(MemorySegment iqSamples, int numSamples) {
+    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
         if (!initialized) {
             initialize();
         }
 
-        // Ensure buffers are large enough
-        if (numSamples > bufferSize) {
-            bufferSize = numSamples;
-            filteredBuffer = allocateComplexBuffer(bufferSize);
-            demodBuffer = allocateRealBuffer(bufferSize);
-            deemphBuffer = allocateRealBuffer(bufferSize);
+        // Get buffers from pool
+        MemorySegment filteredBuffer = getComplexBuffer(BUF_FILTERED, numSamples);
+        MemorySegment demodBuffer = getRealBuffer(BUF_DEMOD, numSamples);
+        MemorySegment deemphBuffer = getRealBuffer(BUF_DEEMPH, numSamples);
 
-            maxResampledSize = (int) (bufferSize * resampleRatio) + 64;
-            resampledBuffer = allocateRealBuffer(maxResampledSize);
-            audioFilteredBuffer = allocateRealBuffer(maxResampledSize);
-        }
+        int maxResampledSize = getMaxResampledSize(numSamples);
+        MemorySegment resampledBuffer = getRealBuffer(BUF_RESAMPLED, maxResampledSize);
+        MemorySegment audioFilteredBuffer = getRealBuffer(BUF_AUDIO_FILTERED, maxResampledSize);
 
         // Step 1: Low-pass filter
         LiquidDsp.firfilt_crcf_execute_block(lpFilter, iqSamples, numSamples, filteredBuffer);
@@ -168,20 +144,20 @@ public class NFMDemodulator extends Demodulator {
         // Step 5: Audio low-pass filter
         LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
 
-        // Copy to output array
-        float[] output = copyFromSegment(audioFilteredBuffer, outputCount);
+        // Copy to output array using bulk copy
+        BufferPool.copyToFloatArray(audioFilteredBuffer, output, outputCount);
 
         // Step 6: Apply squelch
         squelchOpen = signalLevel > squelchLevel;
         if (!squelchOpen) {
             // Mute the output when squelch is closed
-            java.util.Arrays.fill(output, 0.0f);
+            java.util.Arrays.fill(output, 0, outputCount, 0.0f);
         } else {
             // Apply gain when squelch is open
-            applyGain(output);
+            applyGain(output, outputCount);
         }
 
-        return output;
+        return outputCount;
     }
 
     /**
