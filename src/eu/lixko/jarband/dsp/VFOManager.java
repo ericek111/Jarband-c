@@ -51,6 +51,10 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
     private final float[][] vfoAudioBuffers = new float[MAX_VFOS][];
     private final int[] vfoBufferCapacities = new int[MAX_VFOS];
 
+    /** Pre-allocated arrays for processAll() - avoid hot path allocation */
+    private final int[] vfoLengths = new int[MAX_VFOS];
+    private final boolean[] vfoStereo = new boolean[MAX_VFOS];
+
     /** Result of last processAll() - contains buffer and valid length */
     private final AudioBuffer lastResult = new AudioBuffer();
 
@@ -252,8 +256,6 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
         // Process each VFO
         int activeVfoCount = 0;
         int maxMonoLength = 0;
-        int[] vfoLengths = new int[MAX_VFOS];
-        boolean[] vfoStereo = new boolean[MAX_VFOS];
 
         for (int i = 0; i < vfos.size() && i < MAX_VFOS; i++) {
             VFO vfo = vfos.get(i);
