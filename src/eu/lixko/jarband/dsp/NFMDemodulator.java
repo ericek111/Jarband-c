@@ -24,60 +24,106 @@ public class NFMDemodulator extends Demodulator {
     /** De-emphasis time constant in microseconds (750 µs for amateur radio) */
     private float deemphasisTau = 750.0f;
 
-    /** Signal meter for squelch */
+    private FirFilterComplex channelFilter;
     private SignalMeter signalMeter;
-
-    /** Squelch gate */
+    private FmDemodulator fmDemod;
+    private Deemphasis deemphasis;
+    private Resampler resampler;
+    private FirFilterReal audioFilter;
     private Squelch squelch;
+
+    // Working buffers
+    private MemorySegment buffer1;
+    private MemorySegment buffer2;
+    private int bufferSize = 0;
 
     public NFMDemodulator(double inputSampleRate, double outputSampleRate) {
         super(DemodulatorType.NFM, inputSampleRate, outputSampleRate);
     }
 
     @Override
-    protected DspPipeline buildPipeline() {
-        // Create signal meter and squelch with references for later access
-        signalMeter = new SignalMeter(arena, inputSampleRate);
-        squelch = new Squelch(arena, outputSampleRate);
-        squelch.setThreshold(squelchLevel);
-
-        // Audio bandwidth: typically 3-4 kHz for voice
+    public void initialize() {
+        super.initialize();
         double audioBandwidth = Math.min(4000.0, bandwidth / 4.0);
 
-        return new DspPipeline.Builder(arena)
-            // Channel filter: isolate the FM signal
-            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
-            // Signal meter: measure level for squelch (pass-through)
-            .add(signalMeter)
-            // FM demodulation
-            .add(new FmDemodulator(arena, inputSampleRate, maxDeviation))
-            // De-emphasis: compensate for pre-emphasis
-            .add(new Deemphasis(arena, inputSampleRate, deemphasisTau))
-            // Resample to audio output rate
-            .add(new Resampler(arena, inputSampleRate, outputSampleRate))
-            // Audio filter: limit bandwidth
-            .add(new FirFilterReal(arena, outputSampleRate, audioBandwidth))
-            // Squelch: mute weak signals
-            .add(squelch)
-            .build();
+        channelFilter = new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0);
+        signalMeter = new SignalMeter(arena, inputSampleRate);
+        fmDemod = new FmDemodulator(arena, inputSampleRate, maxDeviation);
+        deemphasis = new Deemphasis(arena, inputSampleRate, deemphasisTau);
+        resampler = new Resampler(arena, inputSampleRate, outputSampleRate);
+        audioFilter = new FirFilterReal(arena, outputSampleRate, audioBandwidth);
+        squelch = new Squelch(arena, outputSampleRate);
+        squelch.setThreshold(squelchLevel);
     }
 
     @Override
-    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
-        // Update squelch with current signal level before processing
-        if (squelch != null && signalMeter != null) {
-            squelch.setSignalLevel(signalMeter.getLevelDb());
-            squelch.setThreshold(squelchLevel);
+    protected int processImpl(MemorySegment iqSamples, int numSamples, float[] output) {
+        ensureBuffers(numSamples);
+
+        // Channel filter (Complex → Complex)
+        int count = channelFilter.process(iqSamples, numSamples, buffer1);
+
+        // Signal meter (Complex → Complex, pass-through)
+        count = signalMeter.process(buffer1, count, buffer2);
+
+        // Update squelch with signal level
+        squelch.setSignalLevel(signalMeter.getLevelDb());
+        squelch.setThreshold(squelchLevel);
+
+        // FM demod (Complex → Real)
+        count = fmDemod.process(buffer2, count, buffer1);
+
+        // De-emphasis (Real → Real)
+        count = deemphasis.process(buffer1, count, buffer2);
+
+        // Resample (Real → Real)
+        count = resampler.process(buffer2, count, buffer1);
+
+        // Audio filter (Real → Real)
+        count = audioFilter.process(buffer1, count, buffer2);
+
+        // Squelch (Real → Real)
+        count = squelch.process(buffer2, count, buffer1);
+        squelchOpen = squelch.isOpen();
+
+        // Copy to output
+        BufferPool.copyToFloatArray(buffer1, output, count);
+        return count;
+    }
+
+    private void ensureBuffers(int inputSamples) {
+        int resampledSize = (int) (inputSamples * getResampleRatio()) + 64;
+        int requiredSize = Math.max(inputSamples, resampledSize);
+
+        if (requiredSize > bufferSize) {
+            buffer1 = arena.allocate((long) requiredSize * 2 * Float.BYTES);
+            buffer2 = arena.allocate((long) requiredSize * 2 * Float.BYTES);
+            bufferSize = requiredSize;
         }
+    }
 
-        int outputCount = super.processWithPipeline(iqSamples, numSamples, output);
+    @Override
+    public void reset() {
+        super.reset();
+        if (channelFilter != null) channelFilter.reset();
+        if (signalMeter != null) signalMeter.reset();
+        if (fmDemod != null) fmDemod.reset();
+        if (deemphasis != null) deemphasis.reset();
+        if (resampler != null) resampler.reset();
+        if (audioFilter != null) audioFilter.reset();
+        if (squelch != null) squelch.reset();
+    }
 
-        // Update squelch status
-        if (squelch != null) {
-            squelchOpen = squelch.isOpen();
-        }
-
-        return outputCount;
+    @Override
+    public void close() {
+        if (channelFilter != null) { channelFilter.close(); channelFilter = null; }
+        if (signalMeter != null) { signalMeter.close(); signalMeter = null; }
+        if (fmDemod != null) { fmDemod.close(); fmDemod = null; }
+        if (deemphasis != null) { deemphasis.close(); deemphasis = null; }
+        if (resampler != null) { resampler.close(); resampler = null; }
+        if (audioFilter != null) { audioFilter.close(); audioFilter = null; }
+        if (squelch != null) { squelch.close(); squelch = null; }
+        super.close();
     }
 
     /**

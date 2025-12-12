@@ -1,7 +1,6 @@
 package eu.lixko.jarband.dsp;
 
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 
 import eu.lixko.jarband.dsp.stage.*;
 import eu.lixko.jarband.fft.Volk;
@@ -15,7 +14,7 @@ import eu.lixko.jarband.fft.Volk;
  * - L-R (stereo difference): 23-53 kHz (38 kHz ± 15 kHz)
  * - RDS (optional): 57 kHz (not decoded)
  *
- * Processing chain (L/R kept separate - no wasteful interleave/deinterleave):
+ * Processing chain (L/R kept separate throughout):
  * 1. Channel filter (complex low-pass)
  * 2. FM demodulation → mono MPX
  * 3. Stereo decode → separate L, R buffers
@@ -31,8 +30,11 @@ public class WFMStereoDemodulator extends Demodulator {
     /** De-emphasis time constant (50 µs for Europe, 75 µs for US/Japan) */
     private double deemphasisTau = 50.0;
 
-    // Pipeline only goes up to FM demod (outputs mono MPX)
-    // Stereo processing is handled separately to avoid interleave/deinterleave waste
+    /** Channel filter */
+    private FirFilterComplex channelFilter;
+
+    /** FM demodulator */
+    private FmDemodulator fmDemod;
 
     /** Stereo decoder (outputs separate L/R) */
     private StereoDecoder stereoDecoder;
@@ -45,34 +47,31 @@ public class WFMStereoDemodulator extends Demodulator {
     private Resampler resamplerL;
     private Resampler resamplerR;
 
-    // Working buffers for L/R processing (kept separate throughout)
+    // Working buffers
+    private MemorySegment filteredBuffer;
+    private MemorySegment mpxBuffer;
     private MemorySegment leftBuffer1;
     private MemorySegment rightBuffer1;
     private MemorySegment leftBuffer2;
     private MemorySegment rightBuffer2;
-    private int stereoBufferSize = 0;
+    private MemorySegment stereoOutBuffer;
+    private int bufferSize = 0;
 
     public WFMStereoDemodulator(double inputSampleRate, double outputSampleRate) {
         super(DemodulatorType.WFM, inputSampleRate, outputSampleRate);
     }
 
     @Override
-    protected DspPipeline buildPipeline() {
-        // Pipeline only handles: Complex IQ → FM demod → Mono MPX
-        // No stereo stages in the pipeline - those are handled separately
-        return new DspPipeline.Builder(arena)
-            // Channel filter: isolate FM signal
-            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
-            // FM demodulation (75 kHz deviation for broadcast FM)
-            .add(new FmDemodulator(arena, inputSampleRate, MAX_DEVIATION))
-            .build();
-    }
-
-    @Override
     public void initialize() {
         super.initialize();
 
-        // Create stereo processing components (separate from pipeline)
+        // Channel filter: isolate FM signal
+        channelFilter = new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0);
+
+        // FM demodulation (75 kHz deviation for broadcast FM)
+        fmDemod = new FmDemodulator(arena, inputSampleRate, MAX_DEVIATION);
+
+        // Stereo decoder
         stereoDecoder = new StereoDecoder(arena, inputSampleRate);
 
         // De-emphasis - one per channel
@@ -85,62 +84,57 @@ public class WFMStereoDemodulator extends Demodulator {
     }
 
     @Override
-    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
-        // Step 1: Pipeline processes Complex IQ → Mono MPX
-        int mpxEstimate = pipeline.estimateOutputSize(numSamples);
-        MemorySegment mpxBuffer = bufferPool.getRealBuffer(0, mpxEstimate);
-        int mpxCount = pipeline.process(iqSamples, numSamples, mpxBuffer);
+    protected int processImpl(MemorySegment iqSamples, int numSamples, float[] output) {
+        ensureBuffers(numSamples);
 
-        // Ensure stereo buffers are large enough
-        ensureStereoBuffers(mpxCount);
+        // Step 1: Channel filter (Complex → Complex)
+        int filteredCount = channelFilter.process(iqSamples, numSamples, filteredBuffer);
 
-        // Step 2: Stereo decode MPX → separate L, R
-        // Outputs directly to leftBuffer1, rightBuffer1
+        // Step 2: FM demod (Complex → Real MPX)
+        int mpxCount = fmDemod.process(filteredBuffer, filteredCount, mpxBuffer);
+
+        // Step 3: Stereo decode MPX → separate L, R
         stereoDecoder.process(mpxBuffer, mpxCount, leftBuffer1, rightBuffer1);
 
-        // Step 3: De-emphasis on each channel separately
-        // L: leftBuffer1 → leftBuffer2
-        // R: rightBuffer1 → rightBuffer2
+        // Step 4: De-emphasis on each channel
         deemphL.process(leftBuffer1, mpxCount, leftBuffer2);
         deemphR.process(rightBuffer1, mpxCount, rightBuffer2);
 
-        // Step 4: Resample each channel separately
-        // L: leftBuffer2 → leftBuffer1 (reuse buffer)
-        // R: rightBuffer2 → rightBuffer1 (reuse buffer)
+        // Step 5: Resample each channel
         int leftOut = resamplerL.process(leftBuffer2, mpxCount, leftBuffer1);
         int rightOut = resamplerR.process(rightBuffer2, mpxCount, rightBuffer1);
         int outCount = Math.min(leftOut, rightOut);
 
-        // Step 5: Interleave L/R ONLY at final output
-        // This is the only interleave in the entire chain
-        MemorySegment stereoOut = bufferPool.getRealBuffer(1, outCount * 2);
-        Volk.volk_32f_x2_interleave_32fc(stereoOut, leftBuffer1, rightBuffer1, outCount);
+        // Step 6: Interleave L/R at final output
+        Volk.volk_32f_x2_interleave_32fc(stereoOutBuffer, leftBuffer1, rightBuffer1, outCount);
 
-        // Copy interleaved stereo to output array
-        BufferPool.copyToFloatArray(stereoOut, output, outCount * 2);
+        // Copy to output array
+        BufferPool.copyToFloatArray(stereoOutBuffer, output, outCount * 2);
 
         return outCount * 2; // Stereo samples
     }
 
-    /**
-     * Ensure stereo working buffers are allocated.
-     */
-    private void ensureStereoBuffers(int monoCount) {
-        int resampledSize = (int) (monoCount * getResampleRatio()) + 64;
-        int requiredSize = Math.max(monoCount, resampledSize);
+    private void ensureBuffers(int inputSamples) {
+        int resampledSize = (int) (inputSamples * getResampleRatio()) + 64;
+        int requiredSize = Math.max(inputSamples, resampledSize);
 
-        if (requiredSize > stereoBufferSize) {
+        if (requiredSize > bufferSize) {
+            filteredBuffer = arena.allocate((long) requiredSize * 2 * Float.BYTES); // complex
+            mpxBuffer = arena.allocate((long) requiredSize * Float.BYTES);
             leftBuffer1 = arena.allocate((long) requiredSize * Float.BYTES);
             rightBuffer1 = arena.allocate((long) requiredSize * Float.BYTES);
             leftBuffer2 = arena.allocate((long) requiredSize * Float.BYTES);
             rightBuffer2 = arena.allocate((long) requiredSize * Float.BYTES);
-            stereoBufferSize = requiredSize;
+            stereoOutBuffer = arena.allocate((long) requiredSize * 2 * Float.BYTES);
+            bufferSize = requiredSize;
         }
     }
 
     @Override
     public void reset() {
         super.reset();
+        if (channelFilter != null) channelFilter.reset();
+        if (fmDemod != null) fmDemod.reset();
         if (stereoDecoder != null) stereoDecoder.reset();
         if (deemphL != null) deemphL.reset();
         if (deemphR != null) deemphR.reset();
@@ -150,6 +144,14 @@ public class WFMStereoDemodulator extends Demodulator {
 
     @Override
     public void close() {
+        if (channelFilter != null) {
+            channelFilter.close();
+            channelFilter = null;
+        }
+        if (fmDemod != null) {
+            fmDemod.close();
+            fmDemod = null;
+        }
         if (stereoDecoder != null) {
             stereoDecoder.close();
             stereoDecoder = null;

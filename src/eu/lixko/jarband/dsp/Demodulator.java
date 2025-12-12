@@ -4,20 +4,12 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
-import eu.lixko.jarband.dsp.stage.DspPipeline;
-import eu.lixko.jarband.dsp.stage.DspStage;
-
 /**
  * Abstract base class for all demodulators.
  *
  * Demodulators convert complex (I/Q) samples from an SDR to audio samples.
- * This class provides the common infrastructure for pipeline-based demodulation.
- *
- * The modular architecture allows demodulators to be composed from reusable
- * DSP stages (filters, resamplers, detectors, etc.) without duplicating code.
- *
- * Subclasses implement {@link #buildPipeline()} to construct their specific
- * DSP processing chain.
+ * Each subclass implements {@link #processImpl(MemorySegment, int, float[])}
+ * with its specific DSP processing chain.
  */
 public abstract class Demodulator implements AutoCloseable {
 
@@ -35,9 +27,6 @@ public abstract class Demodulator implements AutoCloseable {
 
     /** Memory arena for native allocations */
     protected final Arena arena;
-
-    /** The DSP processing pipeline */
-    protected DspPipeline pipeline;
 
     /** Buffer pool for output operations */
     protected final BufferPool bufferPool;
@@ -75,32 +64,18 @@ public abstract class Demodulator implements AutoCloseable {
     }
 
     /**
-     * Build the DSP pipeline for this demodulator.
-     * Called during initialization and when parameters change.
-     *
-     * @return the configured pipeline
-     */
-    protected abstract DspPipeline buildPipeline();
-
-    /**
      * Initialize the demodulator with current settings.
-     * Builds the DSP pipeline.
+     * Subclasses should override to create their DSP stages.
      */
     public void initialize() {
-        if (pipeline != null) {
-            pipeline.close();
-        }
-        pipeline = buildPipeline();
         initialized = true;
     }
 
     /**
      * Reset the demodulator state (filters, etc).
+     * Subclasses should override to reset their stages.
      */
     public void reset() {
-        if (pipeline != null) {
-            pipeline.reset();
-        }
     }
 
     /**
@@ -117,37 +92,21 @@ public abstract class Demodulator implements AutoCloseable {
             initialize();
         }
 
-        // Process through the pipeline
-        int outputCount = processWithPipeline(iqSamples, numSamples, output);
-
-        // Apply gain
+        int outputCount = processImpl(iqSamples, numSamples, output);
         applyGain(output, outputCount);
-
         return outputCount;
     }
 
     /**
-     * Process samples through the pipeline.
-     * Subclasses can override for custom post-processing.
+     * Process samples through the DSP chain.
+     * Subclasses implement their specific processing here.
      *
      * @param iqSamples input IQ samples
      * @param numSamples number of complex samples
      * @param output output buffer
      * @return number of output samples
      */
-    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
-        // Get output buffer from pool
-        int estimatedOutput = pipeline.estimateOutputSize(numSamples);
-        MemorySegment outputBuffer = bufferPool.getRealBuffer(0, estimatedOutput);
-
-        // Process through pipeline
-        int outputCount = pipeline.process(iqSamples, numSamples, outputBuffer);
-
-        // Copy to output array
-        BufferPool.copyToFloatArray(outputBuffer, output, outputCount);
-
-        return outputCount;
-    }
+    protected abstract int processImpl(MemorySegment iqSamples, int numSamples, float[] output);
 
     /**
      * Get the demodulator type.
@@ -302,10 +261,6 @@ public abstract class Demodulator implements AutoCloseable {
 
     @Override
     public void close() {
-        if (pipeline != null) {
-            pipeline.close();
-            pipeline = null;
-        }
         arena.close();
         initialized = false;
     }

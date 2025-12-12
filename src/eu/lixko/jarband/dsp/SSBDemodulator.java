@@ -1,5 +1,7 @@
 package eu.lixko.jarband.dsp;
 
+import java.lang.foreign.MemorySegment;
+
 import eu.lixko.jarband.dsp.stage.*;
 
 /**
@@ -25,32 +27,101 @@ public class SSBDemodulator extends Demodulator {
     /** Audio bandwidth for voice (Hz) */
     private static final double AUDIO_BANDWIDTH = 3000.0;
 
+    private FirFilterComplex channelFilter;
+    private Agc agc;
+    private NcoMixer ncoMixer;
+    private FirFilterComplex lpFilter;
+    private RealExtractor realExtractor;
+    private Resampler resampler;
+    private FirFilterReal audioFilter;
+
+    // Working buffers
+    private MemorySegment buffer1;
+    private MemorySegment buffer2;
+    private int bufferSize = 0;
+
     public SSBDemodulator(double inputSampleRate, double outputSampleRate, boolean upperSideband) {
         super(upperSideband ? DemodulatorType.USB : DemodulatorType.LSB, inputSampleRate, outputSampleRate);
         this.upperSideband = upperSideband;
     }
 
     @Override
-    protected DspPipeline buildPipeline() {
-        // Weaver method: mix frequency depends on sideband
+    public void initialize() {
+        super.initialize();
         double mixFrequency = upperSideband ? AUDIO_CENTER : -AUDIO_CENTER;
 
-        return new DspPipeline.Builder(arena)
-            // Channel filter: isolate the sideband
-            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
-            // AGC: normalize signal level
-            .add(new Agc(arena, inputSampleRate))
-            // Weaver method: mix down with carrier
-            .add(new NcoMixer(arena, inputSampleRate, mixFrequency, true))
-            // Low-pass filter after mixing
-            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
-            // Extract real part to get audio
-            .add(new RealExtractor(arena, inputSampleRate))
-            // Resample to audio output rate
-            .add(new Resampler(arena, inputSampleRate, outputSampleRate))
-            // Audio filter: final cleanup
-            .add(new FirFilterReal(arena, outputSampleRate, AUDIO_BANDWIDTH))
-            .build();
+        channelFilter = new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0);
+        agc = new Agc(arena, inputSampleRate);
+        ncoMixer = new NcoMixer(arena, inputSampleRate, mixFrequency, true);
+        lpFilter = new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0);
+        realExtractor = new RealExtractor(arena, inputSampleRate);
+        resampler = new Resampler(arena, inputSampleRate, outputSampleRate);
+        audioFilter = new FirFilterReal(arena, outputSampleRate, AUDIO_BANDWIDTH);
+    }
+
+    @Override
+    protected int processImpl(MemorySegment iqSamples, int numSamples, float[] output) {
+        ensureBuffers(numSamples);
+
+        // Channel filter (Complex → Complex)
+        int count = channelFilter.process(iqSamples, numSamples, buffer1);
+
+        // AGC (Complex → Complex)
+        count = agc.process(buffer1, count, buffer2);
+
+        // NCO mixer (Complex → Complex)
+        count = ncoMixer.process(buffer2, count, buffer1);
+
+        // Low-pass filter (Complex → Complex)
+        count = lpFilter.process(buffer1, count, buffer2);
+
+        // Real extractor (Complex → Real)
+        count = realExtractor.process(buffer2, count, buffer1);
+
+        // Resample (Real → Real)
+        count = resampler.process(buffer1, count, buffer2);
+
+        // Audio filter (Real → Real)
+        count = audioFilter.process(buffer2, count, buffer1);
+
+        // Copy to output
+        BufferPool.copyToFloatArray(buffer1, output, count);
+        return count;
+    }
+
+    private void ensureBuffers(int inputSamples) {
+        int resampledSize = (int) (inputSamples * getResampleRatio()) + 64;
+        int requiredSize = Math.max(inputSamples, resampledSize);
+
+        if (requiredSize > bufferSize) {
+            buffer1 = arena.allocate((long) requiredSize * 2 * Float.BYTES);
+            buffer2 = arena.allocate((long) requiredSize * 2 * Float.BYTES);
+            bufferSize = requiredSize;
+        }
+    }
+
+    @Override
+    public void reset() {
+        super.reset();
+        if (channelFilter != null) channelFilter.reset();
+        if (agc != null) agc.reset();
+        if (ncoMixer != null) ncoMixer.reset();
+        if (lpFilter != null) lpFilter.reset();
+        if (realExtractor != null) realExtractor.reset();
+        if (resampler != null) resampler.reset();
+        if (audioFilter != null) audioFilter.reset();
+    }
+
+    @Override
+    public void close() {
+        if (channelFilter != null) { channelFilter.close(); channelFilter = null; }
+        if (agc != null) { agc.close(); agc = null; }
+        if (ncoMixer != null) { ncoMixer.close(); ncoMixer = null; }
+        if (lpFilter != null) { lpFilter.close(); lpFilter = null; }
+        if (realExtractor != null) { realExtractor.close(); realExtractor = null; }
+        if (resampler != null) { resampler.close(); resampler = null; }
+        if (audioFilter != null) { audioFilter.close(); audioFilter = null; }
+        super.close();
     }
 
     /**
