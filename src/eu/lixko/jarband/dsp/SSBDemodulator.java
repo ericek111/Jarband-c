@@ -1,58 +1,29 @@
 package eu.lixko.jarband.dsp;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
-
-import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.dsp.stage.*;
 
 /**
  * SSB (Single Sideband) demodulator for USB and LSB.
  *
- * Processing chain:
+ * Uses the Weaver method for sideband demodulation:
  * 1. Bandpass filter to isolate the sideband
  * 2. AGC to normalize signal level
- * 3. Weaver method demodulation (multiply by carrier, low-pass filter, extract real part)
- * 4. Audio filter
- * 5. Resample to output audio rate
- *
- * Buffer allocation strategy:
- * - All intermediate buffers use BufferPool from base class
- * - No allocations during normal operation after initialization
+ * 3. Mix with carrier (NCO at audio center frequency)
+ * 4. Low-pass filter
+ * 5. Extract real part
+ * 6. Resample to output audio rate
+ * 7. Audio filter
  */
 public class SSBDemodulator extends Demodulator {
-
-    // Buffer indices (starting after base class indices)
-    private static final int BUF_AGC = 8;
-    private static final int BUF_MIXED = 9;
-    private static final int BUF_LP = 10;
-    private static final int BUF_AUDIO = 11;
 
     /** Whether this is USB (true) or LSB (false) */
     private final boolean upperSideband;
 
-    /** Bandpass filter for sideband isolation */
-    private MemorySegment bpFilter;
-
-    /** AGC for level normalization */
-    private MemorySegment agc;
-
-    /** NCO for Weaver method carrier */
-    private MemorySegment nco;
-
-    /** Low-pass filter after mixing */
-    private MemorySegment lpFilter;
-
-    /** Resampler from input rate to output rate */
-    private MemorySegment resampler;
-
-    /** Audio filter */
-    private MemorySegment audioFilter;
-
-    /** Resample ratio */
-    private float resampleRatio;
-
     /** Carrier offset for Weaver method (center of audio passband) */
-    private static final float AUDIO_CENTER = 1500.0f; // Hz
+    private static final double AUDIO_CENTER = 1500.0;
+
+    /** Audio bandwidth for voice (Hz) */
+    private static final double AUDIO_BANDWIDTH = 3000.0;
 
     public SSBDemodulator(double inputSampleRate, double outputSampleRate, boolean upperSideband) {
         super(upperSideband ? DemodulatorType.USB : DemodulatorType.LSB, inputSampleRate, outputSampleRate);
@@ -60,109 +31,26 @@ public class SSBDemodulator extends Demodulator {
     }
 
     @Override
-    public void initialize() {
-        cleanup();
+    protected DspPipeline buildPipeline() {
+        // Weaver method: mix frequency depends on sideband
+        double mixFrequency = upperSideband ? AUDIO_CENTER : -AUDIO_CENTER;
 
-        // For SSB, we need an asymmetric filter
-        float halfBw = (float) (bandwidth / 2.0 / inputSampleRate);
-        halfBw = Math.min(halfBw, 0.45f);
-
-        int filterLen = 65;
-        bpFilter = LiquidDsp.firfilt_crcf_create_kaiser(filterLen, halfBw, 60.0f, 0.0f);
-
-        // Create AGC
-        agc = LiquidDsp.agc_crcf_create();
-        LiquidDsp.agc_crcf_set_bandwidth(agc, 0.01f);
-
-        // Create NCO for Weaver method
-        nco = LiquidDsp.nco_crcf_create(0);
-        float carrierFreq = (float) (2.0 * Math.PI * AUDIO_CENTER / inputSampleRate);
-        if (!upperSideband) {
-            carrierFreq = -carrierFreq;
-        }
-        LiquidDsp.nco_crcf_set_frequency(nco, carrierFreq);
-
-        // Low-pass filter for audio after Weaver mixing
-        float audioCutoff = (float) ((bandwidth / 2.0) / inputSampleRate);
-        audioCutoff = Math.min(audioCutoff, 0.45f);
-        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(filterLen, audioCutoff, 60.0f, 0.0f);
-
-        // Calculate resample ratio
-        resampleRatio = getResampleRatio();
-        resampler = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
-
-        // Audio low-pass filter
-        float audioLpCutoff = (float) (3000.0 / outputSampleRate);
-        audioFilter = LiquidDsp.firfilt_rrrf_create_kaiser(33, audioLpCutoff, 40.0f, 0.0f);
-
-        initialized = true;
-    }
-
-    @Override
-    public void reset() {
-        if (bpFilter != null) LiquidDsp.firfilt_crcf_reset(bpFilter);
-        if (agc != null) LiquidDsp.agc_crcf_reset(agc);
-        if (nco != null) LiquidDsp.nco_crcf_reset(nco);
-        if (lpFilter != null) LiquidDsp.firfilt_crcf_reset(lpFilter);
-        if (resampler != null) LiquidDsp.msresamp_rrrf_reset(resampler);
-        if (audioFilter != null) LiquidDsp.firfilt_rrrf_reset(audioFilter);
-    }
-
-    @Override
-    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
-        if (!initialized) {
-            initialize();
-        }
-
-        // Get buffers from pool
-        MemorySegment filteredBuffer = getComplexBuffer(BUF_FILTERED, numSamples);
-        MemorySegment agcBuffer = getComplexBuffer(BUF_AGC, numSamples);
-        MemorySegment mixedBuffer = getComplexBuffer(BUF_MIXED, numSamples);
-        MemorySegment lpBuffer = getComplexBuffer(BUF_LP, numSamples);
-        MemorySegment audioBuffer = getRealBuffer(BUF_AUDIO, numSamples);
-
-        int maxResampledSize = getMaxResampledSize(numSamples);
-        MemorySegment resampledBuffer = getRealBuffer(BUF_RESAMPLED, maxResampledSize);
-        MemorySegment audioFilteredBuffer = getRealBuffer(BUF_AUDIO_FILTERED, maxResampledSize);
-
-        // Step 1: Bandpass filter
-        LiquidDsp.firfilt_crcf_execute_block(bpFilter, iqSamples, numSamples, filteredBuffer);
-
-        // Step 2: AGC
-        LiquidDsp.agc_crcf_execute_block(agc, filteredBuffer, numSamples, agcBuffer);
-
-        // Step 3: Mix with carrier (Weaver method)
-        LiquidDsp.nco_crcf_mix_block_down(nco, agcBuffer, mixedBuffer, numSamples);
-
-        // Step 4: Low-pass filter
-        LiquidDsp.firfilt_crcf_execute_block(lpFilter, mixedBuffer, numSamples, lpBuffer);
-
-        // Step 5: Extract audio (real part of complex signal)
-        for (int i = 0; i < numSamples; i++) {
-            float real = lpBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            audioBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, real);
-        }
-
-        // Step 6: Resample to output rate
-        LiquidDsp.msresamp_rrrf_execute(resampler, audioBuffer, numSamples,
-                resampledBuffer, numOutputSamples);
-        int outputCount = numOutputSamples.get(ValueLayout.JAVA_INT, 0);
-
-        // Step 7: Audio low-pass filter
-        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
-
-        // Copy to output array using bulk copy
-        BufferPool.copyToFloatArray(audioFilteredBuffer, output, outputCount);
-
-        // Apply gain
-        applyGain(output, outputCount);
-
-        return outputCount;
-    }
-
-    @Override
-    protected void onBandwidthChanged() {
-        initialize();
+        return new DspPipeline.Builder(arena)
+            // Channel filter: isolate the sideband
+            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
+            // AGC: normalize signal level
+            .add(new Agc(arena, inputSampleRate))
+            // Weaver method: mix down with carrier
+            .add(new NcoMixer(arena, inputSampleRate, mixFrequency, true))
+            // Low-pass filter after mixing
+            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
+            // Extract real part to get audio
+            .add(new RealExtractor(arena, inputSampleRate))
+            // Resample to audio output rate
+            .add(new Resampler(arena, inputSampleRate, outputSampleRate))
+            // Audio filter: final cleanup
+            .add(new FirFilterReal(arena, outputSampleRate, AUDIO_BANDWIDTH))
+            .build();
     }
 
     /**
@@ -170,38 +58,5 @@ public class SSBDemodulator extends Demodulator {
      */
     public boolean isUpperSideband() {
         return upperSideband;
-    }
-
-    private void cleanup() {
-        if (bpFilter != null) {
-            LiquidDsp.firfilt_crcf_destroy(bpFilter);
-            bpFilter = null;
-        }
-        if (agc != null) {
-            LiquidDsp.agc_crcf_destroy(agc);
-            agc = null;
-        }
-        if (nco != null) {
-            LiquidDsp.nco_crcf_destroy(nco);
-            nco = null;
-        }
-        if (lpFilter != null) {
-            LiquidDsp.firfilt_crcf_destroy(lpFilter);
-            lpFilter = null;
-        }
-        if (resampler != null) {
-            LiquidDsp.msresamp_rrrf_destroy(resampler);
-            resampler = null;
-        }
-        if (audioFilter != null) {
-            LiquidDsp.firfilt_rrrf_destroy(audioFilter);
-            audioFilter = null;
-        }
-    }
-
-    @Override
-    public void close() {
-        cleanup();
-        super.close();
     }
 }
