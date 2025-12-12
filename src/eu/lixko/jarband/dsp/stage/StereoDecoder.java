@@ -150,17 +150,18 @@ public class StereoDecoder implements AutoCloseable {
             // Bandpass filter to extract 19 kHz pilot
             LiquidDsp.iirfilt_crcf_execute(pilotBpf, complexSample, complexSample2);
 
-            // Get current PLL output
+            // Get current PLL output (19 kHz)
             LiquidDsp.nco_crcf_cexpf(pilotPll, complexSample3);
 
             // Conjugate multiply: u = v * conj(w) for phase error
             float vr = complexSample2.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
             float vi = complexSample2.getAtIndex(ValueLayout.JAVA_FLOAT, 1);
             float wr = complexSample3.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
-            float wi = -complexSample3.getAtIndex(ValueLayout.JAVA_FLOAT, 1); // conjugate
+            float wi = complexSample3.getAtIndex(ValueLayout.JAVA_FLOAT, 1);
 
-            float ur = vr * wr - vi * wi;
-            float ui = vr * wi + vi * wr;
+            // u = v * conj(w)
+            float ur = vr * wr + vi * wi;  // real: vr*wr - vi*(-wi)
+            float ui = vi * wr - vr * wi;  // imag: vi*wr + vr*(-wi)
 
             // Track pilot energy for stereo detection
             pilotEnergySum += vr * vr + vi * vi;
@@ -168,18 +169,26 @@ public class StereoDecoder implements AutoCloseable {
             // Phase error = atan2(ui, ur)
             float phaseError = (float) Math.atan2(ui, ur);
 
-            // Step PLL
+            // Step PLL (updates frequency based on phase error)
             LiquidDsp.nco_crcf_pll_step(pilotPll, phaseError);
             LiquidDsp.nco_crcf_step(pilotPll);
 
-            // Double mix-down at 38 kHz (2 × 19 kHz)
-            // First mix
-            LiquidDsp.nco_crcf_mix_down(pilotPll, complexSample, complexSample2);
-            // Second mix (doubles frequency)
-            LiquidDsp.nco_crcf_mix_down(pilotPll, complexSample2, complexSample3);
+            // For 38 kHz mixing, square the 19 kHz NCO output:
+            // e^(i*2*theta) = (e^(i*theta))^2 = (wr + i*wi)^2
+            // = (wr^2 - wi^2) + i*(2*wr*wi)
+            float w38r = wr * wr - wi * wi;
+            float w38i = 2.0f * wr * wi;
+
+            // Mix analytic signal down by 38 kHz: x * conj(w38)
+            float xr = complexSample.getAtIndex(ValueLayout.JAVA_FLOAT, 0);
+            float xi = complexSample.getAtIndex(ValueLayout.JAVA_FLOAT, 1);
+            float yr = xr * w38r + xi * w38i;  // real part of x * conj(w38)
+            float yi = xi * w38r - xr * w38i;  // imag part of x * conj(w38)
 
             // Complex → Real via Hilbert transform
-            LiquidDsp.firhilbf_c2r_execute(hilbertC2R, complexSample3, realSample);
+            complexSample2.setAtIndex(ValueLayout.JAVA_FLOAT, 0, yr);
+            complexSample2.setAtIndex(ValueLayout.JAVA_FLOAT, 1, yi);
+            LiquidDsp.firhilbf_c2r_execute(hilbertC2R, complexSample2, realSample);
 
             // Store stereo diff sample
             stereoDiffBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i,
