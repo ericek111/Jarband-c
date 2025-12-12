@@ -55,7 +55,11 @@ public class FFTW {
         ValueLayout.ADDRESS
     ));
     public static void fftwf_execute(MemorySegment ptr) {
-    	NativeUtils.call(fftwf_execute, ptr);
+    	try {
+			fftwf_execute.HANDLE.invokeExact(ptr);
+		} catch (Throwable e) {
+			e.printStackTrace();
+		}
     }
     
     private static ApiMethod fftwf_plan_dft_1d = new ApiMethod("fftwf_plan_dft_1d", FunctionDescriptor.of(
