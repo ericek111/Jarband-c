@@ -13,11 +13,12 @@ import eu.lixko.jarband.dsp.stage.*;
  * - L-R (stereo difference): 23-53 kHz (38 kHz ± 15 kHz)
  * - RDS (optional): 57 kHz (not decoded)
  *
- * Processing chain:
+ * Processing chain (each stage follows SRP):
  * 1. Low-pass filter for channel isolation (200 kHz)
  * 2. FM demodulation (75 kHz deviation)
- * 3. Stereo multiplex decoding
- * 4. De-emphasis and resampling
+ * 3. Stereo multiplex decoding (outputs interleaved L/R)
+ * 4. De-emphasis via StereoChain (applies mono filter to each channel)
+ * 5. Resampling via StereoResampler (resampling only, no de-emphasis)
  */
 public class WFMStereoDemodulator extends Demodulator {
 
@@ -39,6 +40,10 @@ public class WFMStereoDemodulator extends Demodulator {
         // Create stereo decoder with reference for status queries
         stereoDecoder = new StereoDecoder(arena, inputSampleRate);
 
+        // Create de-emphasis filters for each channel (SRP: separate from resampling)
+        Deemphasis deemphL = new Deemphasis(arena, inputSampleRate, deemphasisTau);
+        Deemphasis deemphR = new Deemphasis(arena, inputSampleRate, deemphasisTau);
+
         return new DspPipeline.Builder(arena)
             // Channel filter: isolate FM signal
             .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
@@ -46,8 +51,10 @@ public class WFMStereoDemodulator extends Demodulator {
             .add(new FmDemodulator(arena, inputSampleRate, MAX_DEVIATION))
             // Stereo multiplex decoding (outputs interleaved L/R)
             .add(stereoDecoder)
-            // De-emphasis and resampling (handles stereo interleaved)
-            .add(new StereoResampler(arena, inputSampleRate, outputSampleRate, deemphasisTau))
+            // De-emphasis applied to each channel (SRP: de-emphasis only)
+            .add(new StereoChain(arena, inputSampleRate, deemphL, deemphR))
+            // Resampling to output rate (SRP: resampling only)
+            .add(new StereoResampler(arena, inputSampleRate, outputSampleRate))
             .build();
     }
 

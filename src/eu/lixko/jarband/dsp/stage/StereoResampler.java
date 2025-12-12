@@ -5,30 +5,25 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
 import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.fft.Volk;
 
 /**
  * Stereo resampler that processes interleaved L/R samples.
- * Applies de-emphasis and resampling to both channels independently.
+ * Only handles resampling - de-emphasis should be applied separately using
+ * StereoChain with Deemphasis stages (single responsibility principle).
  */
 public class StereoResampler extends AbstractDspStage implements RealToRealStage {
 
     /** Output sample rate */
     private final double outputSampleRate;
 
-    /** De-emphasis time constant in microseconds (0 to disable) */
-    private double deemphasisTau;
-
-    // Separate resamplers and filters for L and R
+    // Separate resamplers for L and R
     private MemorySegment resamplerL;
     private MemorySegment resamplerR;
-    private MemorySegment deemphL;
-    private MemorySegment deemphR;
 
     // Working buffers
     private MemorySegment leftIn;
     private MemorySegment rightIn;
-    private MemorySegment leftDeemph;
-    private MemorySegment rightDeemph;
     private MemorySegment leftOut;
     private MemorySegment rightOut;
     private MemorySegment numOutputL;
@@ -43,12 +38,10 @@ public class StereoResampler extends AbstractDspStage implements RealToRealStage
      * @param arena memory arena
      * @param inputSampleRate input sample rate in Hz
      * @param outputSampleRate output sample rate in Hz
-     * @param deemphasisTau de-emphasis time constant in µs (0 to disable)
      */
-    public StereoResampler(Arena arena, double inputSampleRate, double outputSampleRate, double deemphasisTau) {
+    public StereoResampler(Arena arena, double inputSampleRate, double outputSampleRate) {
         super(arena, inputSampleRate);
         this.outputSampleRate = outputSampleRate;
-        this.deemphasisTau = deemphasisTau;
         this.ratio = (float) (outputSampleRate / inputSampleRate);
     }
 
@@ -57,14 +50,6 @@ public class StereoResampler extends AbstractDspStage implements RealToRealStage
         // Create resamplers
         resamplerL = LiquidDsp.msresamp_rrrf_create(ratio, 60.0f);
         resamplerR = LiquidDsp.msresamp_rrrf_create(ratio, 60.0f);
-
-        // Create de-emphasis filters if tau > 0
-        if (deemphasisTau > 0) {
-            double fc = 1.0 / (2.0 * Math.PI * deemphasisTau * 1e-6);
-            float normalized = normalizedCutoff(fc);
-            deemphL = LiquidDsp.iirfilt_rrrf_create_lowpass(2, normalized);
-            deemphR = LiquidDsp.iirfilt_rrrf_create_lowpass(2, normalized);
-        }
 
         numOutputL = arena.allocate(ValueLayout.JAVA_INT);
         numOutputR = arena.allocate(ValueLayout.JAVA_INT);
@@ -82,22 +67,12 @@ public class StereoResampler extends AbstractDspStage implements RealToRealStage
             LiquidDsp.msresamp_rrrf_destroy(resamplerR);
             resamplerR = null;
         }
-        if (deemphL != null) {
-            LiquidDsp.iirfilt_rrrf_destroy(deemphL);
-            deemphL = null;
-        }
-        if (deemphR != null) {
-            LiquidDsp.iirfilt_rrrf_destroy(deemphR);
-            deemphR = null;
-        }
     }
 
     @Override
     public void reset() {
         if (resamplerL != null) LiquidDsp.msresamp_rrrf_reset(resamplerL);
         if (resamplerR != null) LiquidDsp.msresamp_rrrf_reset(resamplerR);
-        if (deemphL != null) LiquidDsp.iirfilt_rrrf_reset(deemphL);
-        if (deemphR != null) LiquidDsp.iirfilt_rrrf_reset(deemphR);
     }
 
     @Override
@@ -120,35 +95,19 @@ public class StereoResampler extends AbstractDspStage implements RealToRealStage
         int monoCount = numSamples / 2;
         ensureBuffers(monoCount);
 
-        // De-interleave input
-        for (int i = 0; i < monoCount; i++) {
-            leftIn.setAtIndex(ValueLayout.JAVA_FLOAT, i, input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2));
-            rightIn.setAtIndex(ValueLayout.JAVA_FLOAT, i, input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1));
-        }
-
-        // Apply de-emphasis if enabled
-        MemorySegment leftToResample = leftIn;
-        MemorySegment rightToResample = rightIn;
-        if (deemphL != null) {
-            LiquidDsp.iirfilt_rrrf_execute_block(deemphL, leftIn, monoCount, leftDeemph);
-            LiquidDsp.iirfilt_rrrf_execute_block(deemphR, rightIn, monoCount, rightDeemph);
-            leftToResample = leftDeemph;
-            rightToResample = rightDeemph;
-        }
+        // De-interleave input using VOLK
+        Volk.volk_32fc_deinterleave_32f_x2(leftIn, rightIn, input, monoCount);
 
         // Resample both channels
-        LiquidDsp.msresamp_rrrf_execute(resamplerL, leftToResample, monoCount, leftOut, numOutputL);
-        LiquidDsp.msresamp_rrrf_execute(resamplerR, rightToResample, monoCount, rightOut, numOutputR);
+        LiquidDsp.msresamp_rrrf_execute(resamplerL, leftIn, monoCount, leftOut, numOutputL);
+        LiquidDsp.msresamp_rrrf_execute(resamplerR, rightIn, monoCount, rightOut, numOutputR);
 
         int outputCountL = numOutputL.get(ValueLayout.JAVA_INT, 0);
         int outputCountR = numOutputR.get(ValueLayout.JAVA_INT, 0);
         int outputCount = Math.min(outputCountL, outputCountR);
 
-        // Interleave output
-        for (int i = 0; i < outputCount; i++) {
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2, leftOut.getAtIndex(ValueLayout.JAVA_FLOAT, i));
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1, rightOut.getAtIndex(ValueLayout.JAVA_FLOAT, i));
-        }
+        // Interleave output using VOLK
+        Volk.volk_32f_x2_interleave_32fc(output, leftOut, rightOut, outputCount);
 
         return outputCount * 2; // Total interleaved samples
     }
@@ -158,8 +117,6 @@ public class StereoResampler extends AbstractDspStage implements RealToRealStage
         if (monoCount > currentBufferSize) {
             leftIn = arena.allocate((long) monoCount * Float.BYTES);
             rightIn = arena.allocate((long) monoCount * Float.BYTES);
-            leftDeemph = arena.allocate((long) monoCount * Float.BYTES);
-            rightDeemph = arena.allocate((long) monoCount * Float.BYTES);
             leftOut = arena.allocate((long) outputSize * Float.BYTES);
             rightOut = arena.allocate((long) outputSize * Float.BYTES);
             currentBufferSize = monoCount;
@@ -167,14 +124,9 @@ public class StereoResampler extends AbstractDspStage implements RealToRealStage
     }
 
     /**
-     * Set the de-emphasis time constant.
+     * Get the resample ratio.
      */
-    public void setDeemphasisTau(double tau) {
-        if (this.deemphasisTau != tau) {
-            this.deemphasisTau = tau;
-            if (initialized) {
-                reinitialize();
-            }
-        }
+    public float getRatio() {
+        return ratio;
     }
 }

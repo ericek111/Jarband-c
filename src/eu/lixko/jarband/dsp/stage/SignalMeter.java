@@ -4,8 +4,10 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.fft.Volk;
+
 /**
- * Signal level meter for complex (I/Q) signals.
+ * Signal level meter for complex (I/Q) signals using VOLK SIMD operations.
  * Measures RMS power and reports level in dB.
  * This is a pass-through stage that doesn't modify the signal.
  */
@@ -20,6 +22,14 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
     /** Smoothing decay coefficient */
     private float decay;
 
+    /** Working buffer for magnitude squared values */
+    private MemorySegment magSquaredBuffer;
+
+    /** Buffer for accumulator result */
+    private MemorySegment sumResult;
+
+    private int currentBufferSize = 0;
+
     /**
      * Create a signal meter.
      *
@@ -32,6 +42,7 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
         super(arena, sampleRate);
         this.attack = attack;
         this.decay = decay;
+        this.sumResult = arena.allocate(ValueLayout.JAVA_FLOAT);
         initialized = true;
     }
 
@@ -49,7 +60,7 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
 
     @Override
     protected void cleanup() {
-        // Nothing to clean up
+        // Nothing to clean up - arena manages memory
     }
 
     @Override
@@ -59,13 +70,16 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
 
     @Override
     public int process(MemorySegment input, int numSamples, MemorySegment output) {
-        // Measure RMS power
-        double sumSquares = 0.0;
-        for (int i = 0; i < numSamples; i++) {
-            float real = input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            float imag = input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1);
-            sumSquares += real * real + imag * imag;
-        }
+        ensureBuffers(numSamples);
+
+        // Use VOLK to compute magnitude squared for all samples
+        Volk.volk_32fc_magnitude_squared_32f(magSquaredBuffer, input, numSamples);
+
+        // Use VOLK to sum all magnitude squared values
+        Volk.volk_32f_accumulator_s32f(sumResult, magSquaredBuffer, numSamples);
+        float sumSquares = sumResult.get(ValueLayout.JAVA_FLOAT, 0);
+
+        // Compute RMS and dB level
         double rms = Math.sqrt(sumSquares / numSamples);
         float newLevelDb = (float) (20.0 * Math.log10(rms + 1e-10));
 
@@ -77,6 +91,13 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
         MemorySegment.copy(input, 0, output, 0, (long) numSamples * Float.BYTES * 2);
 
         return numSamples;
+    }
+
+    private void ensureBuffers(int numSamples) {
+        if (numSamples > currentBufferSize) {
+            magSquaredBuffer = arena.allocate((long) numSamples * Float.BYTES);
+            currentBufferSize = numSamples;
+        }
     }
 
     /**

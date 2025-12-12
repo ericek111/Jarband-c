@@ -2,10 +2,11 @@ package eu.lixko.jarband.dsp.stage;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
+
+import eu.lixko.jarband.fft.Volk;
 
 /**
- * Gain stage for amplifying or attenuating real signals.
+ * Gain stage for amplifying or attenuating real signals using VOLK SIMD operations.
  */
 public class Gain extends AbstractDspStage implements RealToRealStage {
 
@@ -45,13 +46,11 @@ public class Gain extends AbstractDspStage implements RealToRealStage {
     @Override
     public int process(MemorySegment input, int numSamples, MemorySegment output) {
         if (gain == 1.0f) {
-            // Unity gain: just copy
-            MemorySegment.copy(input, 0, output, 0, (long) numSamples * Float.BYTES);
+            // Unity gain: use VOLK optimized copy
+            Volk.volk_32f_copy(output, input, numSamples);
         } else {
-            for (int i = 0; i < numSamples; i++) {
-                float sample = input.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-                output.setAtIndex(ValueLayout.JAVA_FLOAT, i, sample * gain);
-            }
+            // Use VOLK SIMD-optimized scalar multiply
+            Volk.volk_32f_s32f_multiply_32f(output, input, gain, numSamples);
         }
         return numSamples;
     }

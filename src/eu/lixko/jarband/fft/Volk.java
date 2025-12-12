@@ -82,7 +82,145 @@ public class Volk {
     public static void volk_32fc_magnitude_32f(MemorySegment magnitudeVector, MemorySegment complexVector, int num_points) {
     	NativeUtils.call(volk_32fc_magnitude_32f, magnitudeVector, complexVector, num_points);
     }
-    
+
+    // ========== Real scalar multiply (for Gain stage) ==========
+    public static ApiMethod volk_32f_s32f_multiply_32f = new ApiMethod(1, "volk_32f_s32f_multiply_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_FLOAT,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Multiply real vector by scalar: cVector[i] = aVector[i] * scalar
+     */
+    public static void volk_32f_s32f_multiply_32f(MemorySegment cVector, MemorySegment aVector, float scalar, int num_points) {
+        NativeUtils.call(volk_32f_s32f_multiply_32f, cVector, aVector, scalar, num_points);
+    }
+
+    // ========== Complex deinterleave to real (for RealExtractor) ==========
+    public static ApiMethod volk_32fc_deinterleave_real_32f = new ApiMethod(1, "volk_32fc_deinterleave_real_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Extract real part from complex vector: iBuffer[i] = complexVector[i].real
+     */
+    public static void volk_32fc_deinterleave_real_32f(MemorySegment iBuffer, MemorySegment complexVector, int num_points) {
+        NativeUtils.call(volk_32fc_deinterleave_real_32f, iBuffer, complexVector, num_points);
+    }
+
+    // ========== Interleave two real arrays to complex (for stereo) ==========
+    public static ApiMethod volk_32f_x2_interleave_32fc = new ApiMethod(1, "volk_32f_x2_interleave_32fc", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Interleave two real vectors into complex: complexVector[i] = (iBuffer[i], qBuffer[i])
+     * Also useful for stereo: stereo[i] = (left[i], right[i])
+     */
+    public static void volk_32f_x2_interleave_32fc(MemorySegment complexVector, MemorySegment iBuffer, MemorySegment qBuffer, int num_points) {
+        NativeUtils.call(volk_32f_x2_interleave_32fc, complexVector, iBuffer, qBuffer, num_points);
+    }
+
+    // ========== Deinterleave complex to two real arrays (for stereo) ==========
+    public static ApiMethod volk_32fc_deinterleave_32f_x2 = new ApiMethod(1, "volk_32fc_deinterleave_32f_x2", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Deinterleave complex to two real vectors: iBuffer[i] = complexVector[i].real, qBuffer[i] = complexVector[i].imag
+     * Also useful for stereo: left[i] = stereo[i*2], right[i] = stereo[i*2+1]
+     */
+    public static void volk_32fc_deinterleave_32f_x2(MemorySegment iBuffer, MemorySegment qBuffer, MemorySegment complexVector, int num_points) {
+        NativeUtils.call(volk_32fc_deinterleave_32f_x2, iBuffer, qBuffer, complexVector, num_points);
+    }
+
+    // ========== Add two real vectors (for stereo matrix) ==========
+    public static ApiMethod volk_32f_x2_add_32f = new ApiMethod(1, "volk_32f_x2_add_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Add two real vectors: cVector[i] = aVector[i] + bVector[i]
+     */
+    public static void volk_32f_x2_add_32f(MemorySegment cVector, MemorySegment aVector, MemorySegment bVector, int num_points) {
+        NativeUtils.call(volk_32f_x2_add_32f, cVector, aVector, bVector, num_points);
+    }
+
+    // ========== Subtract two real vectors (for stereo matrix) ==========
+    public static ApiMethod volk_32f_x2_subtract_32f = new ApiMethod(1, "volk_32f_x2_subtract_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Subtract two real vectors: cVector[i] = aVector[i] - bVector[i]
+     */
+    public static void volk_32f_x2_subtract_32f(MemorySegment cVector, MemorySegment aVector, MemorySegment bVector, int num_points) {
+        NativeUtils.call(volk_32f_x2_subtract_32f, cVector, aVector, bVector, num_points);
+    }
+
+    // ========== Multiply two real vectors (for stereo blend) ==========
+    public static ApiMethod volk_32f_x2_multiply_32f = new ApiMethod(1, "volk_32f_x2_multiply_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Multiply two real vectors element-wise: cVector[i] = aVector[i] * bVector[i]
+     */
+    public static void volk_32f_x2_multiply_32f(MemorySegment cVector, MemorySegment aVector, MemorySegment bVector, int num_points) {
+        NativeUtils.call(volk_32f_x2_multiply_32f, cVector, aVector, bVector, num_points);
+    }
+
+    // ========== Copy memory (optimized memcpy) ==========
+    public static ApiMethod volk_32f_copy = new ApiMethod(1, "volk_32f_copy", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Copy real vector: dst[i] = src[i]
+     */
+    public static void volk_32f_copy(MemorySegment dst, MemorySegment src, int num_points) {
+        NativeUtils.call(volk_32f_copy, dst, src, num_points);
+    }
+
+    // ========== Square root (for magnitude from squared) ==========
+    public static ApiMethod volk_32f_sqrt_32f = new ApiMethod(1, "volk_32f_sqrt_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Square root of real vector: cVector[i] = sqrt(aVector[i])
+     */
+    public static void volk_32f_sqrt_32f(MemorySegment cVector, MemorySegment aVector, int num_points) {
+        NativeUtils.call(volk_32f_sqrt_32f, cVector, aVector, num_points);
+    }
+
+    // ========== Accumulator (sum of array) ==========
+    public static ApiMethod volk_32f_accumulator_s32f = new ApiMethod(1, "volk_32f_accumulator_s32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Sum all elements: *result = sum(aVector[i])
+     */
+    public static void volk_32f_accumulator_s32f(MemorySegment result, MemorySegment aVector, int num_points) {
+        NativeUtils.call(volk_32f_accumulator_s32f, result, aVector, num_points);
+    }
+
 	/**
 	VOLK's lv_32fc_t type should be, according to LuaRadio, binary compatible with this (which would imply that its typedef origin `std::complex<float>`, is also this):
 	

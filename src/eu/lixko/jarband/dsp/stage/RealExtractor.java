@@ -2,10 +2,11 @@ package eu.lixko.jarband.dsp.stage;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
+
+import eu.lixko.jarband.fft.Volk;
 
 /**
- * Extracts the real part from a complex signal.
+ * Extracts the real part from a complex signal using VOLK SIMD operations.
  * Used in SSB demodulation after Weaver method processing.
  */
 public class RealExtractor extends AbstractDspStage implements ComplexToRealStage {
@@ -33,10 +34,8 @@ public class RealExtractor extends AbstractDspStage implements ComplexToRealStag
 
     @Override
     public int process(MemorySegment input, int numSamples, MemorySegment output) {
-        for (int i = 0; i < numSamples; i++) {
-            float real = input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i, real);
-        }
+        // Use VOLK SIMD-optimized deinterleave to extract real part
+        Volk.volk_32fc_deinterleave_real_32f(output, input, numSamples);
         return numSamples;
     }
 }

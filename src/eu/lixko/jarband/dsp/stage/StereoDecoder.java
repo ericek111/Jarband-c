@@ -5,9 +5,10 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
 import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.fft.Volk;
 
 /**
- * FM Stereo Multiplex decoder.
+ * FM Stereo Multiplex decoder using VOLK SIMD operations.
  *
  * Decodes FM stereo multiplex signal structure:
  * - L+R (mono): 30 Hz - 15 kHz
@@ -36,6 +37,9 @@ public class StereoDecoder extends AbstractDspStage implements RealToRealStage {
     // Working buffers
     private MemorySegment monoBuffer;
     private MemorySegment stereoDiffBuffer;
+    private MemorySegment scaledDiffBuffer; // diff * blend for VOLK operations
+    private MemorySegment leftBuffer;
+    private MemorySegment rightBuffer;
     private MemorySegment mixedBuffer;
 
     // Pilot detection state
@@ -124,17 +128,21 @@ public class StereoDecoder extends AbstractDspStage implements RealToRealStage {
         // Extract stereo difference (L-R) via 38 kHz mixing
         extractStereoDiff(input, numSamples);
 
-        // Stereo matrix and interleave output
-        for (int i = 0; i < numSamples; i++) {
-            float mono = monoBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            float diff = stereoDiffBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+        // Stereo matrix using VOLK SIMD operations:
+        // L = mono + blend * diff
+        // R = mono - blend * diff
 
-            float left = mono + stereoBlend * diff;
-            float right = mono - stereoBlend * diff;
+        // Scale diff by stereo blend factor
+        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, stereoDiffBuffer, stereoBlend, numSamples);
 
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2, left);
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1, right);
-        }
+        // L = mono + scaledDiff
+        Volk.volk_32f_x2_add_32f(leftBuffer, monoBuffer, scaledDiffBuffer, numSamples);
+
+        // R = mono - scaledDiff
+        Volk.volk_32f_x2_subtract_32f(rightBuffer, monoBuffer, scaledDiffBuffer, numSamples);
+
+        // Interleave L and R to stereo output using VOLK
+        Volk.volk_32f_x2_interleave_32fc(output, leftBuffer, rightBuffer, numSamples);
 
         return numSamples * 2; // Stereo samples
     }
@@ -179,22 +187,20 @@ public class StereoDecoder extends AbstractDspStage implements RealToRealStage {
      * Extract stereo difference signal by mixing with 38 kHz.
      */
     private void extractStereoDiff(MemorySegment input, int numSamples) {
-        // Mix with 38 kHz - convert real to complex, mix down, take real
-        for (int i = 0; i < numSamples; i++) {
-            float sample = input.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            // Store as complex (real, 0)
-            mixedBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2, sample);
-            mixedBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1, 0.0f);
-        }
+        // Convert real input to complex (real, 0) using VOLK interleave with zeros
+        // We reuse rightBuffer temporarily as a zero buffer
+        // First fill rightBuffer with zeros, then interleave input with it
+        Volk.volk_32f_s32f_multiply_32f(rightBuffer, rightBuffer, 0.0f, numSamples);
+        Volk.volk_32f_x2_interleave_32fc(mixedBuffer, input, rightBuffer, numSamples);
 
         // Mix down with NCO
         LiquidDsp.nco_crcf_mix_block_down(stereoNco, mixedBuffer, mixedBuffer, numSamples);
 
-        // Extract real part and scale by 2 (stereo encoding factor)
-        for (int i = 0; i < numSamples; i++) {
-            float real = mixedBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            stereoDiffBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, real * 2.0f);
-        }
+        // Extract real part using VOLK
+        Volk.volk_32fc_deinterleave_real_32f(stereoDiffBuffer, mixedBuffer, numSamples);
+
+        // Scale by 2 (stereo encoding factor) using VOLK
+        Volk.volk_32f_s32f_multiply_32f(stereoDiffBuffer, stereoDiffBuffer, 2.0f, numSamples);
 
         // Low-pass filter the stereo difference
         LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, stereoDiffBuffer);
@@ -207,6 +213,9 @@ public class StereoDecoder extends AbstractDspStage implements RealToRealStage {
         if (numSamples > currentBufferSize) {
             monoBuffer = arena.allocate((long) numSamples * Float.BYTES);
             stereoDiffBuffer = arena.allocate((long) numSamples * Float.BYTES);
+            scaledDiffBuffer = arena.allocate((long) numSamples * Float.BYTES);
+            leftBuffer = arena.allocate((long) numSamples * Float.BYTES);
+            rightBuffer = arena.allocate((long) numSamples * Float.BYTES);
             mixedBuffer = arena.allocate((long) numSamples * Float.BYTES * 2); // Complex
             currentBufferSize = numSamples;
         }

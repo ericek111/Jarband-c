@@ -2,11 +2,12 @@ package eu.lixko.jarband.dsp.stage;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
+
+import eu.lixko.jarband.fft.Volk;
 
 /**
  * Envelope detector for AM demodulation.
- * Extracts the magnitude (envelope) of a complex signal.
+ * Extracts the magnitude (envelope) of a complex signal using VOLK SIMD operations.
  */
 public class EnvelopeDetector extends AbstractDspStage implements ComplexToRealStage {
 
@@ -18,7 +19,7 @@ public class EnvelopeDetector extends AbstractDspStage implements ComplexToRealS
      */
     public EnvelopeDetector(Arena arena, double sampleRate) {
         super(arena, sampleRate);
-        initialized = true; // No initialization needed
+        initialized = true;
     }
 
     @Override
@@ -33,12 +34,8 @@ public class EnvelopeDetector extends AbstractDspStage implements ComplexToRealS
 
     @Override
     public int process(MemorySegment input, int numSamples, MemorySegment output) {
-        for (int i = 0; i < numSamples; i++) {
-            float real = input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            float imag = input.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1);
-            float magnitude = (float) Math.sqrt(real * real + imag * imag);
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i, magnitude);
-        }
+        // Use VOLK SIMD-optimized magnitude calculation
+        Volk.volk_32fc_magnitude_32f(output, input, numSamples);
         return numSamples;
     }
 }
