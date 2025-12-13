@@ -185,8 +185,8 @@ public class StereoDecoder implements AutoCloseable {
         // Low-pass filter the stereo difference
         LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, scaledDiffBuffer);
 
-        // Scale by stereo blend and factor of 2 (stereo encoding gain)
-        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, scaledDiffBuffer, 2.0f * stereoBlend, numSamples);
+        // Scale by stereo blend (no extra gain - the demodulation already has correct level)
+        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, scaledDiffBuffer, stereoBlend, numSamples);
 
         // Stereo matrix:
         // L = mono + diff
