@@ -271,6 +271,24 @@ public class Volk {
 		}
     }
 
+    // ========== Dot product (inner product) ==========
+    private static ApiMethod volk_32f_x2_dot_prod_32f = new ApiMethod(1, "volk_32f_x2_dot_prod_32f", FunctionDescriptor.ofVoid(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Compute dot product: *result = sum(input[i] * taps[i])
+     */
+    public static void volk_32f_x2_dot_prod_32f(MemorySegment result, MemorySegment input, MemorySegment taps, int num_points) {
+        try {
+			volk_32f_x2_dot_prod_32f.HANDLE.invokeExact(result, input, taps, num_points);
+		} catch (Throwable e) {
+			throw new RuntimeException(e);
+		}
+    }
+
 	/**
 	VOLK's lv_32fc_t type should be, according to LuaRadio, binary compatible with this (which would imply that its typedef origin `std::complex<float>`, is also this):
 

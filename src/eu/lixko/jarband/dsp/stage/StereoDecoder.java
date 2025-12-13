@@ -54,7 +54,6 @@ public class StereoDecoder implements AutoCloseable {
     // Pilot detection
     private MemorySegment pilotFilter;       // Bandpass around 19 kHz
     private MemorySegment pilotBuffer;
-    private MemorySegment pilotSquaredBuffer;
     private MemorySegment energyResult;
     private boolean stereoDetected = false;
     private float stereoBlend = 0.0f;
@@ -131,9 +130,8 @@ public class StereoDecoder implements AutoCloseable {
         // Filter around 19 kHz
         LiquidDsp.firfilt_rrrf_execute_block(pilotFilter, mpxInput, numSamples, pilotBuffer);
 
-        // Compute pilot energy: square the samples, then sum
-        Volk.volk_32f_x2_multiply_32f(pilotSquaredBuffer, pilotBuffer, pilotBuffer, numSamples);
-        Volk.volk_32f_accumulator_s32f(energyResult, pilotSquaredBuffer, numSamples);
+        // Compute pilot energy using dot product (sum of squares)
+        Volk.volk_32f_x2_dot_prod_32f(energyResult, pilotBuffer, pilotBuffer, numSamples);
         float pilotEnergy = energyResult.get(ValueLayout.JAVA_FLOAT, 0) / numSamples;
 
         // Update stereo blend based on pilot presence
@@ -155,7 +153,6 @@ public class StereoDecoder implements AutoCloseable {
             stereoDiffBuffer = arena.allocate((long) numSamples * Float.BYTES);
             scaledDiffBuffer = arena.allocate((long) numSamples * Float.BYTES);
             pilotBuffer = arena.allocate((long) numSamples * Float.BYTES);
-            pilotSquaredBuffer = arena.allocate((long) numSamples * Float.BYTES);
             energyResult = arena.allocate(Float.BYTES);
 
             // Zero out the zero buffer
