@@ -32,6 +32,9 @@ public class StereoDecoder implements AutoCloseable {
     /** Audio bandwidth */
     private static final double AUDIO_BANDWIDTH = 15000.0;
 
+    /** Output gain to normalize levels (FM MPX signal is typically hot) */
+    private static final float OUTPUT_GAIN = 0.3f;
+
     private final Arena arena;
     private final double sampleRate;
 
@@ -185,8 +188,9 @@ public class StereoDecoder implements AutoCloseable {
         // Low-pass filter the stereo difference
         LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, scaledDiffBuffer);
 
-        // Scale by stereo blend (no extra gain - the demodulation already has correct level)
-        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, scaledDiffBuffer, stereoBlend, numSamples);
+        // Scale mono and diff by output gain to normalize levels
+        Volk.volk_32f_s32f_multiply_32f(monoBuffer, monoBuffer, OUTPUT_GAIN, numSamples);
+        Volk.volk_32f_s32f_multiply_32f(scaledDiffBuffer, scaledDiffBuffer, OUTPUT_GAIN * stereoBlend, numSamples);
 
         // Stereo matrix:
         // L = mono + diff
