@@ -91,9 +91,9 @@ public class StereoDecoder implements AutoCloseable {
         y = arena.allocate(2 * Float.BYTES);
         realOut = arena.allocate(Float.BYTES);
 
-        // Mono (L+R) low-pass filter - 15 kHz
+        // Mono (L+R) low-pass filter - 15 kHz, steep to reject 19 kHz pilot
         float monoNormalized = (float) (AUDIO_BANDWIDTH / sampleRate);
-        monoFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, monoNormalized, 60.0f, 0.0f);
+        monoFilter = LiquidDsp.firfilt_rrrf_create_kaiser(255, monoNormalized, 80.0f, 0.0f);
 
         // Hilbert transforms for real ↔ complex conversion
         hilbertR2C = LiquidDsp.firhilbf_create(5, 60.0f);
@@ -110,9 +110,9 @@ public class StereoDecoder implements AutoCloseable {
         LiquidDsp.nco_crcf_set_frequency(pilotPll, pilotOmega);
         LiquidDsp.nco_crcf_pll_set_bandwidth(pilotPll, 0.001f);
 
-        // Stereo difference low-pass filter - 15 kHz
+        // Stereo difference low-pass filter - 15 kHz, steep
         float stereoNormalized = (float) (AUDIO_BANDWIDTH / sampleRate);
-        stereoLpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, stereoNormalized, 60.0f, 0.0f);
+        stereoLpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(255, stereoNormalized, 80.0f, 0.0f);
 
         initialized = true;
     }
