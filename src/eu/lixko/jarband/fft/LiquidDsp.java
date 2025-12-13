@@ -944,6 +944,20 @@ public class LiquidDsp {
 
     // ========== IIR Filter (iirfilt_crcf) - Complex input, complex output ==========
 
+    private static ApiMethod iirfilt_crcf_create_lowpass = new ApiMethod("iirfilt_crcf_create_lowpass", FunctionDescriptor.of(
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT,   // order
+        ValueLayout.JAVA_FLOAT  // fc (cutoff, normalized)
+    ));
+    /**
+     * Create a complex IIR lowpass filter (Butterworth).
+     * @param order filter order
+     * @param fc cutoff frequency (normalized, 0 < fc < 0.5)
+     */
+    public static MemorySegment iirfilt_crcf_create_lowpass(int order, float fc) {
+        return (MemorySegment) NativeUtils.call(iirfilt_crcf_create_lowpass, order, fc);
+    }
+
     private static ApiMethod iirfilt_crcf_create_prototype = new ApiMethod("iirfilt_crcf_create_prototype", FunctionDescriptor.of(
         ValueLayout.ADDRESS,
         ValueLayout.JAVA_INT,   // ftype (butter=0, cheby1=1, etc)
