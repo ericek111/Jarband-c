@@ -4,6 +4,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.dsp.RealSampleBlock;
 import eu.lixko.jarband.fft.LiquidDsp;
 import eu.lixko.jarband.fft.Volk;
 
@@ -90,18 +91,28 @@ public class StereoDecoder implements AutoCloseable {
         initialized = true;
     }
 
-    public int process(MemorySegment mpxInput, int numSamples, MemorySegment leftOut, MemorySegment rightOut) {
+    /**
+     * Process MPX input to separate left and right audio channels.
+     *
+     * @param mpxInput the multiplex input block
+     * @param leftOut output block for left channel (sampleCount will be set)
+     * @param rightOut output block for right channel (sampleCount will be set)
+     */
+    public void process(RealSampleBlock mpxInput, RealSampleBlock leftOut, RealSampleBlock rightOut) {
         if (!initialized) initialize();
+        int numSamples = mpxInput.sampleCount();
         ensureBuffers(numSamples);
 
+        MemorySegment mpxStorage = mpxInput.storage();
+
         // Step 1: Extract mono (L+R) with low-pass filter
-        LiquidDsp.firfilt_rrrf_execute_block(monoFilter, mpxInput, numSamples, monoBuffer);
+        LiquidDsp.firfilt_rrrf_execute_block(monoFilter, mpxStorage, numSamples, monoBuffer);
 
         // Step 2: Detect pilot for stereo blend
-        detectPilot(mpxInput, numSamples);
+        detectPilot(mpxStorage, numSamples);
 
         // Step 3: Convert real MPX to complex for NCO mixing (real, 0)
-        Volk.volk_32f_x2_interleave_32fc(complexBuffer, mpxInput, zeroBuffer, numSamples);
+        Volk.volk_32f_x2_interleave_32fc(complexBuffer, mpxStorage, zeroBuffer, numSamples);
 
         // Step 4: Mix down by 38 kHz using block NCO operation
         LiquidDsp.nco_crcf_mix_block_down(stereoNco, complexBuffer, mixedBuffer, numSamples);
@@ -120,10 +131,11 @@ public class StereoDecoder implements AutoCloseable {
         // Step 8: Stereo matrix
         // L = mono + diff
         // R = mono - diff
-        Volk.volk_32f_x2_add_32f(leftOut, monoBuffer, scaledDiffBuffer, numSamples);
-        Volk.volk_32f_x2_subtract_32f(rightOut, monoBuffer, scaledDiffBuffer, numSamples);
+        Volk.volk_32f_x2_add_32f(leftOut.storage(), monoBuffer, scaledDiffBuffer, numSamples);
+        Volk.volk_32f_x2_subtract_32f(rightOut.storage(), monoBuffer, scaledDiffBuffer, numSamples);
 
-        return numSamples;
+        leftOut.setSampleCount(numSamples);
+        rightOut.setSampleCount(numSamples);
     }
 
     private void detectPilot(MemorySegment mpxInput, int numSamples) {

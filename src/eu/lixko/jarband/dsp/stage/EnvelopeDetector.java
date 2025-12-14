@@ -1,8 +1,9 @@
 package eu.lixko.jarband.dsp.stage;
 
 import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
 
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
+import eu.lixko.jarband.dsp.RealSampleBlock;
 import eu.lixko.jarband.fft.Volk;
 
 /**
@@ -33,9 +34,10 @@ public class EnvelopeDetector extends AbstractDspStage implements ComplexToRealS
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(ComplexSampleBlock input, RealSampleBlock output) {
+        int numSamples = input.sampleCount();
         // Use VOLK SIMD-optimized magnitude calculation
-        Volk.volk_32fc_magnitude_32f(output, input, numSamples);
-        return numSamples;
+        Volk.volk_32fc_magnitude_32f(output.storage(), input.storage(), numSamples);
+        output.setSampleCount(numSamples);
     }
 }

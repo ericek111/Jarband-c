@@ -4,6 +4,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
 import eu.lixko.jarband.fft.Volk;
 
 /**
@@ -69,11 +70,12 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(ComplexSampleBlock input, ComplexSampleBlock output) {
+        int numSamples = input.sampleCount();
         ensureBuffers(numSamples);
 
         // Use VOLK to compute magnitude squared for all samples
-        Volk.volk_32fc_magnitude_squared_32f(magSquaredBuffer, input, numSamples);
+        Volk.volk_32fc_magnitude_squared_32f(magSquaredBuffer, input.storage(), numSamples);
 
         // Use VOLK to sum all magnitude squared values
         Volk.volk_32f_accumulator_s32f(sumResult, magSquaredBuffer, numSamples);
@@ -88,9 +90,9 @@ public class SignalMeter extends AbstractDspStage implements ComplexToComplexSta
         levelDb = alpha * newLevelDb + (1.0f - alpha) * levelDb;
 
         // Pass-through: copy input to output
-        MemorySegment.copy(input, 0, output, 0, (long) numSamples * Float.BYTES * 2);
+        MemorySegment.copy(input.storage(), 0, output.storage(), 0, (long) numSamples * ComplexSampleBlock.BYTES_PER_SAMPLE);
 
-        return numSamples;
+        output.setSampleCount(numSamples);
     }
 
     private void ensureBuffers(int numSamples) {

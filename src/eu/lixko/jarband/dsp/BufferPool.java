@@ -7,27 +7,28 @@ import java.lang.foreign.ValueLayout;
 /**
  * A pool of pre-allocated native memory buffers for DSP processing.
  *
- * This class provides zero-allocation buffer management for hot paths in DSP code.
+ * <p>This class provides zero-allocation buffer management for hot paths in DSP code.
  * Buffers grow dynamically (power of 2) but are reused across calls.
  *
- * Design principles:
- * - Buffers are allocated lazily on first use
- * - Buffer sizes grow to accommodate larger inputs (power of 2 growth)
- * - Once allocated, buffers are reused without reallocation
- * - Thread-safe for single-writer usage (typical DSP pattern)
+ * <p>Design principles:
+ * <ul>
+ *   <li>Buffers are allocated lazily on first use</li>
+ *   <li>Buffer sizes grow to accommodate larger inputs (power of 2 growth)</li>
+ *   <li>Once allocated, buffers are reused without reallocation</li>
+ *   <li>Thread-safe for single-writer usage (typical DSP pattern)</li>
+ *   <li>Returns SampleBlock wrappers with mutable sample counts</li>
+ * </ul>
  */
 public class BufferPool {
 
     /** Memory arena for native allocations */
     private final Arena arena;
 
-    /** Pre-allocated complex sample buffers (interleaved I/Q floats) */
-    private final MemorySegment[] complexBuffers;
-    private final int[] complexBufferSizes;
+    /** Pre-allocated complex sample blocks */
+    private final ComplexSampleBlock[] complexBlocks;
 
-    /** Pre-allocated real sample buffers (float) */
-    private final MemorySegment[] realBuffers;
-    private final int[] realBufferSizes;
+    /** Pre-allocated real sample blocks */
+    private final RealSampleBlock[] realBlocks;
 
     /** Number of buffers in each pool */
     private final int poolSize;
@@ -56,10 +57,66 @@ public class BufferPool {
     public BufferPool(Arena arena, int poolSize) {
         this.arena = arena;
         this.poolSize = poolSize;
-        this.complexBuffers = new MemorySegment[poolSize];
-        this.complexBufferSizes = new int[poolSize];
-        this.realBuffers = new MemorySegment[poolSize];
-        this.realBufferSizes = new int[poolSize];
+        this.complexBlocks = new ComplexSampleBlock[poolSize];
+        this.realBlocks = new RealSampleBlock[poolSize];
+    }
+
+    /**
+     * Get or allocate a complex sample block.
+     *
+     * <p>The returned block's sample count is set to 0. The caller should
+     * set the sample count after populating the buffer.
+     *
+     * @param index buffer index (0 to poolSize-1)
+     * @param minCapacity minimum number of complex samples the buffer must hold
+     * @return a ComplexSampleBlock with at least minCapacity capacity
+     */
+    public ComplexSampleBlock getComplexBlock(int index, int minCapacity) {
+        if (index < 0 || index >= poolSize) {
+            throw new IndexOutOfBoundsException("Buffer index " + index + " out of range [0, " + poolSize + ")");
+        }
+
+        int requiredSize = roundUpToPowerOf2(Math.max(minCapacity, MIN_BUFFER_SIZE));
+        ComplexSampleBlock block = complexBlocks[index];
+
+        if (block == null || block.capacity() < requiredSize) {
+            MemorySegment storage = arena.allocate((long) requiredSize * ComplexSampleBlock.BYTES_PER_SAMPLE);
+            block = new ComplexSampleBlock(storage, 0);
+            complexBlocks[index] = block;
+        } else {
+            block.setSampleCount(0);
+        }
+
+        return block;
+    }
+
+    /**
+     * Get or allocate a real sample block.
+     *
+     * <p>The returned block's sample count is set to 0. The caller should
+     * set the sample count after populating the buffer.
+     *
+     * @param index buffer index (0 to poolSize-1)
+     * @param minCapacity minimum number of real samples the buffer must hold
+     * @return a RealSampleBlock with at least minCapacity capacity
+     */
+    public RealSampleBlock getRealBlock(int index, int minCapacity) {
+        if (index < 0 || index >= poolSize) {
+            throw new IndexOutOfBoundsException("Buffer index " + index + " out of range [0, " + poolSize + ")");
+        }
+
+        int requiredSize = roundUpToPowerOf2(Math.max(minCapacity, MIN_BUFFER_SIZE));
+        RealSampleBlock block = realBlocks[index];
+
+        if (block == null || block.capacity() < requiredSize) {
+            MemorySegment storage = arena.allocate((long) requiredSize * RealSampleBlock.BYTES_PER_SAMPLE);
+            block = new RealSampleBlock(storage, 0);
+            realBlocks[index] = block;
+        } else {
+            block.setSampleCount(0);
+        }
+
+        return block;
     }
 
     /**
@@ -68,20 +125,11 @@ public class BufferPool {
      * @param index buffer index (0 to poolSize-1)
      * @param minSamples minimum number of complex samples needed
      * @return a MemorySegment capable of holding at least minSamples complex samples
+     * @deprecated Use {@link #getComplexBlock(int, int)} instead
      */
+    @Deprecated
     public MemorySegment getComplexBuffer(int index, int minSamples) {
-        if (index < 0 || index >= poolSize) {
-            throw new IndexOutOfBoundsException("Buffer index " + index + " out of range [0, " + poolSize + ")");
-        }
-
-        int requiredSize = roundUpToPowerOf2(Math.max(minSamples, MIN_BUFFER_SIZE));
-
-        if (complexBuffers[index] == null || complexBufferSizes[index] < requiredSize) {
-            complexBuffers[index] = arena.allocate((long) requiredSize * Float.BYTES * 2);
-            complexBufferSizes[index] = requiredSize;
-        }
-
-        return complexBuffers[index];
+        return getComplexBlock(index, minSamples).storage();
     }
 
     /**
@@ -90,20 +138,11 @@ public class BufferPool {
      * @param index buffer index (0 to poolSize-1)
      * @param minSamples minimum number of real samples needed
      * @return a MemorySegment capable of holding at least minSamples real samples
+     * @deprecated Use {@link #getRealBlock(int, int)} instead
      */
+    @Deprecated
     public MemorySegment getRealBuffer(int index, int minSamples) {
-        if (index < 0 || index >= poolSize) {
-            throw new IndexOutOfBoundsException("Buffer index " + index + " out of range [0, " + poolSize + ")");
-        }
-
-        int requiredSize = roundUpToPowerOf2(Math.max(minSamples, MIN_BUFFER_SIZE));
-
-        if (realBuffers[index] == null || realBufferSizes[index] < requiredSize) {
-            realBuffers[index] = arena.allocate((long) requiredSize * Float.BYTES);
-            realBufferSizes[index] = requiredSize;
-        }
-
-        return realBuffers[index];
+        return getRealBlock(index, minSamples).storage();
     }
 
     /**
@@ -113,10 +152,10 @@ public class BufferPool {
      * @return capacity in complex samples, or 0 if not allocated
      */
     public int getComplexBufferCapacity(int index) {
-        if (index < 0 || index >= poolSize) {
+        if (index < 0 || index >= poolSize || complexBlocks[index] == null) {
             return 0;
         }
-        return complexBufferSizes[index];
+        return complexBlocks[index].capacity();
     }
 
     /**
@@ -126,10 +165,10 @@ public class BufferPool {
      * @return capacity in real samples, or 0 if not allocated
      */
     public int getRealBufferCapacity(int index) {
-        if (index < 0 || index >= poolSize) {
+        if (index < 0 || index >= poolSize || realBlocks[index] == null) {
             return 0;
         }
-        return realBufferSizes[index];
+        return realBlocks[index].capacity();
     }
 
     /**

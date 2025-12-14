@@ -2,21 +2,23 @@ package eu.lixko.jarband.dsp.stage;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.List;
 
 import eu.lixko.jarband.dsp.BufferPool;
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
+import eu.lixko.jarband.dsp.RealSampleBlock;
+import eu.lixko.jarband.dsp.SampleBlock;
 
 /**
  * A composable DSP processing pipeline that chains multiple stages together.
  *
- * The pipeline automatically manages intermediate buffers between stages
+ * <p>The pipeline automatically manages intermediate buffers between stages
  * and validates type compatibility (complex vs real signals).
  *
- * Usage:
+ * <p>Usage:
  * <pre>
- * var pipeline = new DspPipeline.Builder(arena, sampleRate)
+ * var pipeline = new DspPipeline.Builder(arena)
  *     .add(new FirFilterComplex(...))
  *     .add(new Agc(...))
  *     .add(new FmDemodulator(...))
@@ -24,7 +26,7 @@ import eu.lixko.jarband.dsp.BufferPool;
  *     .add(new Resampler(...))
  *     .build();
  *
- * int outputCount = pipeline.process(inputBuffer, numSamples, outputBuffer);
+ * pipeline.process(inputBlock, outputBlock);
  * </pre>
  */
 public class DspPipeline implements AutoCloseable {
@@ -44,9 +46,6 @@ public class DspPipeline implements AutoCloseable {
     /** Output type of the pipeline */
     private final DspStage.SignalType outputType;
 
-    /** Output sample count holder for resamplers */
-    private final MemorySegment numOutputSamples;
-
     private DspPipeline(Arena arena, List<DspStage> stages, DspStage.SignalType inputType,
                         DspStage.SignalType outputType) {
         this.arena = arena;
@@ -55,27 +54,64 @@ public class DspPipeline implements AutoCloseable {
         this.outputType = outputType;
         // One buffer per stage for intermediate results
         this.bufferPool = new BufferPool(arena, stages.size() + 2);
-        this.numOutputSamples = arena.allocate(ValueLayout.JAVA_INT);
     }
 
     /**
      * Process samples through the entire pipeline.
      *
-     * @param input input buffer (complex or real depending on pipeline input type)
-     * @param numSamples number of samples to process
-     * @param output output buffer (must be large enough)
-     * @return number of samples written to output
+     * <p>The input block's sampleCount indicates how many samples to process.
+     * The output block's sampleCount will be updated with the number of samples written.
+     *
+     * @param input input block (complex or real depending on pipeline input type)
+     * @param output output block (must have sufficient capacity)
      */
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(ComplexSampleBlock input, RealSampleBlock output) {
+        if (inputType != DspStage.SignalType.COMPLEX || outputType != DspStage.SignalType.REAL) {
+            throw new IllegalArgumentException("Pipeline expects Complex->Real but got incompatible blocks");
+        }
+        processInternal(input, output);
+    }
+
+    /**
+     * Process samples through the entire pipeline (complex to complex).
+     *
+     * @param input input block
+     * @param output output block
+     */
+    public void process(ComplexSampleBlock input, ComplexSampleBlock output) {
+        if (inputType != DspStage.SignalType.COMPLEX || outputType != DspStage.SignalType.COMPLEX) {
+            throw new IllegalArgumentException("Pipeline expects Complex->Complex but got incompatible blocks");
+        }
+        processInternal(input, output);
+    }
+
+    /**
+     * Process samples through the entire pipeline (real to real).
+     *
+     * @param input input block
+     * @param output output block
+     */
+    public void process(RealSampleBlock input, RealSampleBlock output) {
+        if (inputType != DspStage.SignalType.REAL || outputType != DspStage.SignalType.REAL) {
+            throw new IllegalArgumentException("Pipeline expects Real->Real but got incompatible blocks");
+        }
+        processInternal(input, output);
+    }
+
+    /**
+     * Internal processing logic using generic SampleBlocks.
+     */
+    private void processInternal(SampleBlock input, SampleBlock output) {
         if (stages.isEmpty()) {
             // No stages: just copy input to output
-            long bytes = (long) numSamples * Float.BYTES * (inputType == DspStage.SignalType.COMPLEX ? 2 : 1);
-            MemorySegment.copy(input, 0, output, 0, bytes);
-            return numSamples;
+            int numSamples = input.sampleCount();
+            MemorySegment.copy(input.storage(), 0, output.storage(), 0, input.byteSize());
+            output.setSampleCount(numSamples);
+            return;
         }
 
-        MemorySegment currentInput = input;
-        int currentCount = numSamples;
+        SampleBlock currentInput = input;
+        int currentCount = input.sampleCount();
         DspStage.SignalType currentType = inputType;
 
         for (int i = 0; i < stages.size(); i++) {
@@ -83,42 +119,42 @@ public class DspPipeline implements AutoCloseable {
             boolean isLast = (i == stages.size() - 1);
 
             // Determine output buffer
-            MemorySegment currentOutput;
+            SampleBlock currentOutput;
             if (isLast) {
                 currentOutput = output;
             } else {
                 // Allocate intermediate buffer
                 int estimatedSize = stage.estimateOutputSize(currentCount);
                 if (stage.getOutputType() == DspStage.SignalType.COMPLEX) {
-                    currentOutput = bufferPool.getComplexBuffer(i, estimatedSize);
+                    currentOutput = bufferPool.getComplexBlock(i, estimatedSize);
                 } else {
-                    currentOutput = bufferPool.getRealBuffer(i, estimatedSize);
+                    currentOutput = bufferPool.getRealBlock(i, estimatedSize);
                 }
             }
 
             // Process through the stage
-            currentCount = processStage(stage, currentInput, currentCount, currentOutput);
+            processStage(stage, currentInput, currentOutput);
+            currentCount = currentOutput.sampleCount();
 
             // Prepare for next iteration
             currentInput = currentOutput;
             currentType = stage.getOutputType();
         }
-
-        return currentCount;
     }
 
     /**
      * Process through a single stage, handling the different interface types.
      */
-    private int processStage(DspStage stage, MemorySegment input, int numSamples, MemorySegment output) {
+    private void processStage(DspStage stage, SampleBlock input, SampleBlock output) {
         if (stage instanceof ComplexToComplexStage s) {
-            return s.process(input, numSamples, output);
+            s.process((ComplexSampleBlock) input, (ComplexSampleBlock) output);
         } else if (stage instanceof ComplexToRealStage s) {
-            return s.process(input, numSamples, output);
+            s.process((ComplexSampleBlock) input, (RealSampleBlock) output);
         } else if (stage instanceof RealToRealStage s) {
-            return s.process(input, numSamples, output);
+            s.process((RealSampleBlock) input, (RealSampleBlock) output);
+        } else {
+            throw new IllegalStateException("Unknown stage type: " + stage.getClass());
         }
-        throw new IllegalStateException("Unknown stage type: " + stage.getClass());
     }
 
     /**

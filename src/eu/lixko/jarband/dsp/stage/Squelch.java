@@ -4,6 +4,8 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.dsp.RealSampleBlock;
+
 /**
  * Squelch gate for muting audio when signal is weak.
  * Works on real (audio) signals and uses a signal level from an external source.
@@ -61,7 +63,9 @@ public class Squelch extends AbstractDspStage implements RealToRealStage {
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(RealSampleBlock input, RealSampleBlock output) {
+        int numSamples = input.sampleCount();
+
         // Update squelch state with hysteresis
         if (open) {
             // Close only when signal drops below threshold - hysteresis
@@ -75,17 +79,18 @@ public class Squelch extends AbstractDspStage implements RealToRealStage {
             }
         }
 
+        MemorySegment outStorage = output.storage();
         if (open) {
             // Pass through
-            MemorySegment.copy(input, 0, output, 0, (long) numSamples * Float.BYTES);
+            MemorySegment.copy(input.storage(), 0, outStorage, 0, (long) numSamples * RealSampleBlock.BYTES_PER_SAMPLE);
         } else {
             // Mute
             for (int i = 0; i < numSamples; i++) {
-                output.setAtIndex(ValueLayout.JAVA_FLOAT, i, 0.0f);
+                outStorage.setAtIndex(ValueLayout.JAVA_FLOAT, i, 0.0f);
             }
         }
 
-        return numSamples;
+        output.setSampleCount(numSamples);
     }
 
     /**

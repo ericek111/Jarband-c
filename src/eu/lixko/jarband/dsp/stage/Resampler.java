@@ -4,6 +4,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.dsp.RealSampleBlock;
 import eu.lixko.jarband.fft.LiquidDsp;
 
 /**
@@ -78,10 +79,11 @@ public class Resampler extends AbstractDspStage implements RealToRealStage {
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(RealSampleBlock input, RealSampleBlock output) {
         ensureInitialized();
-        LiquidDsp.msresamp_rrrf_execute(resampler, input, numSamples, output, numOutputSamples);
-        return numOutputSamples.get(ValueLayout.JAVA_INT, 0);
+        int numSamples = input.sampleCount();
+        LiquidDsp.msresamp_rrrf_execute(resampler, input.storage(), numSamples, output.storage(), numOutputSamples);
+        output.setSampleCount(numOutputSamples.get(ValueLayout.JAVA_INT, 0));
     }
 
     /**

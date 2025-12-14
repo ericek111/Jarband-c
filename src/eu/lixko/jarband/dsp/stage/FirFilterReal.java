@@ -3,6 +3,7 @@ package eu.lixko.jarband.dsp.stage;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import eu.lixko.jarband.dsp.RealSampleBlock;
 import eu.lixko.jarband.fft.LiquidDsp;
 
 /**
@@ -69,10 +70,11 @@ public class FirFilterReal extends AbstractDspStage implements RealToRealStage {
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(RealSampleBlock input, RealSampleBlock output) {
         ensureInitialized();
-        LiquidDsp.firfilt_rrrf_execute_block(filter, input, numSamples, output);
-        return numSamples;
+        int numSamples = input.sampleCount();
+        LiquidDsp.firfilt_rrrf_execute_block(filter, input.storage(), numSamples, output.storage());
+        output.setSampleCount(numSamples);
     }
 
     /**

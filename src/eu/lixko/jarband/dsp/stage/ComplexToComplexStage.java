@@ -1,6 +1,6 @@
 package eu.lixko.jarband.dsp.stage;
 
-import java.lang.foreign.MemorySegment;
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
 
 /**
  * A DSP stage that processes complex (I/Q) samples to complex samples.
@@ -21,10 +21,11 @@ public interface ComplexToComplexStage extends DspStage {
     /**
      * Process a block of complex samples.
      *
-     * @param input input buffer (interleaved I/Q floats)
-     * @param numSamples number of complex samples to process
-     * @param output output buffer (must be large enough for output)
-     * @return number of complex samples written to output
+     * <p>The input block's sampleCount indicates how many samples to process.
+     * The output block's sampleCount will be updated with the number of samples written.
+     *
+     * @param input input block containing complex samples
+     * @param output output block (must have sufficient capacity)
      */
-    int process(MemorySegment input, int numSamples, MemorySegment output);
+    void process(ComplexSampleBlock input, ComplexSampleBlock output);
 }

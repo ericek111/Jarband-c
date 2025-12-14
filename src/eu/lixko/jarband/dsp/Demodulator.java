@@ -5,7 +5,6 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
 import eu.lixko.jarband.dsp.stage.DspPipeline;
-import eu.lixko.jarband.dsp.stage.DspStage;
 
 /**
  * Abstract base class for all demodulators.
@@ -107,18 +106,17 @@ public abstract class Demodulator implements AutoCloseable {
      * Process IQ samples and write audio to a pre-allocated buffer.
      * Zero-allocation: all intermediate buffers are reused.
      *
-     * @param iqSamples input IQ samples (interleaved I, Q as floats)
-     * @param numSamples number of complex samples
+     * @param iqSamples input complex sample block
      * @param output pre-allocated output buffer (must be large enough)
      * @return number of audio samples written to output
      */
-    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
+    public int demodulateInto(ComplexSampleBlock iqSamples, float[] output) {
         if (!initialized) {
             initialize();
         }
 
         // Process through the pipeline
-        int outputCount = processWithPipeline(iqSamples, numSamples, output);
+        int outputCount = processWithPipeline(iqSamples, output);
 
         // Apply gain
         applyGain(output, outputCount);
@@ -130,23 +128,22 @@ public abstract class Demodulator implements AutoCloseable {
      * Process samples through the pipeline.
      * Subclasses can override for custom post-processing.
      *
-     * @param iqSamples input IQ samples
-     * @param numSamples number of complex samples
+     * @param iqSamples input complex sample block
      * @param output output buffer
      * @return number of output samples
      */
-    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
+    protected int processWithPipeline(ComplexSampleBlock iqSamples, float[] output) {
         // Get output buffer from pool
-        int estimatedOutput = pipeline.estimateOutputSize(numSamples);
-        MemorySegment outputBuffer = bufferPool.getRealBuffer(0, estimatedOutput);
+        int estimatedOutput = pipeline.estimateOutputSize(iqSamples.sampleCount());
+        RealSampleBlock outputBlock = bufferPool.getRealBlock(0, estimatedOutput);
 
         // Process through pipeline
-        int outputCount = pipeline.process(iqSamples, numSamples, outputBuffer);
+        pipeline.process(iqSamples, outputBlock);
 
         // Copy to output array
-        BufferPool.copyToFloatArray(outputBuffer, output, outputCount);
+        outputBlock.copyTo(output, outputBlock.sampleCount());
 
-        return outputCount;
+        return outputBlock.sampleCount();
     }
 
     /**

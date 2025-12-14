@@ -4,6 +4,8 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.dsp.RealSampleBlock;
+
 /**
  * DC blocking filter for removing DC offset from audio signals.
  * Uses a simple single-pole IIR high-pass filter.
@@ -52,14 +54,17 @@ public class DcBlocker extends AbstractDspStage implements RealToRealStage {
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(RealSampleBlock input, RealSampleBlock output) {
+        int numSamples = input.sampleCount();
+        MemorySegment inStorage = input.storage();
+        MemorySegment outStorage = output.storage();
         for (int i = 0; i < numSamples; i++) {
-            float in = input.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+            float in = inStorage.getAtIndex(ValueLayout.JAVA_FLOAT, i);
             float out = in - state;
             state = alpha * state + (1.0f - alpha) * in;
-            output.setAtIndex(ValueLayout.JAVA_FLOAT, i, out);
+            outStorage.setAtIndex(ValueLayout.JAVA_FLOAT, i, out);
         }
-        return numSamples;
+        output.setSampleCount(numSamples);
     }
 
     /**

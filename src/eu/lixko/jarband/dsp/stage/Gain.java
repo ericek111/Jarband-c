@@ -3,6 +3,7 @@ package eu.lixko.jarband.dsp.stage;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import eu.lixko.jarband.dsp.RealSampleBlock;
 import eu.lixko.jarband.fft.Volk;
 
 /**
@@ -44,14 +45,15 @@ public class Gain extends AbstractDspStage implements RealToRealStage {
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(RealSampleBlock input, RealSampleBlock output) {
+        int numSamples = input.sampleCount();
         if (gain == 1.0f) {
-            MemorySegment.copy(input, 0, output, 0, numSamples * Float.BYTES);
+            MemorySegment.copy(input.storage(), 0, output.storage(), 0, (long) numSamples * RealSampleBlock.BYTES_PER_SAMPLE);
         } else {
             // Use VOLK SIMD-optimized scalar multiply
-            Volk.volk_32f_s32f_multiply_32f(output, input, gain, numSamples);
+            Volk.volk_32f_s32f_multiply_32f(output.storage(), input.storage(), gain, numSamples);
         }
-        return numSamples;
+        output.setSampleCount(numSamples);
     }
 
     /**
