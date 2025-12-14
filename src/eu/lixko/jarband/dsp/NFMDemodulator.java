@@ -1,187 +1,83 @@
 package eu.lixko.jarband.dsp;
 
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 
-import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.dsp.stage.*;
 
 /**
  * Narrow FM (NFM) demodulator for voice communications.
  *
  * Processing chain:
  * 1. Low-pass filter to isolate the channel
- * 2. FM demodulation (quadrature demodulator)
- * 3. De-emphasis filter (optional, for pre-emphasized signals)
- * 4. Audio low-pass filter
+ * 2. Signal level measurement (for squelch)
+ * 3. FM demodulation (quadrature demodulator)
+ * 4. De-emphasis filter (for pre-emphasized signals)
  * 5. Resample to output audio rate
- * 6. Squelch (mute when signal is weak)
- *
- * Buffer allocation strategy:
- * - All intermediate buffers use BufferPool from base class
- * - No allocations during normal operation after initialization
+ * 6. Audio low-pass filter
+ * 7. Squelch (mute when signal is weak)
  */
 public class NFMDemodulator extends Demodulator {
 
-    // Buffer indices (starting after base class indices)
-    private static final int BUF_DEMOD = 8;
-    private static final int BUF_DEEMPH = 9;
-
-    /** Low-pass filter for channel isolation */
-    private MemorySegment lpFilter;
-
-    /** FM demodulator */
-    private MemorySegment freqDem;
-
-    /** De-emphasis filter (IIR low-pass) */
-    private MemorySegment deemphFilter;
-
-    /** Resampler from input rate to output rate */
-    private MemorySegment resampler;
-
-    /** Audio low-pass filter */
-    private MemorySegment audioFilter;
-
-    /** Resample ratio */
-    private float resampleRatio;
-
-    /** FM deviation in Hz (typical values: 2.5kHz for NBFM, 5kHz for WBFM voice) */
+    /** FM deviation in Hz (typical: 5 kHz for WBFM voice, 2.5 kHz for NBFM) */
     private float maxDeviation = 5000.0f;
 
-    /** De-emphasis time constant in microseconds (typically 750us for amateur, 50/75us for broadcast) */
+    /** De-emphasis time constant in microseconds (750 µs for amateur radio) */
     private float deemphasisTau = 750.0f;
 
-    /** Signal level measurement for squelch */
-    private float signalLevel = -100.0f;
-    private static final float SQUELCH_ATTACK = 0.1f;
-    private static final float SQUELCH_DECAY = 0.01f;
+    /** Signal meter for squelch */
+    private SignalMeter signalMeter;
+
+    /** Squelch gate */
+    private Squelch squelch;
 
     public NFMDemodulator(double inputSampleRate, double outputSampleRate) {
         super(DemodulatorType.NFM, inputSampleRate, outputSampleRate);
     }
 
     @Override
-    public void initialize() {
-        cleanup();
+    protected DspPipeline buildPipeline() {
+        // Create signal meter and squelch with references for later access
+        signalMeter = new SignalMeter(arena, inputSampleRate);
+        squelch = new Squelch(arena, outputSampleRate);
+        squelch.setThreshold(squelchLevel);
 
-        // Calculate normalized cutoff frequency
-        float cutoffNormalized = (float) (bandwidth / 2.0 / inputSampleRate);
-        cutoffNormalized = Math.min(cutoffNormalized, 0.45f);
+        // Audio bandwidth: typically 3-4 kHz for voice
+        double audioBandwidth = Math.min(4000.0, bandwidth / 4.0);
 
-        // Create low-pass filter
-        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, cutoffNormalized, 60.0f, 0.0f);
-
-        // Create FM demodulator
-        float kf = maxDeviation / (float) inputSampleRate;
-        freqDem = LiquidDsp.freqdem_create(kf);
-
-        // Create de-emphasis filter
-        float deemphFc = (float) (1.0 / (2.0 * Math.PI * deemphasisTau * 1e-6));
-        float deemphNormalized = deemphFc / (float) inputSampleRate;
-        deemphNormalized = Math.min(deemphNormalized, 0.45f);
-        if (deemphNormalized > 0.001f) {
-            deemphFilter = LiquidDsp.iirfilt_rrrf_create_lowpass(2, deemphNormalized);
-        }
-
-        // Calculate resample ratio
-        resampleRatio = getResampleRatio();
-        resampler = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
-
-        // Audio low-pass filter (audio bandwidth, typically 3-4 kHz for voice)
-        float audioCutoff = (float) Math.min(4000.0, bandwidth / 4.0) / (float) outputSampleRate;
-        audioFilter = LiquidDsp.firfilt_rrrf_create_kaiser(33, audioCutoff, 40.0f, 0.0f);
-
-        initialized = true;
+        return new DspPipeline.Builder(arena)
+            // Channel filter: isolate the FM signal
+            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
+            // Signal meter: measure level for squelch (pass-through)
+            .add(signalMeter)
+            // FM demodulation
+            .add(new FmDemodulator(arena, inputSampleRate, maxDeviation))
+            // De-emphasis: compensate for pre-emphasis
+            .add(new Deemphasis(arena, inputSampleRate, deemphasisTau))
+            // Resample to audio output rate
+            .add(new Resampler(arena, inputSampleRate, outputSampleRate))
+            // Audio filter: limit bandwidth
+            .add(new FirFilterReal(arena, outputSampleRate, audioBandwidth))
+            // Squelch: mute weak signals
+            .add(squelch)
+            .build();
     }
 
     @Override
-    public void reset() {
-        if (lpFilter != null) LiquidDsp.firfilt_crcf_reset(lpFilter);
-        if (freqDem != null) LiquidDsp.freqdem_reset(freqDem);
-        if (deemphFilter != null) LiquidDsp.iirfilt_rrrf_reset(deemphFilter);
-        if (resampler != null) LiquidDsp.msresamp_rrrf_reset(resampler);
-        if (audioFilter != null) LiquidDsp.firfilt_rrrf_reset(audioFilter);
-        signalLevel = -100.0f;
-    }
-
-    @Override
-    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
-        if (!initialized) {
-            initialize();
+    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
+        // Update squelch with current signal level before processing
+        if (squelch != null && signalMeter != null) {
+            squelch.setSignalLevel(signalMeter.getLevelDb());
+            squelch.setThreshold(squelchLevel);
         }
 
-        // Get buffers from pool
-        MemorySegment filteredBuffer = getComplexBuffer(BUF_FILTERED, numSamples);
-        MemorySegment demodBuffer = getRealBuffer(BUF_DEMOD, numSamples);
-        MemorySegment deemphBuffer = getRealBuffer(BUF_DEEMPH, numSamples);
+        int outputCount = super.processWithPipeline(iqSamples, numSamples, output);
 
-        int maxResampledSize = getMaxResampledSize(numSamples);
-        MemorySegment resampledBuffer = getRealBuffer(BUF_RESAMPLED, maxResampledSize);
-        MemorySegment audioFilteredBuffer = getRealBuffer(BUF_AUDIO_FILTERED, maxResampledSize);
-
-        // Step 1: Low-pass filter
-        LiquidDsp.firfilt_crcf_execute_block(lpFilter, iqSamples, numSamples, filteredBuffer);
-
-        // Measure signal level for squelch
-        updateSignalLevel(filteredBuffer, numSamples);
-
-        // Step 2: FM demodulation
-        LiquidDsp.freqdem_demodulate_block(freqDem, filteredBuffer, numSamples, demodBuffer);
-
-        // Step 3: De-emphasis filter (if enabled)
-        MemorySegment audioSource;
-        if (deemphFilter != null) {
-            LiquidDsp.iirfilt_rrrf_execute_block(deemphFilter, demodBuffer, numSamples, deemphBuffer);
-            audioSource = deemphBuffer;
-        } else {
-            audioSource = demodBuffer;
-        }
-
-        // Step 4: Resample to output rate
-        LiquidDsp.msresamp_rrrf_execute(resampler, audioSource, numSamples,
-                resampledBuffer, numOutputSamples);
-        int outputCount = numOutputSamples.get(ValueLayout.JAVA_INT, 0);
-
-        // Step 5: Audio low-pass filter
-        LiquidDsp.firfilt_rrrf_execute_block(audioFilter, resampledBuffer, outputCount, audioFilteredBuffer);
-
-        // Copy to output array using bulk copy
-        BufferPool.copyToFloatArray(audioFilteredBuffer, output, outputCount);
-
-        // Step 6: Apply squelch
-        squelchOpen = signalLevel > squelchLevel;
-        if (!squelchOpen) {
-            // Mute the output when squelch is closed
-            java.util.Arrays.fill(output, 0, outputCount, 0.0f);
-        } else {
-            // Apply gain when squelch is open
-            applyGain(output, outputCount);
+        // Update squelch status
+        if (squelch != null) {
+            squelchOpen = squelch.isOpen();
         }
 
         return outputCount;
-    }
-
-    /**
-     * Update the signal level measurement for squelch.
-     */
-    private void updateSignalLevel(MemorySegment samples, int numSamples) {
-        // Calculate RMS power of the filtered signal
-        double sumSquares = 0.0;
-        for (int i = 0; i < numSamples; i++) {
-            float real = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            float imag = samples.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1);
-            sumSquares += real * real + imag * imag;
-        }
-        double rms = Math.sqrt(sumSquares / numSamples);
-        float levelDb = (float) (20.0 * Math.log10(rms + 1e-10));
-
-        // Smooth the level measurement
-        float alpha = (levelDb > signalLevel) ? SQUELCH_ATTACK : SQUELCH_DECAY;
-        signalLevel = alpha * levelDb + (1.0f - alpha) * signalLevel;
-    }
-
-    @Override
-    protected void onBandwidthChanged() {
-        initialize();
     }
 
     /**
@@ -205,8 +101,7 @@ public class NFMDemodulator extends Demodulator {
 
     /**
      * Set the de-emphasis time constant in microseconds.
-     * Common values: 750us (amateur), 50us (FM broadcast EU), 75us (FM broadcast US)
-     * Set to 0 to disable de-emphasis.
+     * Common values: 750 µs (amateur), 50 µs (FM broadcast EU), 75 µs (FM broadcast US)
      */
     public void setDeemphasisTau(float tau) {
         if (this.deemphasisTau != tau) {
@@ -228,35 +123,6 @@ public class NFMDemodulator extends Demodulator {
      * Get the current signal level in dB.
      */
     public float getSignalLevel() {
-        return signalLevel;
-    }
-
-    private void cleanup() {
-        if (lpFilter != null) {
-            LiquidDsp.firfilt_crcf_destroy(lpFilter);
-            lpFilter = null;
-        }
-        if (freqDem != null) {
-            LiquidDsp.freqdem_destroy(freqDem);
-            freqDem = null;
-        }
-        if (deemphFilter != null) {
-            LiquidDsp.iirfilt_rrrf_destroy(deemphFilter);
-            deemphFilter = null;
-        }
-        if (resampler != null) {
-            LiquidDsp.msresamp_rrrf_destroy(resampler);
-            resampler = null;
-        }
-        if (audioFilter != null) {
-            LiquidDsp.firfilt_rrrf_destroy(audioFilter);
-            audioFilter = null;
-        }
-    }
-
-    @Override
-    public void close() {
-        cleanup();
-        super.close();
+        return signalMeter != null ? signalMeter.getLevelDb() : -100.0f;
     }
 }

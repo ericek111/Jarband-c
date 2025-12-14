@@ -3,7 +3,8 @@ package eu.lixko.jarband.dsp;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
-import eu.lixko.jarband.fft.LiquidDsp;
+import eu.lixko.jarband.dsp.stage.*;
+import eu.lixko.jarband.fft.Volk;
 
 /**
  * Wideband FM Stereo (WFM) demodulator for broadcast FM radio.
@@ -11,351 +12,204 @@ import eu.lixko.jarband.fft.LiquidDsp;
  * FM Stereo multiplex signal structure:
  * - L+R (mono): 30 Hz - 15 kHz
  * - Pilot tone: 19 kHz
- * - L-R (stereo difference): 23-53 kHz (38 kHz +/- 15 kHz)
- * - RDS (optional): 57 kHz
+ * - L-R (stereo difference): 23-53 kHz (38 kHz ± 15 kHz)
+ * - RDS (optional): 57 kHz (not decoded)
  *
- * Processing chain:
- * 1. Low-pass filter for channel isolation (200 kHz)
- * 2. FM demodulation
- * 3. De-emphasis filter (50us/75us)
- * 4. Extract L+R (mono) with 15 kHz low-pass
- * 5. Pilot tone detection and PLL at 19 kHz
- * 6. Extract L-R by mixing with 38 kHz (2x pilot)
- * 7. Stereo matrix: L = (L+R) + (L-R), R = (L+R) - (L-R)
- * 8. Resample to output audio rate
- *
- * Buffer allocation strategy:
- * - All intermediate buffers use BufferPool from base class
- * - No allocations during normal operation after initialization
+ * Processing chain (L/R kept separate - no wasteful interleave/deinterleave):
+ * 1. Channel filter (complex low-pass)
+ * 2. FM demodulation → mono MPX
+ * 3. Stereo decode → separate L, R buffers
+ * 4. De-emphasis → L, R independently
+ * 5. Resample → L, R independently
+ * 6. Interleave L/R only at final output
  */
 public class WFMStereoDemodulator extends Demodulator {
 
-    // Buffer indices for complex buffers (WFM needs many buffers for stereo processing)
-    private static final int BUF_STEREO_MIXED = 8;
-    private static final int BUF_STEREO_MIXED_OUT = 9;
+    /** FM deviation for broadcast FM (75 kHz) */
+    private static final double MAX_DEVIATION = 75000.0;
 
-    // Buffer indices for real buffers
-    private static final int BUF_DEMOD = 8;
-    private static final int BUF_MONO = 9;
-    private static final int BUF_STEREO_DIFF = 10;
-    private static final int BUF_STEREO_DIFF_FILTERED = 11;
-    private static final int BUF_LEFT = 12;
-    private static final int BUF_RIGHT = 13;
-    private static final int BUF_LEFT_DEEMPH = 14;
-    private static final int BUF_RIGHT_DEEMPH = 15;
+    /** De-emphasis time constant (50 µs for Europe, 75 µs for US/Japan) */
+    private double deemphasisTau = 50.0;
 
-    // DSP components
-    private MemorySegment lpFilter;
-    private MemorySegment freqDem;
-    private MemorySegment deemphFilterL;
-    private MemorySegment deemphFilterR;
-    private MemorySegment monoFilter;
-    private MemorySegment pilotBpFilter;
-    private MemorySegment stereoNco;
-    private MemorySegment stereoLpFilter;
-    private MemorySegment resamplerL;
-    private MemorySegment resamplerR;
+    // Pipeline only goes up to FM demod (outputs mono MPX)
+    // Stereo processing is handled separately to avoid interleave/deinterleave waste
 
-    // Additional output sample holder for second resampler
-    private MemorySegment numOutputSamplesR;
+    /** Stereo decoder (outputs separate L/R) */
+    private StereoDecoder stereoDecoder;
 
-    // Processing parameters
-    private float resampleRatio;
-    private double intermediateRate;
+    /** De-emphasis filters - one per channel */
+    private Deemphasis deemphL;
+    private Deemphasis deemphR;
 
-    // Pilot tone detection
-    private float pilotPhase = 0.0f;
-    private float pilotFreq;
-    private boolean stereoDetected = false;
-    private float stereoBlend = 0.0f;
+    /** Resamplers - one per channel */
+    private Resampler resamplerL;
+    private Resampler resamplerR;
 
-    // De-emphasis time constant (50us for Europe, 75us for US/Japan)
-    private float deemphasisTau = 50.0f;
-
-    // FM deviation for broadcast FM (75 kHz)
-    private static final float MAX_DEVIATION = 75000.0f;
-    private static final float PILOT_FREQ = 19000.0f;
-    private static final float STEREO_FREQ = 38000.0f;
+    // Working buffers for L/R processing (kept separate throughout)
+    private MemorySegment leftBuffer1;
+    private MemorySegment rightBuffer1;
+    private MemorySegment leftBuffer2;
+    private MemorySegment rightBuffer2;
+    private int stereoBufferSize = 0;
 
     public WFMStereoDemodulator(double inputSampleRate, double outputSampleRate) {
         super(DemodulatorType.WFM, inputSampleRate, outputSampleRate);
     }
 
     @Override
+    protected DspPipeline buildPipeline() {
+        // Pipeline only handles: Complex IQ → FM demod → Mono MPX
+        // No stereo stages in the pipeline - those are handled separately
+        return new DspPipeline.Builder(arena)
+            // Channel filter: isolate FM signal
+            .add(new FirFilterComplex(arena, inputSampleRate, bandwidth / 2.0))
+            // FM demodulation (75 kHz deviation for broadcast FM)
+            .add(new FmDemodulator(arena, inputSampleRate, MAX_DEVIATION))
+            .build();
+    }
+
+    @Override
     public void initialize() {
-        cleanup();
+        super.initialize();
 
-        intermediateRate = Math.min(inputSampleRate, 250000);
+        // Create stereo processing components (separate from pipeline)
+        stereoDecoder = new StereoDecoder(arena, inputSampleRate);
 
-        // Calculate normalized cutoff frequency for channel filter
-        float cutoffNormalized = (float) (bandwidth / 2.0 / inputSampleRate);
-        cutoffNormalized = Math.min(cutoffNormalized, 0.45f);
+        // De-emphasis - one per channel
+        deemphL = new Deemphasis(arena, inputSampleRate, deemphasisTau);
+        deemphR = new Deemphasis(arena, inputSampleRate, deemphasisTau);
 
-        // Channel filter
-        lpFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, cutoffNormalized, 60.0f, 0.0f);
+        // Resamplers - one per channel
+        resamplerL = new Resampler(arena, inputSampleRate, outputSampleRate);
+        resamplerR = new Resampler(arena, inputSampleRate, outputSampleRate);
+    }
 
-        // FM demodulator
-        float kf = MAX_DEVIATION / (float) inputSampleRate;
-        freqDem = LiquidDsp.freqdem_create(kf);
+    @Override
+    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
+        // Step 1: Pipeline processes Complex IQ → Mono MPX
+        int mpxEstimate = pipeline.estimateOutputSize(numSamples);
+        MemorySegment mpxBuffer = bufferPool.getRealBuffer(0, mpxEstimate);
+        int mpxCount = pipeline.process(iqSamples, numSamples, mpxBuffer);
 
-        // De-emphasis filters for L and R
-        float deemphFc = (float) (1.0 / (2.0 * Math.PI * deemphasisTau * 1e-6));
-        float deemphNormalized = deemphFc / (float) inputSampleRate;
-        deemphNormalized = Math.min(Math.max(deemphNormalized, 0.001f), 0.45f);
-        deemphFilterL = LiquidDsp.iirfilt_rrrf_create_lowpass(2, deemphNormalized);
-        deemphFilterR = LiquidDsp.iirfilt_rrrf_create_lowpass(2, deemphNormalized);
+        // Ensure stereo buffers are large enough
+        ensureStereoBuffers(mpxCount);
 
-        // Mono (L+R) extraction filter - 15 kHz low-pass
-        float monoNormalized = (float) (15000.0 / inputSampleRate);
-        monoNormalized = Math.min(monoNormalized, 0.45f);
-        monoFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, monoNormalized, 60.0f, 0.0f);
+        // Step 2: Stereo decode MPX → separate L, R
+        // Outputs directly to leftBuffer1, rightBuffer1
+        stereoDecoder.process(mpxBuffer, mpxCount, leftBuffer1, rightBuffer1);
 
-        // Pilot tone bandpass filter
-        float pilotNormalized = (float) (500.0 / inputSampleRate);
-        pilotBpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(129, pilotNormalized, 60.0f, 0.0f);
+        // Step 3: De-emphasis on each channel separately
+        // L: leftBuffer1 → leftBuffer2
+        // R: rightBuffer1 → rightBuffer2
+        deemphL.process(leftBuffer1, mpxCount, leftBuffer2);
+        deemphR.process(rightBuffer1, mpxCount, rightBuffer2);
 
-        // NCO for stereo subcarrier (38 kHz)
-        stereoNco = LiquidDsp.nco_crcf_create(0);
-        pilotFreq = (float) (2.0 * Math.PI * STEREO_FREQ / inputSampleRate);
-        LiquidDsp.nco_crcf_set_frequency(stereoNco, pilotFreq);
+        // Step 4: Resample each channel separately
+        // L: leftBuffer2 → leftBuffer1 (reuse buffer)
+        // R: rightBuffer2 → rightBuffer1 (reuse buffer)
+        int leftOut = resamplerL.process(leftBuffer2, mpxCount, leftBuffer1);
+        int rightOut = resamplerR.process(rightBuffer2, mpxCount, rightBuffer1);
+        int outCount = Math.min(leftOut, rightOut);
 
-        // Stereo difference low-pass filter
-        float stereoLpNormalized = (float) (15000.0 / inputSampleRate);
-        stereoLpNormalized = Math.min(stereoLpNormalized, 0.45f);
-        stereoLpFilter = LiquidDsp.firfilt_rrrf_create_kaiser(65, stereoLpNormalized, 60.0f, 0.0f);
+        // Step 5: Interleave L/R ONLY at final output
+        // This is the only interleave in the entire chain
+        MemorySegment stereoOut = bufferPool.getRealBuffer(1, outCount * 2);
+        Volk.volk_32f_x2_interleave_32fc(stereoOut, leftBuffer1, rightBuffer1, outCount);
 
-        // Resamplers to output rate
-        resampleRatio = getResampleRatio();
-        resamplerL = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
-        resamplerR = LiquidDsp.msresamp_rrrf_create(resampleRatio, 60.0f);
+        // Copy interleaved stereo to output array
+        BufferPool.copyToFloatArray(stereoOut, output, outCount * 2);
 
-        // Allocate second output sample holder
-        numOutputSamplesR = arena.allocate(ValueLayout.JAVA_INT);
+        return outCount * 2; // Stereo samples
+    }
 
-        initialized = true;
+    /**
+     * Ensure stereo working buffers are allocated.
+     */
+    private void ensureStereoBuffers(int monoCount) {
+        int resampledSize = (int) (monoCount * getResampleRatio()) + 64;
+        int requiredSize = Math.max(monoCount, resampledSize);
+
+        if (requiredSize > stereoBufferSize) {
+            leftBuffer1 = arena.allocate((long) requiredSize * Float.BYTES);
+            rightBuffer1 = arena.allocate((long) requiredSize * Float.BYTES);
+            leftBuffer2 = arena.allocate((long) requiredSize * Float.BYTES);
+            rightBuffer2 = arena.allocate((long) requiredSize * Float.BYTES);
+            stereoBufferSize = requiredSize;
+        }
     }
 
     @Override
     public void reset() {
-        if (lpFilter != null) LiquidDsp.firfilt_crcf_reset(lpFilter);
-        if (freqDem != null) LiquidDsp.freqdem_reset(freqDem);
-        if (deemphFilterL != null) LiquidDsp.iirfilt_rrrf_reset(deemphFilterL);
-        if (deemphFilterR != null) LiquidDsp.iirfilt_rrrf_reset(deemphFilterR);
-        if (monoFilter != null) LiquidDsp.firfilt_rrrf_reset(monoFilter);
-        if (pilotBpFilter != null) LiquidDsp.firfilt_rrrf_reset(pilotBpFilter);
-        if (stereoNco != null) LiquidDsp.nco_crcf_reset(stereoNco);
-        if (stereoLpFilter != null) LiquidDsp.firfilt_rrrf_reset(stereoLpFilter);
-        if (resamplerL != null) LiquidDsp.msresamp_rrrf_reset(resamplerL);
-        if (resamplerR != null) LiquidDsp.msresamp_rrrf_reset(resamplerR);
-        pilotPhase = 0.0f;
-        stereoDetected = false;
-        stereoBlend = 0.0f;
-    }
-
-    @Override
-    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
-        if (!initialized) {
-            initialize();
-        }
-
-        // Get complex buffers from pool
-        MemorySegment filteredBuffer = getComplexBuffer(BUF_FILTERED, numSamples);
-        MemorySegment stereoMixedBuffer = getComplexBuffer(BUF_STEREO_MIXED, numSamples);
-        MemorySegment stereoMixedOutput = getComplexBuffer(BUF_STEREO_MIXED_OUT, numSamples);
-
-        // Get real buffers from pool
-        MemorySegment demodBuffer = getRealBuffer(BUF_DEMOD, numSamples);
-        MemorySegment monoBuffer = getRealBuffer(BUF_MONO, numSamples);
-        MemorySegment stereoDiffBuffer = getRealBuffer(BUF_STEREO_DIFF, numSamples);
-        MemorySegment stereoDiffFiltered = getRealBuffer(BUF_STEREO_DIFF_FILTERED, numSamples);
-        MemorySegment leftBuffer = getRealBuffer(BUF_LEFT, numSamples);
-        MemorySegment rightBuffer = getRealBuffer(BUF_RIGHT, numSamples);
-        MemorySegment leftDeemph = getRealBuffer(BUF_LEFT_DEEMPH, numSamples);
-        MemorySegment rightDeemph = getRealBuffer(BUF_RIGHT_DEEMPH, numSamples);
-
-        int maxResampledSize = getMaxResampledSize(numSamples);
-        MemorySegment leftResampledBuffer = getRealBuffer(BUF_RESAMPLED, maxResampledSize);
-        MemorySegment rightResampledBuffer = getRealBuffer(BUF_AUDIO_FILTERED, maxResampledSize);
-
-        // Step 1: Low-pass filter
-        LiquidDsp.firfilt_crcf_execute_block(lpFilter, iqSamples, numSamples, filteredBuffer);
-
-        // Step 2: FM demodulation
-        LiquidDsp.freqdem_demodulate_block(freqDem, filteredBuffer, numSamples, demodBuffer);
-
-        // Step 3: Extract mono (L+R) signal
-        LiquidDsp.firfilt_rrrf_execute_block(monoFilter, demodBuffer, numSamples, monoBuffer);
-
-        // Step 4: Detect pilot
-        detectPilot(demodBuffer, numSamples);
-
-        // Step 5: Extract L-R by mixing with 38 kHz and low-pass filtering
-        for (int i = 0; i < numSamples; i++) {
-            float sample = demodBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            stereoMixedBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2, sample);
-            stereoMixedBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i * 2 + 1, 0.0f);
-        }
-
-        LiquidDsp.nco_crcf_mix_block_down(stereoNco, stereoMixedBuffer, stereoMixedOutput, numSamples);
-
-        for (int i = 0; i < numSamples; i++) {
-            float real = stereoMixedOutput.getAtIndex(ValueLayout.JAVA_FLOAT, i * 2);
-            stereoDiffBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, real * 2.0f);
-        }
-
-        LiquidDsp.firfilt_rrrf_execute_block(stereoLpFilter, stereoDiffBuffer, numSamples, stereoDiffFiltered);
-
-        // Step 6: Stereo matrix
-        for (int i = 0; i < numSamples; i++) {
-            float mono = monoBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            float diff = stereoDiffFiltered.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-
-            float left = mono + stereoBlend * diff;
-            float right = mono - stereoBlend * diff;
-
-            leftBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, left);
-            rightBuffer.setAtIndex(ValueLayout.JAVA_FLOAT, i, right);
-        }
-
-        // Step 7: De-emphasis
-        LiquidDsp.iirfilt_rrrf_execute_block(deemphFilterL, leftBuffer, numSamples, leftDeemph);
-        LiquidDsp.iirfilt_rrrf_execute_block(deemphFilterR, rightBuffer, numSamples, rightDeemph);
-
-        // Step 8: Resample to output rate
-        LiquidDsp.msresamp_rrrf_execute(resamplerL, leftDeemph, numSamples,
-                leftResampledBuffer, numOutputSamples);
-        LiquidDsp.msresamp_rrrf_execute(resamplerR, rightDeemph, numSamples,
-                rightResampledBuffer, numOutputSamplesR);
-
-        int outputCountL = numOutputSamples.get(ValueLayout.JAVA_INT, 0);
-        int outputCountR = numOutputSamplesR.get(ValueLayout.JAVA_INT, 0);
-        int outputCount = Math.min(outputCountL, outputCountR);
-
-        // Interleave L and R for stereo output
-        for (int i = 0; i < outputCount; i++) {
-            output[i * 2] = leftResampledBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            output[i * 2 + 1] = rightResampledBuffer.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-        }
-
-        // Apply gain
-        applyGain(output, outputCount * 2);
-
-        return outputCount * 2; // Return total samples (stereo interleaved)
-    }
-
-    /**
-     * Detect pilot tone and update stereo blend factor.
-     */
-    private void detectPilot(MemorySegment demodSamples, int numSamples) {
-        double pilotEnergy = 0.0;
-        double totalEnergy = 0.0;
-
-        float omega = (float) (2.0 * Math.PI * PILOT_FREQ / inputSampleRate);
-
-        for (int i = 0; i < numSamples; i++) {
-            float sample = demodSamples.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-            totalEnergy += sample * sample;
-
-            float sinVal = (float) Math.sin(pilotPhase);
-            pilotEnergy += sample * sinVal;
-
-            pilotPhase += omega;
-            if (pilotPhase > 2.0 * Math.PI) {
-                pilotPhase -= 2.0 * Math.PI;
-            }
-        }
-
-        double pilotStrength = Math.abs(pilotEnergy) / Math.sqrt(totalEnergy + 1e-10);
-
-        if (pilotStrength > 0.02) {
-            stereoDetected = true;
-            stereoBlend = 0.99f * stereoBlend + 0.01f * 1.0f;
-        } else if (pilotStrength < 0.01) {
-            stereoDetected = false;
-            stereoBlend = 0.99f * stereoBlend;
-        }
-
-        stereoBlend = Math.clamp(stereoBlend, 0.0f, 1.0f);
-    }
-
-    @Override
-    protected void onBandwidthChanged() {
-        initialize();
-    }
-
-    public boolean isStereoDetected() {
-        return stereoDetected;
-    }
-
-    public float getStereoBlend() {
-        return stereoBlend;
-    }
-
-    public void setDeemphasisTau(float tau) {
-        if (this.deemphasisTau != tau) {
-            this.deemphasisTau = tau;
-            if (initialized) {
-                initialize();
-            }
-        }
-    }
-
-    public float getDeemphasisTau() {
-        return deemphasisTau;
-    }
-
-    public void setForceMono(boolean forceMono) {
-        if (forceMono) {
-            stereoBlend = 0.0f;
-        }
-    }
-
-    private void cleanup() {
-        if (lpFilter != null) {
-            LiquidDsp.firfilt_crcf_destroy(lpFilter);
-            lpFilter = null;
-        }
-        if (freqDem != null) {
-            LiquidDsp.freqdem_destroy(freqDem);
-            freqDem = null;
-        }
-        if (deemphFilterL != null) {
-            LiquidDsp.iirfilt_rrrf_destroy(deemphFilterL);
-            deemphFilterL = null;
-        }
-        if (deemphFilterR != null) {
-            LiquidDsp.iirfilt_rrrf_destroy(deemphFilterR);
-            deemphFilterR = null;
-        }
-        if (monoFilter != null) {
-            LiquidDsp.firfilt_rrrf_destroy(monoFilter);
-            monoFilter = null;
-        }
-        if (pilotBpFilter != null) {
-            LiquidDsp.firfilt_rrrf_destroy(pilotBpFilter);
-            pilotBpFilter = null;
-        }
-        if (stereoNco != null) {
-            LiquidDsp.nco_crcf_destroy(stereoNco);
-            stereoNco = null;
-        }
-        if (stereoLpFilter != null) {
-            LiquidDsp.firfilt_rrrf_destroy(stereoLpFilter);
-            stereoLpFilter = null;
-        }
-        if (resamplerL != null) {
-            LiquidDsp.msresamp_rrrf_destroy(resamplerL);
-            resamplerL = null;
-        }
-        if (resamplerR != null) {
-            LiquidDsp.msresamp_rrrf_destroy(resamplerR);
-            resamplerR = null;
-        }
+        super.reset();
+        if (stereoDecoder != null) stereoDecoder.reset();
+        if (deemphL != null) deemphL.reset();
+        if (deemphR != null) deemphR.reset();
+        if (resamplerL != null) resamplerL.reset();
+        if (resamplerR != null) resamplerR.reset();
     }
 
     @Override
     public void close() {
-        cleanup();
+        if (stereoDecoder != null) {
+            stereoDecoder.close();
+            stereoDecoder = null;
+        }
+        if (deemphL != null) {
+            deemphL.close();
+            deemphL = null;
+        }
+        if (deemphR != null) {
+            deemphR.close();
+            deemphR = null;
+        }
+        if (resamplerL != null) {
+            resamplerL.close();
+            resamplerL = null;
+        }
+        if (resamplerR != null) {
+            resamplerR.close();
+            resamplerR = null;
+        }
         super.close();
+    }
+
+    /**
+     * Check if stereo is currently detected.
+     */
+    public boolean isStereoDetected() {
+        return stereoDecoder != null && stereoDecoder.isStereoDetected();
+    }
+
+    /**
+     * Get the current stereo blend factor (0 = mono, 1 = full stereo).
+     */
+    public float getStereoBlend() {
+        return stereoDecoder != null ? stereoDecoder.getStereoBlend() : 0.0f;
+    }
+
+    /**
+     * Set the de-emphasis time constant in microseconds.
+     * Common values: 50 µs (Europe), 75 µs (US/Japan)
+     */
+    public void setDeemphasisTau(double tau) {
+        if (this.deemphasisTau != tau) {
+            this.deemphasisTau = tau;
+            if (deemphL != null) deemphL.setTau(tau);
+            if (deemphR != null) deemphR.setTau(tau);
+        }
+    }
+
+    /**
+     * Get the de-emphasis time constant in microseconds.
+     */
+    public double getDeemphasisTau() {
+        return deemphasisTau;
+    }
+
+    /**
+     * Force mono output (disable stereo decoding).
+     */
+    public void setForceMono(boolean forceMono) {
+        // TODO: Add forceMono flag to StereoDecoder
     }
 }

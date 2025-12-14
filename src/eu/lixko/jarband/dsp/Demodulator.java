@@ -4,16 +4,20 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
+import eu.lixko.jarband.dsp.stage.DspPipeline;
+import eu.lixko.jarband.dsp.stage.DspStage;
+
 /**
  * Abstract base class for all demodulators.
- * Provides common functionality for filtering, resampling, and buffer management.
  *
- * Buffer management strategy:
- * - All intermediate buffers are managed by a BufferPool
- * - Output audio is written to a caller-provided buffer (zero-allocation demodulation)
- * - Buffers grow as needed but are never shrunk (reduces allocation churn)
+ * Demodulators convert complex (I/Q) samples from an SDR to audio samples.
+ * This class provides the common infrastructure for pipeline-based demodulation.
  *
- * Subclasses implement the actual demodulation algorithm for specific modulation types.
+ * The modular architecture allows demodulators to be composed from reusable
+ * DSP stages (filters, resamplers, detectors, etc.) without duplicating code.
+ *
+ * Subclasses implement {@link #buildPipeline()} to construct their specific
+ * DSP processing chain.
  */
 public abstract class Demodulator implements AutoCloseable {
 
@@ -32,7 +36,10 @@ public abstract class Demodulator implements AutoCloseable {
     /** Memory arena for native allocations */
     protected final Arena arena;
 
-    /** Buffer pool for intermediate DSP buffers */
+    /** The DSP processing pipeline */
+    protected DspPipeline pipeline;
+
+    /** Buffer pool for output operations */
     protected final BufferPool bufferPool;
 
     /** Whether the demodulator has been initialized */
@@ -47,17 +54,7 @@ public abstract class Demodulator implements AutoCloseable {
     /** Whether squelch is currently open */
     protected boolean squelchOpen = true;
 
-    /** Buffer indices for the common buffers in BufferPool */
-    protected static final int BUF_FILTERED = 0;
-    protected static final int BUF_RESAMPLED = 1;
-    protected static final int BUF_AUDIO_FILTERED = 2;
-    protected static final int BUF_TEMP1 = 3;
-    protected static final int BUF_TEMP2 = 4;
-    protected static final int BUF_TEMP3 = 5;
-    protected static final int BUF_TEMP4 = 6;
-    protected static final int BUF_TEMP5 = 7;
-
-    /** Holder for number of output samples from resamplers */
+    /** Holder for number of output samples */
     protected MemorySegment numOutputSamples;
 
     /**
@@ -73,20 +70,38 @@ public abstract class Demodulator implements AutoCloseable {
         this.outputSampleRate = outputSampleRate;
         this.bandwidth = type.getDefaultBandwidth();
         this.arena = Arena.ofShared();
-        this.bufferPool = new BufferPool(arena, 16);
+        this.bufferPool = new BufferPool(arena, 4);
         this.numOutputSamples = arena.allocate(ValueLayout.JAVA_INT);
     }
 
     /**
-     * Initialize the demodulator with current settings.
-     * Must be called before processing samples.
+     * Build the DSP pipeline for this demodulator.
+     * Called during initialization and when parameters change.
+     *
+     * @return the configured pipeline
      */
-    public abstract void initialize();
+    protected abstract DspPipeline buildPipeline();
+
+    /**
+     * Initialize the demodulator with current settings.
+     * Builds the DSP pipeline.
+     */
+    public void initialize() {
+        if (pipeline != null) {
+            pipeline.close();
+        }
+        pipeline = buildPipeline();
+        initialized = true;
+    }
 
     /**
      * Reset the demodulator state (filters, etc).
      */
-    public abstract void reset();
+    public void reset() {
+        if (pipeline != null) {
+            pipeline.reset();
+        }
+    }
 
     /**
      * Process IQ samples and write audio to a pre-allocated buffer.
@@ -97,7 +112,42 @@ public abstract class Demodulator implements AutoCloseable {
      * @param output pre-allocated output buffer (must be large enough)
      * @return number of audio samples written to output
      */
-    public abstract int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output);
+    public int demodulateInto(MemorySegment iqSamples, int numSamples, float[] output) {
+        if (!initialized) {
+            initialize();
+        }
+
+        // Process through the pipeline
+        int outputCount = processWithPipeline(iqSamples, numSamples, output);
+
+        // Apply gain
+        applyGain(output, outputCount);
+
+        return outputCount;
+    }
+
+    /**
+     * Process samples through the pipeline.
+     * Subclasses can override for custom post-processing.
+     *
+     * @param iqSamples input IQ samples
+     * @param numSamples number of complex samples
+     * @param output output buffer
+     * @return number of output samples
+     */
+    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
+        // Get output buffer from pool
+        int estimatedOutput = pipeline.estimateOutputSize(numSamples);
+        MemorySegment outputBuffer = bufferPool.getRealBuffer(0, estimatedOutput);
+
+        // Process through pipeline
+        int outputCount = pipeline.process(iqSamples, numSamples, outputBuffer);
+
+        // Copy to output array
+        BufferPool.copyToFloatArray(outputBuffer, output, outputCount);
+
+        return outputCount;
+    }
 
     /**
      * Get the demodulator type.
@@ -115,7 +165,7 @@ public abstract class Demodulator implements AutoCloseable {
 
     /**
      * Set the filter bandwidth.
-     * May require reinitialization of filters.
+     * Triggers pipeline rebuild.
      *
      * @param bandwidth new bandwidth in Hz
      */
@@ -124,15 +174,10 @@ public abstract class Demodulator implements AutoCloseable {
         if (this.bandwidth != clampedBw) {
             this.bandwidth = clampedBw;
             if (initialized) {
-                onBandwidthChanged();
+                initialize();
             }
         }
     }
-
-    /**
-     * Called when bandwidth changes. Subclasses should reinitialize filters as needed.
-     */
-    protected abstract void onBandwidthChanged();
 
     /**
      * Get the input sample rate.
@@ -143,7 +188,7 @@ public abstract class Demodulator implements AutoCloseable {
 
     /**
      * Set the input sample rate.
-     * Requires reinitialization.
+     * Triggers pipeline rebuild.
      */
     public void setInputSampleRate(double sampleRate) {
         if (this.inputSampleRate != sampleRate) {
@@ -220,20 +265,6 @@ public abstract class Demodulator implements AutoCloseable {
     }
 
     /**
-     * Get a complex buffer from the pool.
-     */
-    protected MemorySegment getComplexBuffer(int index, int numSamples) {
-        return bufferPool.getComplexBuffer(index, numSamples);
-    }
-
-    /**
-     * Get a real buffer from the pool.
-     */
-    protected MemorySegment getRealBuffer(int index, int numSamples) {
-        return bufferPool.getRealBuffer(index, numSamples);
-    }
-
-    /**
      * Apply gain to audio samples in place.
      */
     protected void applyGain(float[] samples, int count) {
@@ -245,24 +276,10 @@ public abstract class Demodulator implements AutoCloseable {
     }
 
     /**
-     * Apply gain to audio samples in place (convenience overload).
-     */
-    protected void applyGain(float[] samples) {
-        applyGain(samples, samples.length);
-    }
-
-    /**
      * Get the resample ratio (output rate / input rate).
      */
     protected float getResampleRatio() {
         return (float) (outputSampleRate / inputSampleRate);
-    }
-
-    /**
-     * Calculate the maximum resampled buffer size for a given input size.
-     */
-    protected int getMaxResampledSize(int inputSamples) {
-        return (int) (inputSamples * getResampleRatio()) + 64;
     }
 
     /**
@@ -285,6 +302,10 @@ public abstract class Demodulator implements AutoCloseable {
 
     @Override
     public void close() {
+        if (pipeline != null) {
+            pipeline.close();
+            pipeline = null;
+        }
         arena.close();
         initialized = false;
     }
