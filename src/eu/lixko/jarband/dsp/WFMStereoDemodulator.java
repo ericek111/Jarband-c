@@ -1,7 +1,6 @@
 package eu.lixko.jarband.dsp;
 
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 
 import eu.lixko.jarband.dsp.stage.*;
 import eu.lixko.jarband.fft.Volk;
@@ -45,11 +44,11 @@ public class WFMStereoDemodulator extends Demodulator {
     private Resampler resamplerL;
     private Resampler resamplerR;
 
-    // Working buffers for L/R processing (kept separate throughout)
-    private MemorySegment leftBuffer1;
-    private MemorySegment rightBuffer1;
-    private MemorySegment leftBuffer2;
-    private MemorySegment rightBuffer2;
+    // Working blocks for L/R processing (kept separate throughout)
+    private RealSampleBlock leftBlock1;
+    private RealSampleBlock rightBlock1;
+    private RealSampleBlock leftBlock2;
+    private RealSampleBlock rightBlock2;
     private int stereoBufferSize = 0;
 
     public WFMStereoDemodulator(double inputSampleRate, double outputSampleRate) {
@@ -85,39 +84,44 @@ public class WFMStereoDemodulator extends Demodulator {
     }
 
     @Override
-    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
+    protected int processWithPipeline(ComplexSampleBlock iqSamples, float[] output) {
+        int numSamples = iqSamples.sampleCount();
+
         // Step 1: Pipeline processes Complex IQ → Mono MPX
         int mpxEstimate = pipeline.estimateOutputSize(numSamples);
-        MemorySegment mpxBuffer = bufferPool.getRealBuffer(0, mpxEstimate);
-        int mpxCount = pipeline.process(iqSamples, numSamples, mpxBuffer);
+        RealSampleBlock mpxBlock = bufferPool.getRealBlock(0, mpxEstimate);
+        pipeline.process(iqSamples, mpxBlock);
+        int mpxCount = mpxBlock.sampleCount();
 
         // Ensure stereo buffers are large enough
         ensureStereoBuffers(mpxCount);
 
         // Step 2: Stereo decode MPX → separate L, R
-        // Outputs directly to leftBuffer1, rightBuffer1
-        stereoDecoder.process(mpxBuffer, mpxCount, leftBuffer1, rightBuffer1);
+        // Outputs directly to leftBlock1, rightBlock1
+        stereoDecoder.process(mpxBlock, leftBlock1, rightBlock1);
 
         // Step 3: De-emphasis on each channel separately
-        // L: leftBuffer1 → leftBuffer2
-        // R: rightBuffer1 → rightBuffer2
-        deemphL.process(leftBuffer1, mpxCount, leftBuffer2);
-        deemphR.process(rightBuffer1, mpxCount, rightBuffer2);
+        // L: leftBlock1 → leftBlock2
+        // R: rightBlock1 → rightBlock2
+        leftBlock1.setSampleCount(mpxCount);
+        rightBlock1.setSampleCount(mpxCount);
+        deemphL.process(leftBlock1, leftBlock2);
+        deemphR.process(rightBlock1, rightBlock2);
 
         // Step 4: Resample each channel separately
-        // L: leftBuffer2 → leftBuffer1 (reuse buffer)
-        // R: rightBuffer2 → rightBuffer1 (reuse buffer)
-        int leftOut = resamplerL.process(leftBuffer2, mpxCount, leftBuffer1);
-        int rightOut = resamplerR.process(rightBuffer2, mpxCount, rightBuffer1);
-        int outCount = Math.min(leftOut, rightOut);
+        // L: leftBlock2 → leftBlock1 (reuse buffer)
+        // R: rightBlock2 → rightBlock1 (reuse buffer)
+        resamplerL.process(leftBlock2, leftBlock1);
+        resamplerR.process(rightBlock2, rightBlock1);
+        int outCount = Math.min(leftBlock1.sampleCount(), rightBlock1.sampleCount());
 
         // Step 5: Interleave L/R ONLY at final output
         // This is the only interleave in the entire chain
-        MemorySegment stereoOut = bufferPool.getRealBuffer(1, outCount * 2);
-        Volk.volk_32f_x2_interleave_32fc(stereoOut, leftBuffer1, rightBuffer1, outCount);
+        RealSampleBlock stereoOut = bufferPool.getRealBlock(1, outCount * 2);
+        Volk.volk_32f_x2_interleave_32fc(stereoOut.storage(), leftBlock1.storage(), rightBlock1.storage(), outCount);
 
         // Copy interleaved stereo to output array
-        BufferPool.copyToFloatArray(stereoOut, output, outCount * 2);
+        stereoOut.copyTo(output, outCount * 2);
 
         return outCount * 2; // Stereo samples
     }
@@ -130,10 +134,15 @@ public class WFMStereoDemodulator extends Demodulator {
         int requiredSize = Math.max(monoCount, resampledSize);
 
         if (requiredSize > stereoBufferSize) {
-            leftBuffer1 = arena.allocate((long) requiredSize * Float.BYTES);
-            rightBuffer1 = arena.allocate((long) requiredSize * Float.BYTES);
-            leftBuffer2 = arena.allocate((long) requiredSize * Float.BYTES);
-            rightBuffer2 = arena.allocate((long) requiredSize * Float.BYTES);
+            MemorySegment leftStorage1 = arena.allocate((long) requiredSize * RealSampleBlock.BYTES_PER_SAMPLE);
+            MemorySegment rightStorage1 = arena.allocate((long) requiredSize * RealSampleBlock.BYTES_PER_SAMPLE);
+            MemorySegment leftStorage2 = arena.allocate((long) requiredSize * RealSampleBlock.BYTES_PER_SAMPLE);
+            MemorySegment rightStorage2 = arena.allocate((long) requiredSize * RealSampleBlock.BYTES_PER_SAMPLE);
+
+            leftBlock1 = new RealSampleBlock(leftStorage1, 0);
+            rightBlock1 = new RealSampleBlock(rightStorage1, 0);
+            leftBlock2 = new RealSampleBlock(leftStorage2, 0);
+            rightBlock2 = new RealSampleBlock(rightStorage2, 0);
             stereoBufferSize = requiredSize;
         }
     }

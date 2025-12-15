@@ -1,6 +1,5 @@
 package eu.lixko.jarband.dsp;
 
-import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -235,10 +234,10 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
      * Process or copy the data before calling processAll() again.
      *
      * @param iqSamples input IQ samples
-     * @param numSamples number of complex samples
      * @return AudioBuffer containing stereo interleaved audio (L/R samples)
      */
-    public AudioBuffer processAll(MemorySegment iqSamples, int numSamples) {
+    public AudioBuffer processAll(ComplexSampleBlock iqSamples) {
+        int numSamples = iqSamples.sampleCount();
         int size = vfos.size();
         if (size == 0) {
             lastResult.samples = outputBuffer;
@@ -276,7 +275,7 @@ public class VFOManager implements VFO.VFOChangeListener, AutoCloseable {
             ensureVfoBufferCapacity(activeVfoCount, expectedSamples);
 
             // Process directly into pre-allocated buffer
-            int audioSamples = vfo.processInto(iqSamples, numSamples, vfoAudioBuffers[activeVfoCount]);
+            int audioSamples = vfo.processInto(iqSamples, vfoAudioBuffers[activeVfoCount]);
 
             if (audioSamples > 0) {
                 vfoLengths[activeVfoCount] = audioSamples;

@@ -1,6 +1,6 @@
 package eu.lixko.jarband.dsp.stage;
 
-import java.lang.foreign.MemorySegment;
+import eu.lixko.jarband.dsp.RealSampleBlock;
 
 /**
  * A DSP stage that processes real samples to real samples.
@@ -21,10 +21,11 @@ public interface RealToRealStage extends DspStage {
     /**
      * Process a block of real samples.
      *
-     * @param input input buffer (float samples)
-     * @param numSamples number of samples to process
-     * @param output output buffer (must be large enough for output)
-     * @return number of samples written to output
+     * <p>The input block's sampleCount indicates how many samples to process.
+     * The output block's sampleCount will be updated with the number of samples written.
+     *
+     * @param input input block containing real samples
+     * @param output output block (must have sufficient capacity)
      */
-    int process(MemorySegment input, int numSamples, MemorySegment output);
+    void process(RealSampleBlock input, RealSampleBlock output);
 }

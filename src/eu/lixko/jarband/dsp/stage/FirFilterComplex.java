@@ -3,6 +3,7 @@ package eu.lixko.jarband.dsp.stage;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
 import eu.lixko.jarband.fft.LiquidDsp;
 
 /**
@@ -69,10 +70,11 @@ public class FirFilterComplex extends AbstractDspStage implements ComplexToCompl
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(ComplexSampleBlock input, ComplexSampleBlock output) {
         ensureInitialized();
-        LiquidDsp.firfilt_crcf_execute_block(filter, input, numSamples, output);
-        return numSamples;
+        int numSamples = input.sampleCount();
+        LiquidDsp.firfilt_crcf_execute_block(filter, input.storage(), numSamples, output.storage());
+        output.setSampleCount(numSamples);
     }
 
     /**

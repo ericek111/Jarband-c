@@ -3,6 +3,8 @@ package eu.lixko.jarband.dsp.stage;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
+import eu.lixko.jarband.dsp.RealSampleBlock;
 import eu.lixko.jarband.fft.LiquidDsp;
 
 /**
@@ -52,10 +54,11 @@ public class FmDemodulator extends AbstractDspStage implements ComplexToRealStag
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(ComplexSampleBlock input, RealSampleBlock output) {
         ensureInitialized();
-        LiquidDsp.freqdem_demodulate_block(freqDem, input, numSamples, output);
-        return numSamples;
+        int numSamples = input.sampleCount();
+        LiquidDsp.freqdem_demodulate_block(freqDem, input.storage(), numSamples, output.storage());
+        output.setSampleCount(numSamples);
     }
 
     /**

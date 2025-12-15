@@ -21,6 +21,7 @@ import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 
 import eu.lixko.jarband.audio.AudioOutput;
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
 import eu.lixko.jarband.dsp.DemodulatorType;
 import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
@@ -243,7 +244,8 @@ public class SoapyRxFft extends JFrame {
 			// Buffer for VFO processing - accumulate samples between FFT frames
 			int vfoBufferSize = 4096; // Process VFOs in smaller chunks for lower latency
 			Arena vfoArena = Arena.ofShared();
-			MemorySegment vfoBuffer = vfoArena.allocate((long) vfoBufferSize * Float.BYTES * 2);
+			MemorySegment vfoBufferStorage = vfoArena.allocate((long) vfoBufferSize * Float.BYTES * 2);
+			ComplexSampleBlock vfoBlock = new ComplexSampleBlock(vfoBufferStorage);
 			int vfoBufferPos = 0;
 
 			VFOManager vfoManager = frame.getVFOManager();
@@ -288,7 +290,7 @@ public class SoapyRxFft extends JFrame {
 								// Convert and copy to VFO buffer
 								SoapySDRConverterFunction.invokeLongs(convFunction,
 										inSamples.address() + vfoInOffset,
-										vfoBuffer.address() + (long) vfoBufferPos * Float.BYTES * 2,
+										vfoBufferStorage.address() + (long) vfoBufferPos * Float.BYTES * 2,
 										samplesToCopy, 1.0);
 								vfoBufferPos += samplesToCopy;
 								vfoSamplesLeft -= samplesToCopy;
@@ -298,7 +300,8 @@ public class SoapyRxFft extends JFrame {
 							// Process VFO buffer when full
 							if (vfoBufferPos >= vfoBufferSize) {
 								// Process all VFOs and mix audio
-								var audioResult = vfoManager.processAll(vfoBuffer, vfoBufferPos);
+								vfoBlock.setSampleCount(vfoBufferPos);
+								var audioResult = vfoManager.processAll(vfoBlock);
 								if (audioResult.length > 0) {
 									audioOutput.write(audioResult.samples, audioResult.length);
 								}

@@ -205,12 +205,11 @@ public class VFO implements AutoCloseable {
      * Process IQ samples and write audio to output buffer.
      * Zero-allocation: uses pre-allocated buffers throughout.
      *
-     * @param iqSamples input IQ samples
-     * @param numSamples number of complex samples
+     * @param iqSamples input complex sample block
      * @param output pre-allocated output buffer
      * @return number of audio samples written, or -1 if muted/disabled
      */
-    public int processInto(MemorySegment iqSamples, int numSamples, float[] output) {
+    public int processInto(ComplexSampleBlock iqSamples, float[] output) {
         if (!enabled || muted) {
             return -1;
         }
@@ -225,35 +224,38 @@ public class VFO implements AutoCloseable {
                 initializeInternal();
             }
 
+            int numSamples = iqSamples.sampleCount();
+
             // Get buffers from pool
-            MemorySegment translatedBuffer = bufferPool.getComplexBuffer(BUF_TRANSLATED, numSamples);
-            MemorySegment filteredBuffer = bufferPool.getComplexBuffer(BUF_FILTERED, numSamples);
+            ComplexSampleBlock translatedBlock = bufferPool.getComplexBlock(BUF_TRANSLATED, numSamples);
+            ComplexSampleBlock filteredBlock = bufferPool.getComplexBlock(BUF_FILTERED, numSamples);
 
             // Step 1: Frequency translation
-            LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples, translatedBuffer, numSamples);
+            LiquidDsp.nco_crcf_mix_block_down(nco, iqSamples.storage(), translatedBlock.storage(), numSamples);
+            translatedBlock.setSampleCount(numSamples);
 
             // Step 2: Channel filter
-            LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBuffer, numSamples, filteredBuffer);
+            LiquidDsp.firfilt_crcf_execute_block(channelFilter, translatedBlock.storage(), numSamples, filteredBlock.storage());
+            filteredBlock.setSampleCount(numSamples);
 
             // Step 3: Decimation
-            MemorySegment demodInput;
-            int demodInputSamples;
+            ComplexSampleBlock demodInput;
 
             if (decimator != null) {
                 int maxDecimatedSize = (int) (numSamples / decimationRatio) + 64;
-                MemorySegment decimatedBuffer = bufferPool.getComplexBuffer(BUF_DECIMATED, maxDecimatedSize);
+                ComplexSampleBlock decimatedBlock = bufferPool.getComplexBlock(BUF_DECIMATED, maxDecimatedSize);
 
-                LiquidDsp.msresamp_crcf_execute(decimator, filteredBuffer, numSamples,
-                        decimatedBuffer, numDecimatedSamples);
-                demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
-                demodInput = decimatedBuffer;
+                LiquidDsp.msresamp_crcf_execute(decimator, filteredBlock.storage(), numSamples,
+                        decimatedBlock.storage(), numDecimatedSamples);
+                int demodInputSamples = numDecimatedSamples.get(ValueLayout.JAVA_INT, 0);
+                decimatedBlock.setSampleCount(demodInputSamples);
+                demodInput = decimatedBlock;
             } else {
-                demodInput = filteredBuffer;
-                demodInputSamples = numSamples;
+                demodInput = filteredBlock;
             }
 
             // Step 4: Demodulate into output buffer
-            int audioSamples = demodulator.demodulateInto(demodInput, demodInputSamples, output);
+            int audioSamples = demodulator.demodulateInto(demodInput, output);
 
             // Step 5: Apply VFO gain
             if (gain != 1.0f && audioSamples > 0) {

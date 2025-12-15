@@ -1,6 +1,7 @@
 package eu.lixko.jarband.dsp.stage;
 
-import java.lang.foreign.MemorySegment;
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
+import eu.lixko.jarband.dsp.RealSampleBlock;
 
 /**
  * A DSP stage that converts complex (I/Q) samples to real samples.
@@ -21,10 +22,11 @@ public interface ComplexToRealStage extends DspStage {
     /**
      * Process a block of complex samples to real samples.
      *
-     * @param input input buffer (interleaved I/Q floats)
-     * @param numSamples number of complex samples to process
-     * @param output output buffer for real samples
-     * @return number of real samples written to output
+     * <p>The input block's sampleCount indicates how many samples to process.
+     * The output block's sampleCount will be updated with the number of samples written.
+     *
+     * @param input input block containing complex samples
+     * @param output output block for real samples (must have sufficient capacity)
      */
-    int process(MemorySegment input, int numSamples, MemorySegment output);
+    void process(ComplexSampleBlock input, RealSampleBlock output);
 }

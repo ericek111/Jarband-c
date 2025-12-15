@@ -3,6 +3,7 @@ package eu.lixko.jarband.dsp.stage;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import eu.lixko.jarband.dsp.ComplexSampleBlock;
 import eu.lixko.jarband.fft.LiquidDsp;
 
 /**
@@ -65,14 +66,15 @@ public class NcoMixer extends AbstractDspStage implements ComplexToComplexStage 
     }
 
     @Override
-    public int process(MemorySegment input, int numSamples, MemorySegment output) {
+    public void process(ComplexSampleBlock input, ComplexSampleBlock output) {
         ensureInitialized();
+        int numSamples = input.sampleCount();
         if (mixDown) {
-            LiquidDsp.nco_crcf_mix_block_down(nco, input, output, numSamples);
+            LiquidDsp.nco_crcf_mix_block_down(nco, input.storage(), output.storage(), numSamples);
         } else {
-            LiquidDsp.nco_crcf_mix_block_up(nco, input, output, numSamples);
+            LiquidDsp.nco_crcf_mix_block_up(nco, input.storage(), output.storage(), numSamples);
         }
-        return numSamples;
+        output.setSampleCount(numSamples);
     }
 
     /**
