@@ -68,6 +68,12 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     /** VFO manager for managing virtual receivers */
     private VFOManager vfoManager;
 
+    /** Cached VFO overlay image (ARGB with transparency) */
+    private BufferedImage vfoOverlayImage;
+
+    /** Flag indicating the VFO overlay needs to be redrawn */
+    private volatile boolean vfoOverlayDirty = true;
+
     /** Sample rate in Hz (for frequency calculations) */
     private double sampleRate = 10_000_000.0;
 
@@ -100,6 +106,10 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
     /** Font for VFO labels */
     private static final Font VFO_FONT = new Font("SansSerif", Font.PLAIN, 11);
+
+    /** Pre-allocated strokes for VFO rendering */
+    private static final BasicStroke VFO_STROKE_THIN = new BasicStroke(1.0f);
+    private static final BasicStroke VFO_STROKE_MEDIUM = new BasicStroke(2.0f);
 
     public WaterfallPanel(int width, int height) {
     	this.addComponentListener(this);
@@ -286,14 +296,15 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	    	if (this.offsetFactor + this.zoomFactor > 1.0) {
 	    		this.offsetFactor = 1.0 - this.zoomFactor;
 	    	}
-	    	
+
 	    	if (this.offsetFactor - this.zoomFactor < -1.0) {
 	    		this.offsetFactor = -1.0 + this.zoomFactor;
 	    	}
 	    }
-    	
+
     	// this.offsetFactor = Math.clamp(this.offsetFactor, -this.zoomFactor, this.zoomFactor);
-    	
+
+    	invalidateVfoOverlay();
     	doFullUpdate();
     	repaint();
     }
@@ -358,6 +369,41 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     	return this.waterfallMax;
     }
 
+    /**
+     * Mark the VFO overlay as dirty, requiring a redraw on next paint.
+     * Call this when VFO state, zoom, pan, or center frequency changes.
+     */
+    private void invalidateVfoOverlay() {
+        vfoOverlayDirty = true;
+    }
+
+    /**
+     * Redraw the VFO overlay into the cached image.
+     */
+    private void redrawVfoOverlay() {
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        // Create or recreate the overlay image if size changed
+        if (vfoOverlayImage == null || vfoOverlayImage.getWidth() != w || vfoOverlayImage.getHeight() != h) {
+            vfoOverlayImage = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB_PRE);
+        }
+
+        // Clear the overlay (fully transparent)
+        Graphics2D g2d = vfoOverlayImage.createGraphics();
+        g2d.setComposite(java.awt.AlphaComposite.Clear);
+        g2d.fillRect(0, 0, w, h);
+        g2d.setComposite(java.awt.AlphaComposite.SrcOver);
+
+        // Draw VFOs with antialiasing
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        drawVFOs(g2d);
+        g2d.dispose();
+
+        vfoOverlayDirty = false;
+    }
+
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
@@ -365,12 +411,14 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         // Draw the buffered image
         g.drawImage(waterfallImage, 0, 0, null);
 
-        // Draw VFO overlays
+        // Draw VFO overlays from cache
         if (vfoManager != null) {
-            Graphics2D g2d = (Graphics2D) g.create();
-            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            drawVFOs(g2d);
-            g2d.dispose();
+            if (vfoOverlayDirty || vfoOverlayImage == null) {
+                redrawVfoOverlay();
+            }
+            if (vfoOverlayImage != null) {
+                g.drawImage(vfoOverlayImage, 0, 0, null);
+            }
         }
     }
 
@@ -421,17 +469,17 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
         // Draw border
         g.setColor(borderColor);
-        g.setStroke(new BasicStroke(vfo.isSelected() ? 2.0f : 1.0f));
+        g.setStroke(vfo.isSelected() ? VFO_STROKE_MEDIUM : VFO_STROKE_THIN);
         g.drawRect(leftPx, 0, rightPx - leftPx, VFO_OVERLAY_HEIGHT);
 
         // Draw center line
         if (centerPx >= 0 && centerPx <= getWidth()) {
-            g.setStroke(new BasicStroke(1.0f));
+            g.setStroke(VFO_STROKE_THIN);
             g.drawLine(centerPx, 0, centerPx, getHeight());
         }
 
         // Draw edge lines (for dragging)
-        g.setStroke(new BasicStroke(2.0f));
+        g.setStroke(VFO_STROKE_MEDIUM);
         if (leftPx >= 0) {
             g.drawLine(leftPx, 0, leftPx, VFO_OVERLAY_HEIGHT);
         }
@@ -490,7 +538,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 		for (int i = this.fftData.length; i < newData.length; i++) { // fill the new empty slots with float buffers
 			newData[i] = new float[fftSizes[currentLine]]; // the current line seems like a good starting point for the buffer size
 		}
-		
+
 		resizingLock.writeLock().lock();
 		try {
 			// TODO: We should shuffle the data in the buffers around according to currentLine, else there's initially a moving gap in the waterfall.
@@ -501,7 +549,8 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 		} finally {
 			resizingLock.writeLock().unlock();
 		}
-		
+
+		invalidateVfoOverlay();
 		doFullUpdate();
 	}
 
@@ -749,29 +798,34 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     public void setVFOManager(VFOManager manager) {
         this.vfoManager = manager;
         if (manager != null) {
-            // Register for VFO changes to trigger repaints
+            // Register for VFO changes to invalidate overlay and trigger repaints
             manager.addListener(new VFOManager.VFOManagerListener() {
                 @Override
                 public void onVFOAdded(VFO vfo) {
+                    invalidateVfoOverlay();
                     repaint();
                 }
 
                 @Override
                 public void onVFORemoved(VFO vfo) {
+                    invalidateVfoOverlay();
                     repaint();
                 }
 
                 @Override
                 public void onVFOChanged(VFO vfo) {
+                    invalidateVfoOverlay();
                     repaint();
                 }
 
                 @Override
                 public void onVFOSelectionChanged(VFO selectedVfo) {
+                    invalidateVfoOverlay();
                     repaint();
                 }
             });
         }
+        invalidateVfoOverlay();
     }
 
     /**
@@ -803,6 +857,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
      */
     public void setCenterFrequency(double frequency) {
         this.centerFrequency = frequency;
+        invalidateVfoOverlay();
         repaint();
     }
 
