@@ -300,6 +300,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         glCanvas.addMouseWheelListener(this);
         glCanvas.addMouseMotionListener(this);
         glCanvas.addMouseListener(this);
+        this.getParent().validate();
         
         if (!RENDER_CONTINUOUSLY)
         	return;
@@ -332,17 +333,33 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     }
     
     private void doRender() {
+        this.doRender(false);
+    }
+    
+    private void doRender(boolean bench) {
     	if (RENDER_CONTINUOUSLY)
         	return;
     	
         Runnable renderLoop = new Runnable() {
 			@Override
             public void run() {
+				if (glCanvas == null)
+					return;
+				
 				if (!glCanvas.isValid()) {
                     GL.setCapabilities(null);
                     return;
                 }
-                glCanvas.render();
+				
+				if (bench) {
+					long t1 = System.nanoTime();
+	                glCanvas.render();
+	                long t2 = System.nanoTime() - t1;
+	                System.out.println("Rendered in: " + (t2 / 1_000_000d) + " ms");
+				} else {
+	                glCanvas.render();
+				}
+
 			}
 		};
 		
@@ -673,7 +690,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     public void setMinValue(float minValue) {
         this.waterfallMin = Math.min(minValue, this.waterfallMax);
-        this.doRender();
+        this.doRender(true);
     }
 
     public void setMaxValue(float maxValue) {
