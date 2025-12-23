@@ -17,6 +17,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.nio.ShortBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -50,10 +51,9 @@ import eu.lixko.jarband.dsp.VFOManager;
 @SuppressWarnings("serial")
 public class GLWaterfallPanel extends JPanel implements ComponentListener, MouseMotionListener, MouseListener, MouseWheelListener {
 
-    // Maximum FFT size we support
-    // Using 65536 by default; increase to 262144 if you need larger FFTs
-    // Note: GPU memory usage = MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * 4 bytes
-    private static final int MAX_FFT_SIZE = 65536;
+    // Maximum FFT size we support (262144 samples)
+    // Memory usage = MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * 2 bytes (half-float)
+    private static final int MAX_FFT_SIZE = 262144;
 
     // Maximum number of waterfall lines (matches typical screen heights)
     private static final int MAX_WATERFALL_HEIGHT = 1200;
@@ -79,8 +79,9 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private int uMaxFftSizeLoc;
     private int uWaterfallWidthLoc;
 
-    // FFT data storage (CPU side for upload)
-    private float[] fftDataBuffer;
+    // FFT data storage (CPU side for upload) - using half-floats (fp16) for memory efficiency
+    // Stored as shorts, packed into uints on GPU (2 half-floats per uint)
+    private short[] fftDataBuffer;
     private int[] fftSizesBuffer;
     private int currentLine = 0;
     private int numLines = 0;
@@ -139,15 +140,16 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         """;
 
     // Fragment shader source - performs zoom, max-finding, and color mapping
+    // Uses half-floats (fp16) packed as uints to reduce memory bandwidth
     private static final String FRAGMENT_SHADER = """
         #version 430 core
 
         in vec2 TexCoord;
         out vec4 FragColor;
 
-        // FFT data stored in SSBO
+        // FFT data stored in SSBO as packed half-floats (2 per uint)
         layout(std430, binding = 0) readonly buffer FftData {
-            float fftData[];
+            uint fftDataPacked[];
         };
 
         // FFT sizes per line
@@ -167,6 +169,16 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         uniform int uNumLines;
         uniform int uMaxFftSize;
         uniform int uWaterfallWidth;
+
+        // Unpack a half-float from the packed SSBO
+        // Each uint contains 2 half-floats: low 16 bits and high 16 bits
+        float getHalfFloat(int baseIdx, int i) {
+            int packedIdx = (baseIdx + i) / 2;
+            uint packed = fftDataPacked[packedIdx];
+            // unpackHalf2x16 returns vec2(low, high)
+            vec2 unpacked = unpackHalf2x16(packed);
+            return ((baseIdx + i) & 1) == 0 ? unpacked.x : unpacked.y;
+        }
 
         void main() {
             // Calculate which FFT line this fragment corresponds to
@@ -209,13 +221,13 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             int baseIdx = lineIdx * uMaxFftSize;
 
             for (int i = searchStart; i < searchEnd; i++) {
-                float val = fftData[baseIdx + i];
+                float val = getHalfFloat(baseIdx, i);
                 maxVal = max(maxVal, val);
             }
 
             // If factor < 1 (zoomed in), we just sample a single point
             if (searchEnd <= searchStart + 1) {
-                maxVal = fftData[baseIdx + searchStart];
+                maxVal = getHalfFloat(baseIdx, searchStart);
             }
 
             // Normalize to [0, 1] based on waterfall min/max
@@ -237,8 +249,8 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         setPreferredSize(new Dimension(width, height));
         addComponentListener(this);
 
-        // Allocate CPU-side buffers
-        fftDataBuffer = new float[MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE];
+        // Allocate CPU-side buffers (using short for half-float storage)
+        fftDataBuffer = new short[MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE];
         fftSizesBuffer = new int[MAX_WATERFALL_HEIGHT];
 
         // Create OpenGL canvas
@@ -314,11 +326,11 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
         GL30.glBindVertexArray(0);
 
-        // Create FFT data SSBO
+        // Create FFT data SSBO (using half-floats: 2 bytes per sample, packed as uints)
         fftSsbo = GL15.glGenBuffers();
         GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
         GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER,
-            (long) MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * Float.BYTES, GL15.GL_DYNAMIC_DRAW);
+            (long) MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
         GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, fftSsbo);
 
         // Create FFT sizes SSBO
@@ -466,11 +478,11 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             int fftSize = fftSizesBuffer[lineToUpload];
 
             if (fftSize > 0) {
-                // Upload just this line's FFT data
-                long offset = (long) lineToUpload * MAX_FFT_SIZE * Float.BYTES;
-                FloatBuffer lineData = ByteBuffer.allocateDirect(fftSize * Float.BYTES)
+                // Upload just this line's FFT data (as shorts/half-floats)
+                long offset = (long) lineToUpload * MAX_FFT_SIZE * Short.BYTES;
+                ShortBuffer lineData = ByteBuffer.allocateDirect(fftSize * Short.BYTES)
                     .order(ByteOrder.nativeOrder())
-                    .asFloatBuffer();
+                    .asShortBuffer();
 
                 int baseIdx = lineToUpload * MAX_FFT_SIZE;
                 for (int i = 0; i < fftSize; i++) {
@@ -498,7 +510,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     /**
      * Add a new FFT line to the waterfall.
-     * FFT data is rearranged (DC in center) and stored for GPU upload.
+     * FFT data is rearranged (DC in center), converted to half-float, and stored for GPU upload.
      */
     public void addLine(FFT fftGen) {
         resizingLock.readLock().lock();
@@ -507,13 +519,21 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             int lineIdx = currentLine % numLines;
             int baseIdx = lineIdx * MAX_FFT_SIZE;
 
-            // Copy FFT data with DC-center rearrangement
+            // Copy FFT data with DC-center rearrangement and convert to half-float
             // Source: [0..fftSize/2) = positive frequencies, [fftSize/2..fftSize) = negative frequencies
             // Destination: [0..fftSize/2) = negative frequencies, [fftSize/2..fftSize) = positive frequencies
-            MemorySegment.copy(fftGen.fft_out, ValueLayout.JAVA_FLOAT, 0,
-                fftDataBuffer, baseIdx + fftSize / 2, fftSize / 2);
-            MemorySegment.copy(fftGen.fft_out, ValueLayout.JAVA_FLOAT, (long) fftSize * Float.BYTES / 2,
-                fftDataBuffer, baseIdx, fftSize / 2);
+
+            // Copy positive frequencies (source first half) to destination second half
+            for (int i = 0; i < fftSize / 2; i++) {
+                float val = fftGen.fft_out.getAtIndex(ValueLayout.JAVA_FLOAT, i);
+                fftDataBuffer[baseIdx + fftSize / 2 + i] = Float.floatToFloat16(val);
+            }
+
+            // Copy negative frequencies (source second half) to destination first half
+            for (int i = 0; i < fftSize / 2; i++) {
+                float val = fftGen.fft_out.getAtIndex(ValueLayout.JAVA_FLOAT, fftSize / 2 + i);
+                fftDataBuffer[baseIdx + i] = Float.floatToFloat16(val);
+            }
 
             fftSizesBuffer[lineIdx] = fftSize;
 
