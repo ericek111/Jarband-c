@@ -252,14 +252,19 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         // Allocate CPU-side buffers (using short for half-float storage)
         fftDataBuffer = new short[MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE];
         fftSizesBuffer = new int[MAX_WATERFALL_HEIGHT];
-
+    }
+    
+    public void start() {
+    	if (glCanvas != null)
+    		return;
+    	
         // Create OpenGL canvas
         GLData glData = new GLData();
         glData.majorVersion = 4;
         glData.minorVersion = 3;
         glData.profile = GLData.Profile.CORE;
         glData.swapInterval = 0; // No vsync for maximum update rate
-
+        
         glCanvas = new AWTGLCanvas(glData) {
             @Override
             public void initGL() {
@@ -275,6 +280,9 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         };
 
         add(glCanvas, BorderLayout.CENTER);
+        glCanvas.addMouseWheelListener(this);
+        glCanvas.addMouseMotionListener(this);
+        glCanvas.addMouseListener(this);
     }
 
     private void initializeGL() {
@@ -676,12 +684,6 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     public void componentHidden(ComponentEvent e) {}
 
     // ========== Mouse Handling ==========
-
-    public void enableMouse() {
-        glCanvas.addMouseWheelListener(this);
-        glCanvas.addMouseMotionListener(this);
-        glCanvas.addMouseListener(this);
-    }
 
     @Override
     public void mouseDragged(MouseEvent e) {

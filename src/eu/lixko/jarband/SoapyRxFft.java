@@ -53,7 +53,6 @@ public class SoapyRxFft extends JFrame {
 		setTitle("Jarband SDR - FFT Waterfall");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         waterfall = new GLWaterfallPanel(1800, 960);
-        waterfall.enableMouse();
 
         // Initialize VFO manager and audio output
         vfoManager = new VFOManager(sampleRate, AUDIO_SAMPLE_RATE);
@@ -211,6 +210,7 @@ public class SoapyRxFft extends JFrame {
 		FFT fftGen = new FFT(MAX_FFT_SIZE);
 		SoapyRxFft frame = new SoapyRxFft(fftGen);
         frame.setVisible(true);
+        frame.waterfall.start();
 
         // Start SDR processing thread
     	Thread.ofVirtual().start(() -> {
