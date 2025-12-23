@@ -411,9 +411,9 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         float[][] frac = new float[paletteColors.length][3];
 
         for (int i = 0; i < paletteColors.length; i++) {
-            frac[i][0] = (paletteColors[i] & 0xFF) / 255.0f;
-            frac[i][1] = ((paletteColors[i] >> 8) & 0xFF) / 255.0f;
-            frac[i][2] = ((paletteColors[i] >> 16) & 0xFF) / 255.0f;
+            frac[i][0] = ((paletteColors[i] >> 16) & 0xFF) / 255.0f;  // R
+            frac[i][1] = ((paletteColors[i] >> 8) & 0xFF) / 255.0f;   // G
+            frac[i][2] = (paletteColors[i] & 0xFF) / 255.0f;          // B
         }
 
         for (int i = 0; i < PALETTE_SIZE; i++) {
