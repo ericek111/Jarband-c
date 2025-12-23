@@ -31,6 +31,7 @@ import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GL31;
 import org.lwjgl.opengl.GL43;
 
 import static org.lwjgl.opengl.GL12.GL_CLAMP_TO_EDGE;
@@ -65,7 +66,8 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private AWTGLCanvas glCanvas;
     private int shaderProgram;
     private int vao, vbo;
-    private int fftSsbo;
+    private int fftBuffer;       // Buffer for FFT data
+    private int fftTexture;      // Buffer texture view of fftBuffer (R16F)
     private int fftSizesSsbo;
     private int paletteTexture;
 
@@ -141,18 +143,15 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         """;
 
     // Fragment shader source - performs zoom, max-finding, and color mapping
-    // Uses half-floats (fp16) packed as uints to reduce memory bandwidth
-    // Optimized: processes 2 values per iteration, caps max iterations
+    // Uses buffer texture with R16F format for native FP16 hardware support
     private static final String FRAGMENT_SHADER = """
         #version 430 core
 
         in vec2 TexCoord;
         out vec4 FragColor;
 
-        // FFT data stored in SSBO as packed half-floats (2 per uint)
-        layout(std430, binding = 0) readonly buffer FftData {
-            uint fftDataPacked[];
-        };
+        // FFT data as buffer texture (R16F) - hardware FP16 to FP32 conversion
+        uniform samplerBuffer uFftData;
 
         // FFT sizes per line
         layout(std430, binding = 1) readonly buffer FftSizes {
@@ -204,50 +203,14 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             int baseIdx = lineIdx * uMaxFftSize;
             float maxVal = -1e30;
 
-            // Calculate iteration count and step for subsampling if range is too large
+            // Calculate step for subsampling if range is too large
             int range = searchEnd - searchStart;
-            int step = 1;
-            if (range > MAX_ITERATIONS) {
-                step = (range + MAX_ITERATIONS - 1) / MAX_ITERATIONS;
-            }
+            int step = (range > MAX_ITERATIONS) ? (range + MAX_ITERATIONS - 1) / MAX_ITERATIONS : 1;
 
-            // Align start to even boundary for packed access
-            int alignedStart = (searchStart + baseIdx) & ~1;  // Round down to even
-            int alignedEnd = searchEnd + baseIdx;
-
-            // Handle odd start: check first element if we rounded down past it
-            if (alignedStart < searchStart + baseIdx) {
-                alignedStart += 2;
-                // Check the first odd element we skipped
-                int idx = searchStart + baseIdx;
-                uint packedVal = fftDataPacked[idx >> 1];
-                vec2 halves = unpackHalf2x16(packedVal);
-                maxVal = halves.y;  // Odd index = high half
-            }
-
-            // Main loop: process 2 values per iteration (one packed uint)
-            for (int i = alignedStart; i < alignedEnd - 1; i += 2 * step) {
-                uint packedVal = fftDataPacked[i >> 1];
-                vec2 halves = unpackHalf2x16(packedVal);
-                maxVal = max(maxVal, max(halves.x, halves.y));
-            }
-
-            // Handle trailing odd element
-            if (((alignedEnd - 1) & 1) == 0 && alignedEnd > alignedStart) {
-                int lastIdx = alignedEnd - 1;
-                if (lastIdx >= searchStart + baseIdx && lastIdx < searchEnd + baseIdx) {
-                    uint packedVal = fftDataPacked[lastIdx >> 1];
-                    vec2 halves = unpackHalf2x16(packedVal);
-                    maxVal = max(maxVal, halves.x);
-                }
-            }
-
-            // Fallback for very small ranges (zoomed in)
-            if (range <= 1) {
-                int idx = searchStart + baseIdx;
-                uint packedVal = fftDataPacked[idx >> 1];
-                vec2 halves = unpackHalf2x16(packedVal);
-                maxVal = ((idx & 1) == 0) ? halves.x : halves.y;
+            // Main loop: texelFetch with R16F gives native FP16->FP32 conversion
+            for (int i = searchStart; i < searchEnd; i += step) {
+                float val = texelFetch(uFftData, baseIdx + i).r;
+                maxVal = max(maxVal, val);
             }
 
             // Normalize and lookup color
@@ -415,12 +378,16 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
         GL30.glBindVertexArray(0);
 
-        // Create FFT data SSBO (using half-floats: 2 bytes per sample, packed as uints)
-        fftSsbo = GL15.glGenBuffers();
-        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
-        GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER,
+        // Create FFT data buffer texture (R16F for native FP16 support)
+        fftBuffer = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, fftBuffer);
+        GL15.glBufferData(GL31.GL_TEXTURE_BUFFER,
             (long) MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
-        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, fftSsbo);
+
+        // Create texture view of the buffer with R16F format
+        fftTexture = GL11.glGenTextures();
+        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, fftTexture);
+        GL31.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL30.GL_R16F, fftBuffer);
 
         // Create FFT sizes SSBO
         fftSizesSsbo = GL15.glGenBuffers();
@@ -546,10 +513,15 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             GL20.glUniform1i(uWaterfallWidthLoc, w);
         }
 
-        // Bind palette texture
+        // Bind FFT buffer texture to unit 0
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, fftTexture);
+        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "uFftData"), 0);
+
+        // Bind palette texture to unit 1
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_1D, paletteTexture);
-        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "uPalette"), 0);
+        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "uPalette"), 1);
 
         // Draw fullscreen quad
         GL30.glBindVertexArray(vao);
@@ -567,7 +539,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             int fftSize = fftSizesBuffer[lineToUpload];
 
             if (fftSize > 0) {
-                // Upload just this line's FFT data (as shorts/half-floats)
+                // Upload just this line's FFT data (as shorts/half-floats) to buffer texture
                 long offset = (long) lineToUpload * MAX_FFT_SIZE * Short.BYTES;
                 ShortBuffer lineData = ByteBuffer.allocateDirect(fftSize * Short.BYTES)
                     .order(ByteOrder.nativeOrder())
@@ -579,8 +551,8 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 }
                 lineData.flip();
 
-                GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
-                GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, offset, lineData);
+                GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, fftBuffer);
+                GL15.glBufferSubData(GL31.GL_TEXTURE_BUFFER, offset, lineData);
 
                 // Upload this line's FFT size
                 IntBuffer sizeBuf = ByteBuffer.allocateDirect(Integer.BYTES)
@@ -983,7 +955,8 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 GL20.glDeleteProgram(shaderProgram);
                 GL30.glDeleteVertexArrays(vao);
                 GL15.glDeleteBuffers(vbo);
-                GL15.glDeleteBuffers(fftSsbo);
+                GL15.glDeleteBuffers(fftBuffer);
+                GL11.glDeleteTextures(fftTexture);
                 GL15.glDeleteBuffers(fftSizesSsbo);
                 GL11.glDeleteTextures(paletteTexture);
             });
