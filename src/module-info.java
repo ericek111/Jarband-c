@@ -6,6 +6,6 @@ open module Jarband {
 	// LWJGL for GPU-accelerated waterfall rendering
 	requires org.lwjgl;
 	requires org.lwjgl.opengl;
+	requires lwjgl3.awt;
 	// lwjgl3-awt for Swing/AWT integration
-	requires org.lwjgl.opengl.awt;
 }
