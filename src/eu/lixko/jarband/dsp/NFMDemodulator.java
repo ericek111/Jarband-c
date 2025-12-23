@@ -63,14 +63,14 @@ public class NFMDemodulator extends Demodulator {
     }
 
     @Override
-    protected int processWithPipeline(MemorySegment iqSamples, int numSamples, float[] output) {
+    protected int processWithPipeline(ComplexSampleBlock iqSamples, float[] output) {
         // Update squelch with current signal level before processing
         if (squelch != null && signalMeter != null) {
             squelch.setSignalLevel(signalMeter.getLevelDb());
             squelch.setThreshold(squelchLevel);
         }
 
-        int outputCount = super.processWithPipeline(iqSamples, numSamples, output);
+        int outputCount = super.processWithPipeline(iqSamples, output);
 
         // Update squelch status
         if (squelch != null) {
