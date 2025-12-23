@@ -1,0 +1,67 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+application {
+    mainClass = 'eu.lixko.jarband.SoapyRxFft'
+    mainModule = 'Jarband'
+}
+
+repositories {
+    mavenCentral()
+}
+
+// Platform detection for LWJGL natives
+def lwjglNatives = System.getProperty("os.name").toLowerCase().contains("mac") ?
+    (System.getProperty("os.arch").contains("aarch64") ? "natives-macos-arm64" : "natives-macos") :
+    System.getProperty("os.name").toLowerCase().contains("win") ? "natives-windows" : "natives-linux"
+
+def lwjglVersion = '3.3.4'
+
+dependencies {
+    // JSoapy - local jar
+    implementation files('lib/JSoapy.jar')
+
+    // LWJGL3 core and OpenGL
+    implementation "org.lwjgl:lwjgl:${lwjglVersion}"
+    implementation "org.lwjgl:lwjgl-opengl:${lwjglVersion}"
+    implementation "org.lwjgl:lwjgl-glfw:${lwjglVersion}"
+
+    // Native libraries
+    runtimeOnly "org.lwjgl:lwjgl:${lwjglVersion}:${lwjglNatives}"
+    runtimeOnly "org.lwjgl:lwjgl-opengl:${lwjglVersion}:${lwjglNatives}"
+    runtimeOnly "org.lwjgl:lwjgl-glfw:${lwjglVersion}:${lwjglNatives}"
+
+    // lwjgl3-awt for Swing integration
+    implementation 'org.lwjglx:lwjgl3-awt:0.2.3'
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src']
+        }
+        resources {
+            srcDirs = ['src']
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['--enable-preview', '--add-modules', 'jdk.incubator.vector']
+}
+
+tasks.withType(JavaExec).configureEach {
+    jvmArgs += ['--enable-preview', '--enable-native-access=ALL-UNNAMED', '--add-modules', 'jdk.incubator.vector']
+}
+
+run {
+    jvmArgs = ['--enable-preview', '--enable-native-access=ALL-UNNAMED', '--add-modules', 'jdk.incubator.vector']
+}

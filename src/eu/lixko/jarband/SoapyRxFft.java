@@ -25,8 +25,8 @@ import eu.lixko.jarband.dsp.ComplexSampleBlock;
 import eu.lixko.jarband.dsp.DemodulatorType;
 import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
+import eu.lixko.jarband.gui.GLWaterfallPanel;
 import eu.lixko.jarband.gui.SettingsPanel;
-import eu.lixko.jarband.gui.WaterfallPanel;
 import eu.lixko.jarband.swing.RangeSlider;
 import eu.lixko.jsoapy.soapy.Converters_h;
 import eu.lixko.jsoapy.soapy.Errors_h;
@@ -43,7 +43,7 @@ public class SoapyRxFft extends JFrame {
 	public final static int MAX_FFT_SIZE = 65536 * 2 * 2;// * 2 * 2; // * 2 * 2;
 	public final static int AUDIO_SAMPLE_RATE = 48000;
 
-	WaterfallPanel waterfall;
+	GLWaterfallPanel waterfall;
 	VFOManager vfoManager;
 	AudioOutput audioOutput;
 	double sampleRate = 10_000_000.0;
@@ -52,7 +52,7 @@ public class SoapyRxFft extends JFrame {
 	public SoapyRxFft(FFT fftGen) {
 		setTitle("Jarband SDR - FFT Waterfall");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        waterfall = new WaterfallPanel(1800, 960);
+        waterfall = new GLWaterfallPanel(1800, 960);
         waterfall.enableMouse();
 
         // Initialize VFO manager and audio output
@@ -193,7 +193,7 @@ public class SoapyRxFft extends JFrame {
         }
 	}
 	
-	public WaterfallPanel getWaterfall() {
+	public GLWaterfallPanel getWaterfall() {
 		return this.waterfall;
 	}
 
