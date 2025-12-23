@@ -93,6 +93,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private ReentrantReadWriteLock resizingLock = new ReentrantReadWriteLock();
     private AtomicBoolean needsUpload = new AtomicBoolean(false);
     private AtomicBoolean glInitialized = new AtomicBoolean(false);
+    private static final boolean RENDER_CONTINUOUSLY = false;
 
     // Waterfall parameters
     private float waterfallMin = 0.0f;
@@ -283,6 +284,53 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         glCanvas.addMouseWheelListener(this);
         glCanvas.addMouseMotionListener(this);
         glCanvas.addMouseListener(this);
+        
+        if (!RENDER_CONTINUOUSLY)
+        	return;
+        
+        Runnable renderLoop = new Runnable() {
+        	
+            long lastMs = System.currentTimeMillis();
+            long frames = 0;
+            
+			@Override
+            public void run() {
+				if (!glCanvas.isValid()) {
+                    GL.setCapabilities(null);
+                    return;
+                }
+				
+                frames++;
+                if (System.currentTimeMillis() - lastMs >= 1000) {
+                    System.out.println("fps: " + frames);
+                    frames = 0;
+                    lastMs = System.currentTimeMillis();
+                }
+				
+                glCanvas.render();
+
+				SwingUtilities.invokeLater(this);
+			}
+		};
+		SwingUtilities.invokeLater(renderLoop);
+    }
+    
+    private void doRender() {
+    	if (RENDER_CONTINUOUSLY)
+        	return;
+    	
+        Runnable renderLoop = new Runnable() {
+			@Override
+            public void run() {
+				if (!glCanvas.isValid()) {
+                    GL.setCapabilities(null);
+                    return;
+                }
+                glCanvas.render();
+			}
+		};
+		
+		SwingUtilities.invokeLater(renderLoop);
     }
 
     private void initializeGL() {
@@ -551,10 +599,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
             needsUpload.set(true);
 
-            // Request repaint
-            if (glCanvas != null) {
-                glCanvas.render();
-            }
+            this.doRender();
         } finally {
             resizingLock.readLock().unlock();
         }
@@ -570,9 +615,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 this.offsetFactor = -1.0 + this.zoomFactor;
             }
         }
-        if (glCanvas != null) {
-            glCanvas.render();
-        }
+        this.doRender();
     }
 
     public double getViewOffset() {
@@ -599,10 +642,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             this.zoomFactor = newZoom;
             this.setViewOffset(newViewOffset);
         }
-
-        if (glCanvas != null) {
-            glCanvas.render();
-        }
+        this.doRender();
     }
 
     public double getRawZoomLevel() {
@@ -617,16 +657,12 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     public void setMinValue(float minValue) {
         this.waterfallMin = Math.min(minValue, this.waterfallMax);
-        if (glCanvas != null) {
-            glCanvas.render();
-        }
+        this.doRender();
     }
 
     public void setMaxValue(float maxValue) {
         this.waterfallMax = Math.max(maxValue, this.waterfallMin);
-        if (glCanvas != null) {
-            glCanvas.render();
-        }
+        this.doRender();
     }
 
     public float getMinValue() {
@@ -647,7 +683,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                     GL11.glDeleteTextures(paletteTexture);
                     createPaletteTexture();
                 });
-                glCanvas.render();
+                this.doRender();
             });
         }
     }
@@ -668,10 +704,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         } finally {
             resizingLock.writeLock().unlock();
         }
-
-        if (glCanvas != null) {
-            glCanvas.render();
-        }
+        this.doRender();
     }
 
     @Override
@@ -715,7 +748,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                     dragVfo.setBandwidth(newBw);
                 }
             }
-            if (glCanvas != null) glCanvas.render();
+            this.doRender();
             return;
         }
 
@@ -768,7 +801,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             VFO newVfo = vfoManager.createVFO(freqOffset, defaultDemodType);
             if (newVfo != null) {
                 vfoManager.setSelectedVFO(newVfo);
-                if (glCanvas != null) glCanvas.render();
+                this.doRender();
             }
         }
 
@@ -778,7 +811,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 VFO vfo = vfoManager.findVFOAtFrequency(freqOffset);
                 if (vfo != null) {
                     vfoManager.setSelectedVFO(vfo);
-                    if (glCanvas != null) glCanvas.render();
+                    this.doRender();
                 }
             }
         }
@@ -789,7 +822,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 VFO vfo = vfoManager.findVFOAtFrequency(freqOffset);
                 if (vfo != null) {
                     vfoManager.removeVFO(vfo);
-                    if (glCanvas != null) glCanvas.render();
+                    this.doRender();
                 }
             }
         }
@@ -889,7 +922,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     public void setCenterFrequency(double frequency) {
         this.centerFrequency = frequency;
-        if (glCanvas != null) glCanvas.render();
+        this.doRender();
     }
 
     public double getCenterFrequency() {
