@@ -174,10 +174,10 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         // Each uint contains 2 half-floats: low 16 bits and high 16 bits
         float getHalfFloat(int baseIdx, int i) {
             int packedIdx = (baseIdx + i) / 2;
-            uint packed = fftDataPacked[packedIdx];
+            uint packedVal = fftDataPacked[packedIdx];
             // unpackHalf2x16 returns vec2(low, high)
-            vec2 unpacked = unpackHalf2x16(packed);
-            return ((baseIdx + i) & 1) == 0 ? unpacked.x : unpacked.y;
+            vec2 halves = unpackHalf2x16(packedVal);
+            return ((baseIdx + i) & 1) == 0 ? halves.x : halves.y;
         }
 
         void main() {
