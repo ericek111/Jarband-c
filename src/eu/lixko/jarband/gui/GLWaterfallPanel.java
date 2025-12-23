@@ -142,6 +142,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     // Fragment shader source - performs zoom, max-finding, and color mapping
     // Uses half-floats (fp16) packed as uints to reduce memory bandwidth
+    // Optimized: processes 2 values per iteration, caps max iterations
     private static final String FRAGMENT_SHADER = """
         #version 430 core
 
@@ -171,26 +172,12 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         uniform int uMaxFftSize;
         uniform int uWaterfallWidth;
 
-        // Unpack a half-float from the packed SSBO
-        // Each uint contains 2 half-floats: low 16 bits and high 16 bits
-        float getHalfFloat(int baseIdx, int i) {
-            int packedIdx = (baseIdx + i) / 2;
-            uint packedVal = fftDataPacked[packedIdx];
-            // unpackHalf2x16 returns vec2(low, high)
-            vec2 halves = unpackHalf2x16(packedVal);
-            return ((baseIdx + i) & 1) == 0 ? halves.x : halves.y;
-        }
+        // Maximum iterations to prevent GPU hang on extreme zoom-out
+        const int MAX_ITERATIONS = 512;
 
         void main() {
             // Calculate which FFT line this fragment corresponds to
-            // TexCoord.y = 0 at top, 1 at bottom
-            // Line 0 is the most recent (at top), older lines go down
-            int waterfallHeight = uNumLines;
-            int lineOffset = int(TexCoord.y * float(waterfallHeight));
-
-            // Calculate the actual line index in the circular buffer
-            // currentLine points to where the NEXT line will be written
-            // So the most recent line is at (currentLine - 1 + numLines) % numLines
+            int lineOffset = int(TexCoord.y * float(uNumLines));
             int lineIdx = (uCurrentLine - 1 - lineOffset + uNumLines * 2) % uNumLines;
 
             // Get the FFT size for this line
@@ -201,43 +188,72 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             }
 
             // Calculate the range of FFT bins to search for this pixel
-            // Same algorithm as the C++ doZoom function
             int drawDataSize = int(float(fftSize) * uZoomFactor);
             int drawDataStart = int((float(fftSize) / 2.0) * (uOffsetFactor + 1.0) - float(drawDataSize) / 2.0);
 
-            // Calculate step size (factor in C++ code)
-            float factor = float(drawDataSize) / float(uWaterfallWidth);
-
             // Calculate search range for this pixel
+            float factor = float(drawDataSize) / float(uWaterfallWidth);
             float id = float(drawDataStart) + TexCoord.x * float(drawDataSize);
             int searchStart = int(id);
-            int searchEnd = searchStart + int(factor);
+            int searchEnd = searchStart + max(1, int(factor));
 
             // Clamp to valid range
             searchStart = clamp(searchStart, 0, fftSize - 1);
             searchEnd = clamp(searchEnd, searchStart + 1, fftSize);
 
-            // Find the maximum value in the search range
-            float maxVal = -1e30;
             int baseIdx = lineIdx * uMaxFftSize;
+            float maxVal = -1e30;
 
-            for (int i = searchStart; i < searchEnd; i++) {
-                float val = getHalfFloat(baseIdx, i);
-                maxVal = max(maxVal, val);
+            // Calculate iteration count and step for subsampling if range is too large
+            int range = searchEnd - searchStart;
+            int step = 1;
+            if (range > MAX_ITERATIONS) {
+                step = (range + MAX_ITERATIONS - 1) / MAX_ITERATIONS;
             }
 
-            // If factor < 1 (zoomed in), we just sample a single point
-            if (searchEnd <= searchStart + 1) {
-                maxVal = getHalfFloat(baseIdx, searchStart);
+            // Align start to even boundary for packed access
+            int alignedStart = (searchStart + baseIdx) & ~1;  // Round down to even
+            int alignedEnd = searchEnd + baseIdx;
+
+            // Handle odd start: check first element if we rounded down past it
+            if (alignedStart < searchStart + baseIdx) {
+                alignedStart += 2;
+                // Check the first odd element we skipped
+                int idx = searchStart + baseIdx;
+                uint packedVal = fftDataPacked[idx >> 1];
+                vec2 halves = unpackHalf2x16(packedVal);
+                maxVal = halves.y;  // Odd index = high half
             }
 
-            // Normalize to [0, 1] based on waterfall min/max
+            // Main loop: process 2 values per iteration (one packed uint)
+            for (int i = alignedStart; i < alignedEnd - 1; i += 2 * step) {
+                uint packedVal = fftDataPacked[i >> 1];
+                vec2 halves = unpackHalf2x16(packedVal);
+                maxVal = max(maxVal, max(halves.x, halves.y));
+            }
+
+            // Handle trailing odd element
+            if (((alignedEnd - 1) & 1) == 0 && alignedEnd > alignedStart) {
+                int lastIdx = alignedEnd - 1;
+                if (lastIdx >= searchStart + baseIdx && lastIdx < searchEnd + baseIdx) {
+                    uint packedVal = fftDataPacked[lastIdx >> 1];
+                    vec2 halves = unpackHalf2x16(packedVal);
+                    maxVal = max(maxVal, halves.x);
+                }
+            }
+
+            // Fallback for very small ranges (zoomed in)
+            if (range <= 1) {
+                int idx = searchStart + baseIdx;
+                uint packedVal = fftDataPacked[idx >> 1];
+                vec2 halves = unpackHalf2x16(packedVal);
+                maxVal = ((idx & 1) == 0) ? halves.x : halves.y;
+            }
+
+            // Normalize and lookup color
             float dataRange = uWaterfallMax - uWaterfallMin;
             float normalized = clamp((maxVal - uWaterfallMin) / dataRange, 0.0, 1.0);
-
-            // Look up color from palette texture
-            vec4 color = texture(uPalette, normalized);
-            FragColor = vec4(color.rgb, 1.0);
+            FragColor = vec4(texture(uPalette, normalized).rgb, 1.0);
         }
         """;
 
