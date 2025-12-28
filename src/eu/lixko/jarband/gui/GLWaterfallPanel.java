@@ -1,7 +1,6 @@
 package eu.lixko.jarband.gui;
 
 import java.awt.BorderLayout;
-import java.awt.Color;
 import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.event.ComponentEvent;
@@ -11,7 +10,6 @@ import java.awt.event.MouseListener;
 import java.awt.event.MouseMotionListener;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.MouseWheelListener;
-import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -26,12 +24,10 @@ import javax.swing.SwingUtilities;
 
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
-import org.lwjgl.opengl.GL31;
 import org.lwjgl.opengl.GL43;
 
 import static org.lwjgl.opengl.GL12.GL_CLAMP_TO_EDGE;
@@ -53,7 +49,6 @@ import eu.lixko.jarband.dsp.VFOManager;
 public class GLWaterfallPanel extends JPanel implements ComponentListener, MouseMotionListener, MouseListener, MouseWheelListener {
 
     // Maximum FFT size we support (262144 samples)
-    // Memory usage = MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * 2 bytes (half-float)
     private static final int MAX_FFT_SIZE = 262144;
 
     // Maximum number of waterfall lines (matches typical screen heights)
@@ -62,13 +57,22 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     // Palette resolution
     private static final int PALETTE_SIZE = 1024;
 
+    // Mipmap levels: store progressively downsampled max-reduced versions
+    // Level 0 = full resolution, Level N = 1/2^N resolution
+    // This dramatically reduces GPU memory reads by selecting appropriate level based on zoom
+    private static final int NUM_MIP_LEVELS = 9; // 262144 -> 512 bins at lowest level
+    private static final int MIN_MIP_SIZE = MAX_FFT_SIZE >> (NUM_MIP_LEVELS - 1); // 512
+
+    // Total storage per line including all mip levels: sum of 2^0 + 2^1 + ... = 2 * MAX_FFT_SIZE
+    private static final int TOTAL_LINE_SIZE = MAX_FFT_SIZE * 2;
+
     // OpenGL resources
     private AWTGLCanvas glCanvas;
     private int shaderProgram;
     private int vao, vbo;
-    private int fftBuffer;       // Buffer for FFT data
-    private int fftTexture;      // Buffer texture view of fftBuffer (R16F)
-    private int fftSizesSsbo;
+    private int fftSsbo;         // SSBO for FFT data with mipmaps (packed half-floats)
+    private int fftSizesSsbo;    // SSBO for FFT sizes per line
+    private int mipOffsetsSsbo;  // SSBO for mipmap level offsets
     private int paletteTexture;
 
     // Uniform locations
@@ -78,13 +82,15 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private int uOffsetFactorLoc;
     private int uCurrentLineLoc;
     private int uNumLinesLoc;
-    private int uMaxFftSizeLoc;
+    private int uTotalLineSizeLoc;
     private int uWaterfallWidthLoc;
+    private int uNumMipLevelsLoc;
 
     // FFT data storage (CPU side for upload) - using half-floats (fp16) for memory efficiency
-    // Stored as shorts, packed into uints on GPU (2 half-floats per uint)
+    // Each line contains full FFT + all mipmap levels, stored as shorts (packed to uints on GPU)
     private short[] fftDataBuffer;
     private int[] fftSizesBuffer;
+    private int[] mipOffsetsBuffer; // Precomputed offsets for each mip level within a line
     private int currentLine = 0;
     private int numLines = 0;
     private int waterfallHeight = 800;
@@ -143,19 +149,26 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         """;
 
     // Fragment shader source - performs zoom, max-finding, and color mapping
-    // Uses buffer texture with R16F format for native FP16 hardware support
+    // Uses SSBO with pre-computed mipmap levels for fast max-finding
     private static final String FRAGMENT_SHADER = """
         #version 430 core
 
         in vec2 TexCoord;
         out vec4 FragColor;
 
-        // FFT data as buffer texture (R16F) - hardware FP16 to FP32 conversion
-        uniform samplerBuffer uFftData;
+        // FFT data with mipmaps - packed half-floats (2 per uint)
+        layout(std430, binding = 0) readonly buffer FftData {
+            uint fftData[];
+        };
 
         // FFT sizes per line
         layout(std430, binding = 1) readonly buffer FftSizes {
             int fftSizes[];
+        };
+
+        // Mipmap level offsets within each line's data
+        layout(std430, binding = 2) readonly buffer MipOffsets {
+            int mipOffsets[];
         };
 
         // Palette texture
@@ -168,11 +181,15 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         uniform float uOffsetFactor;
         uniform int uCurrentLine;
         uniform int uNumLines;
-        uniform int uMaxFftSize;
+        uniform int uTotalLineSize;
         uniform int uWaterfallWidth;
+        uniform int uNumMipLevels;
 
-        // Maximum iterations to prevent GPU hang on extreme zoom-out
-        const int MAX_ITERATIONS = 512;
+        // Unpack a half-float from a uint (index 0 = lower 16 bits, index 1 = upper 16 bits)
+        float unpackHalf(uint packedVal, int idx) {
+            uint bits = (idx == 0) ? (packedVal & 0xFFFFu) : (packedVal >> 16);
+            return unpackHalf2x16(bits | (bits << 16)).x;
+        }
 
         void main() {
             // Calculate which FFT line this fragment corresponds to
@@ -186,30 +203,46 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 return;
             }
 
-            // Calculate the range of FFT bins to search for this pixel
+            // Calculate the range of FFT bins to search for this pixel (in full resolution)
             int drawDataSize = int(float(fftSize) * uZoomFactor);
             int drawDataStart = int((float(fftSize) / 2.0) * (uOffsetFactor + 1.0) - float(drawDataSize) / 2.0);
 
-            // Calculate search range for this pixel
-            float factor = float(drawDataSize) / float(uWaterfallWidth);
-            float id = float(drawDataStart) + TexCoord.x * float(drawDataSize);
-            int searchStart = int(id);
-            int searchEnd = searchStart + max(1, int(factor));
+            // Calculate how many full-resolution bins map to this pixel
+            float binsPerPixel = float(drawDataSize) / float(uWaterfallWidth);
 
-            // Clamp to valid range
-            searchStart = clamp(searchStart, 0, fftSize - 1);
-            searchEnd = clamp(searchEnd, searchStart + 1, fftSize);
+            // Select appropriate mip level: we want binsPerPixel / 2^mipLevel <= 4
+            // mipLevel = max(0, floor(log2(binsPerPixel / 4)))
+            int mipLevel = 0;
+            if (binsPerPixel > 4.0) {
+                mipLevel = int(log2(binsPerPixel / 4.0));
+            }
+            mipLevel = clamp(mipLevel, 0, uNumMipLevels - 1);
 
-            int baseIdx = lineIdx * uMaxFftSize;
+            // Calculate the scaling factor for this mip level
+            int mipScale = 1 << mipLevel;
+            int mipFftSize = fftSize >> mipLevel;
+
+            // Map pixel position to mip-level bin range
+            float mipFactor = float(drawDataSize >> mipLevel) / float(uWaterfallWidth);
+            float mipId = float(drawDataStart >> mipLevel) + TexCoord.x * float(drawDataSize >> mipLevel);
+            int searchStart = int(mipId);
+            int searchEnd = searchStart + max(1, int(ceil(mipFactor)));
+
+            // Clamp to valid range for this mip level
+            searchStart = clamp(searchStart, 0, mipFftSize - 1);
+            searchEnd = clamp(searchEnd, searchStart + 1, mipFftSize);
+
+            // Calculate base index: line offset + mip level offset
+            int lineBase = lineIdx * (uTotalLineSize / 2); // /2 because we pack 2 shorts per uint
+            int mipOffset = mipOffsets[mipLevel] / 2; // /2 for same reason
+            int baseIdx = lineBase + mipOffset;
+
             float maxVal = -1e30;
 
-            // Calculate step for subsampling if range is too large
-            int range = searchEnd - searchStart;
-            int step = (range > MAX_ITERATIONS) ? (range + MAX_ITERATIONS - 1) / MAX_ITERATIONS : 1;
-
-            // Main loop: texelFetch with R16F gives native FP16->FP32 conversion
-            for (int i = searchStart; i < searchEnd; i += step) {
-                float val = texelFetch(uFftData, baseIdx + i).r;
+            // Read from the mip level (now at most ~4-8 iterations per pixel)
+            for (int i = searchStart; i < searchEnd; i++) {
+                int idx = baseIdx + (i >> 1);
+                float val = unpackHalf(fftData[idx], i & 1);
                 maxVal = max(maxVal, val);
             }
 
@@ -230,8 +263,18 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         addComponentListener(this);
 
         // Allocate CPU-side buffers (using short for half-float storage)
-        fftDataBuffer = new short[MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE];
+        // TOTAL_LINE_SIZE includes all mip levels (2x original size)
+        fftDataBuffer = new short[MAX_WATERFALL_HEIGHT * TOTAL_LINE_SIZE];
         fftSizesBuffer = new int[MAX_WATERFALL_HEIGHT];
+
+        // Precompute mip level offsets within a line's data
+        // Layout: [level0: size N] [level1: size N/2] [level2: size N/4] ...
+        mipOffsetsBuffer = new int[NUM_MIP_LEVELS];
+        int offset = 0;
+        for (int level = 0; level < NUM_MIP_LEVELS; level++) {
+            mipOffsetsBuffer[level] = offset;
+            offset += MAX_FFT_SIZE >> level;
+        }
     }
     
     public void start() {
@@ -340,8 +383,9 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         uOffsetFactorLoc = GL20.glGetUniformLocation(shaderProgram, "uOffsetFactor");
         uCurrentLineLoc = GL20.glGetUniformLocation(shaderProgram, "uCurrentLine");
         uNumLinesLoc = GL20.glGetUniformLocation(shaderProgram, "uNumLines");
-        uMaxFftSizeLoc = GL20.glGetUniformLocation(shaderProgram, "uMaxFftSize");
+        uTotalLineSizeLoc = GL20.glGetUniformLocation(shaderProgram, "uTotalLineSize");
         uWaterfallWidthLoc = GL20.glGetUniformLocation(shaderProgram, "uWaterfallWidth");
+        uNumMipLevelsLoc = GL20.glGetUniformLocation(shaderProgram, "uNumMipLevels");
 
         // Create fullscreen quad VAO/VBO
         float[] quadVertices = {
@@ -378,16 +422,12 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
         GL30.glBindVertexArray(0);
 
-        // Create FFT data buffer texture (R16F for native FP16 support)
-        fftBuffer = GL15.glGenBuffers();
-        GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, fftBuffer);
-        GL15.glBufferData(GL31.GL_TEXTURE_BUFFER,
-            (long) MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
-
-        // Create texture view of the buffer with R16F format
-        fftTexture = GL11.glGenTextures();
-        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, fftTexture);
-        GL31.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL30.GL_R16F, fftBuffer);
+        // Create FFT data SSBO (includes all mipmap levels, packed as shorts -> uints on GPU)
+        fftSsbo = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
+        GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER,
+            (long) MAX_WATERFALL_HEIGHT * TOTAL_LINE_SIZE * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
+        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, fftSsbo);
 
         // Create FFT sizes SSBO
         fftSizesSsbo = GL15.glGenBuffers();
@@ -395,6 +435,19 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER,
             (long) MAX_WATERFALL_HEIGHT * Integer.BYTES, GL15.GL_DYNAMIC_DRAW);
         GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, fftSizesSsbo);
+
+        // Create mip offsets SSBO (static data)
+        mipOffsetsSsbo = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, mipOffsetsSsbo);
+        IntBuffer mipOffsetsBuf = ByteBuffer.allocateDirect(NUM_MIP_LEVELS * Integer.BYTES)
+            .order(ByteOrder.nativeOrder())
+            .asIntBuffer();
+        for (int i = 0; i < NUM_MIP_LEVELS; i++) {
+            mipOffsetsBuf.put(mipOffsetsBuffer[i]);
+        }
+        mipOffsetsBuf.flip();
+        GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER, mipOffsetsBuf, GL15.GL_STATIC_DRAW);
+        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, mipOffsetsSsbo);
 
         // Create palette texture
         createPaletteTexture();
@@ -509,19 +562,15 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             GL20.glUniform1f(uOffsetFactorLoc, (float) offsetFactor);
             GL20.glUniform1i(uCurrentLineLoc, currentLine);
             GL20.glUniform1i(uNumLinesLoc, numLines);
-            GL20.glUniform1i(uMaxFftSizeLoc, MAX_FFT_SIZE);
+            GL20.glUniform1i(uTotalLineSizeLoc, TOTAL_LINE_SIZE);
             GL20.glUniform1i(uWaterfallWidthLoc, w);
+            GL20.glUniform1i(uNumMipLevelsLoc, NUM_MIP_LEVELS);
         }
 
-        // Bind FFT buffer texture to unit 0
+        // Bind palette texture to unit 0
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
-        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, fftTexture);
-        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "uFftData"), 0);
-
-        // Bind palette texture to unit 1
-        GL13.glActiveTexture(GL13.GL_TEXTURE1);
         GL11.glBindTexture(GL11.GL_TEXTURE_1D, paletteTexture);
-        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "uPalette"), 1);
+        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "uPalette"), 0);
 
         // Draw fullscreen quad
         GL30.glBindVertexArray(vao);
@@ -534,25 +583,33 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private void uploadFftData() {
         resizingLock.readLock().lock();
         try {
-            // Upload the FFT line that was just added
+            // Upload the FFT line that was just added (including all mip levels)
             int lineToUpload = (currentLine - 1 + numLines) % numLines;
             int fftSize = fftSizesBuffer[lineToUpload];
 
             if (fftSize > 0) {
-                // Upload just this line's FFT data (as shorts/half-floats) to buffer texture
-                long offset = (long) lineToUpload * MAX_FFT_SIZE * Short.BYTES;
-                ShortBuffer lineData = ByteBuffer.allocateDirect(fftSize * Short.BYTES)
+                // Calculate total data size for this line (all mip levels)
+                int totalDataSize = 0;
+                for (int level = 0; level < NUM_MIP_LEVELS; level++) {
+                    int mipSize = fftSize >> level;
+                    if (mipSize < 1) break;
+                    totalDataSize += mipSize;
+                }
+
+                // Upload this line's FFT data + all mip levels to SSBO
+                long offset = (long) lineToUpload * TOTAL_LINE_SIZE * Short.BYTES;
+                ShortBuffer lineData = ByteBuffer.allocateDirect(totalDataSize * Short.BYTES)
                     .order(ByteOrder.nativeOrder())
                     .asShortBuffer();
 
-                int baseIdx = lineToUpload * MAX_FFT_SIZE;
-                for (int i = 0; i < fftSize; i++) {
+                int baseIdx = lineToUpload * TOTAL_LINE_SIZE;
+                for (int i = 0; i < totalDataSize; i++) {
                     lineData.put(fftDataBuffer[baseIdx + i]);
                 }
                 lineData.flip();
 
-                GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, fftBuffer);
-                GL15.glBufferSubData(GL31.GL_TEXTURE_BUFFER, offset, lineData);
+                GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
+                GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, offset, lineData);
 
                 // Upload this line's FFT size
                 IntBuffer sizeBuf = ByteBuffer.allocateDirect(Integer.BYTES)
@@ -571,14 +628,14 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     /**
      * Add a new FFT line to the waterfall.
-     * FFT data is rearranged (DC in center), converted to half-float, and stored for GPU upload.
+     * FFT data is rearranged (DC in center), converted to half-float, and mipmap levels are generated.
      */
     public void addLine(FFT fftGen) {
         resizingLock.readLock().lock();
         try {
             final int fftSize = (int) fftGen.getSize();
             int lineIdx = currentLine % numLines;
-            int baseIdx = lineIdx * MAX_FFT_SIZE;
+            int baseIdx = lineIdx * TOTAL_LINE_SIZE;
 
             // Copy FFT data with DC-center rearrangement and convert to half-float
             // Source: [0..fftSize/2) = positive frequencies, [fftSize/2..fftSize) = negative frequencies
@@ -594,6 +651,33 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             for (int i = 0; i < fftSize / 2; i++) {
                 float val = fftGen.fft_out.getAtIndex(ValueLayout.JAVA_FLOAT, fftSize / 2 + i);
                 fftDataBuffer[baseIdx + i] = Float.floatToFloat16(val);
+            }
+
+            // Generate mipmap levels: each level is max of 2 adjacent values from previous level
+            int prevLevelOffset = 0;
+            int prevLevelSize = fftSize;
+
+            for (int level = 1; level < NUM_MIP_LEVELS; level++) {
+                int mipSize = prevLevelSize >> 1;
+                if (mipSize < 1) break;
+
+                int mipOffset = mipOffsetsBuffer[level];
+
+                for (int i = 0; i < mipSize; i++) {
+                    // Get two adjacent values from previous level
+                    short h1 = fftDataBuffer[baseIdx + prevLevelOffset + i * 2];
+                    short h2 = fftDataBuffer[baseIdx + prevLevelOffset + i * 2 + 1];
+
+                    // Convert to float, take max, convert back to half
+                    float v1 = Float.float16ToFloat(h1);
+                    float v2 = Float.float16ToFloat(h2);
+                    float maxV = Math.max(v1, v2);
+
+                    fftDataBuffer[baseIdx + mipOffset + i] = Float.floatToFloat16(maxV);
+                }
+
+                prevLevelOffset = mipOffset;
+                prevLevelSize = mipSize;
             }
 
             fftSizesBuffer[lineIdx] = fftSize;
@@ -955,9 +1039,9 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 GL20.glDeleteProgram(shaderProgram);
                 GL30.glDeleteVertexArrays(vao);
                 GL15.glDeleteBuffers(vbo);
-                GL15.glDeleteBuffers(fftBuffer);
-                GL11.glDeleteTextures(fftTexture);
+                GL15.glDeleteBuffers(fftSsbo);
                 GL15.glDeleteBuffers(fftSizesSsbo);
+                GL15.glDeleteBuffers(mipOffsetsSsbo);
                 GL11.glDeleteTextures(paletteTexture);
             });
         }
