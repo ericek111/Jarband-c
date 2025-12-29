@@ -68,17 +68,18 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private static final int GPU_MIP_LINE_SIZE = (MAX_FFT_SIZE >> GPU_MIP_LEVEL_START) * 2 - (MAX_FFT_SIZE >> (GPU_MIP_LEVEL_START + NUM_GPU_MIP_LEVELS - 1));
 
     // Streaming threshold: when binsPerPixel <= this, we stream from RAM
-    // Only stream at extreme zoom (essentially 1:1 pixel mapping or closer)
-    // At level 3 mipmap (32k bins), on a 1920px screen that's ~17 mip-bins per pixel at full view
-    // Level 3 works well down to about 4 bins/pixel (each mip bin = 8 original bins)
-    // Below that we need higher resolution from RAM
-    private static final float STREAMING_THRESHOLD = 4.0f;
+    // GPU mipmap level 3 has 8x reduction (each mip bin = 8 original bins)
+    // For good quality, we want ~4 mip bins per pixel minimum
+    // So level 3 is appropriate when binsPerPixel >= 8 * 4 = 32
+    // Below that, we need finer resolution from RAM (levels 0-2)
+    private static final float STREAMING_THRESHOLD = 32.0f;
 
     // Streaming buffer overlap factor (10% on each side)
     private static final float STREAMING_OVERLAP = 0.1f;
 
-    // Maximum streaming buffer width (in bins) - sized for typical zoomed view
-    private static final int MAX_STREAMING_WIDTH = 32768;  // ~32k bins max
+    // Maximum streaming buffer width (in bins) - sized for streaming threshold
+    // At 32 bins/pixel with 2560px width + 10% overlap = ~90k bins needed
+    private static final int MAX_STREAMING_WIDTH = 131072;  // 128k bins max
 
     // OpenGL resources
     private AWTGLCanvas glCanvas;
@@ -269,8 +270,8 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
             float maxVal = -1e30;
 
-            if (uStreamingMode == 1 && binsPerPixel <= 8.0) {
-                // STREAMING MODE: use high-resolution data from RAM
+            if (uStreamingMode == 1) {
+                // STREAMING MODE: use high-resolution data from RAM (levels 0-2 equivalent)
                 // Map pixel position to bin position
                 float binId = float(drawDataStart) + TexCoord.x * float(drawDataSize);
                 int searchStart = int(binId);
