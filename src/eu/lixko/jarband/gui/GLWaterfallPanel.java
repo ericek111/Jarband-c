@@ -57,22 +57,34 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     // Palette resolution
     private static final int PALETTE_SIZE = 1024;
 
-    // Mipmap levels: store progressively downsampled max-reduced versions
-    // Level 0 = full resolution, Level N = 1/2^N resolution
-    // This dramatically reduces GPU memory reads by selecting appropriate level based on zoom
-    private static final int NUM_MIP_LEVELS = 9; // 262144 -> 512 bins at lowest level
-    private static final int MIN_MIP_SIZE = MAX_FFT_SIZE >> (NUM_MIP_LEVELS - 1); // 512
+    // Mipmap levels stored on GPU: we only store coarser levels (3+) on GPU
+    // Levels 0-2 are streamed from RAM when zoomed in
+    // Level 3 = 1/8 resolution (32768 bins), Level 8 = 1/256 resolution (1024 bins)
+    private static final int GPU_MIP_LEVEL_START = 3;  // First mipmap level stored on GPU
+    private static final int NUM_GPU_MIP_LEVELS = 6;   // Levels 3-8 on GPU
 
-    // Total storage per line including all mip levels: sum of 2^0 + 2^1 + ... = 2 * MAX_FFT_SIZE
-    private static final int TOTAL_LINE_SIZE = MAX_FFT_SIZE * 2;
+    // GPU mipmap storage size per line: sum of sizes for levels 3-8
+    // = 32768 + 16384 + 8192 + 4096 + 2048 + 1024 = 65512
+    private static final int GPU_MIP_LINE_SIZE = (MAX_FFT_SIZE >> GPU_MIP_LEVEL_START) * 2 - (MAX_FFT_SIZE >> (GPU_MIP_LEVEL_START + NUM_GPU_MIP_LEVELS - 1));
+
+    // Streaming threshold: when binsPerPixel <= this, we stream from RAM
+    // At 8 bins per pixel on a 1920px screen, we see ~15k bins = ~32MB per screen
+    private static final float STREAMING_THRESHOLD = 8.0f;
+
+    // Streaming buffer overlap factor (10% on each side)
+    private static final float STREAMING_OVERLAP = 0.1f;
+
+    // Maximum streaming buffer width (in bins) - sized for worst case of max width * threshold * overlap
+    private static final int MAX_STREAMING_WIDTH = 4096 * 16;  // ~65k bins
 
     // OpenGL resources
     private AWTGLCanvas glCanvas;
     private int shaderProgram;
     private int vao, vbo;
-    private int fftSsbo;         // SSBO for FFT data with mipmaps (packed half-floats)
+    private int fftMipSsbo;      // SSBO for GPU mipmap levels (3+) only
     private int fftSizesSsbo;    // SSBO for FFT sizes per line
-    private int mipOffsetsSsbo;  // SSBO for mipmap level offsets
+    private int gpuMipOffsetsSsbo;  // SSBO for GPU mipmap level offsets
+    private int streamingSsbo;   // SSBO for streaming high-res data when zoomed in
     private int paletteTexture;
 
     // Uniform locations
@@ -82,19 +94,32 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private int uOffsetFactorLoc;
     private int uCurrentLineLoc;
     private int uNumLinesLoc;
-    private int uTotalLineSizeLoc;
+    private int uGpuMipLineSizeLoc;
     private int uWaterfallWidthLoc;
-    private int uNumMipLevelsLoc;
+    private int uNumGpuMipLevelsLoc;
+    private int uGpuMipLevelStartLoc;
+    // Streaming mode uniforms
+    private int uStreamingModeLoc;
+    private int uStreamingStartBinLoc;
+    private int uStreamingWidthLoc;
 
-    // FFT data storage (CPU side for upload) - using half-floats (fp16) for memory efficiency
-    // Each line contains full FFT + all mipmap levels, stored as shorts (packed to uints on GPU)
-    private short[] fftDataBuffer;
+    // FFT data storage (CPU side)
+    // RAM buffer: stores full resolution (level 0) FFT data for all lines
+    private short[] ramFftBuffer;
+    // GPU mipmap buffer: stores only levels 3-8 for upload to GPU
+    private short[] gpuMipBuffer;
     private int[] fftSizesBuffer;
-    private int[] mipOffsetsBuffer; // Precomputed offsets for each mip level within a line
+    private int[] gpuMipOffsetsBuffer; // Precomputed offsets for GPU mip levels within a line
     private int currentLine = 0;
     private int numLines = 0;
     private int waterfallHeight = 800;
     private int waterfallWidth = 1800;
+
+    // Streaming state
+    private int streamingStartBin = 0;
+    private int streamingWidth = 0;
+    private boolean streamingMode = false;
+    private AtomicBoolean needsStreamingUpload = new AtomicBoolean(false);
 
     // Synchronization
     private Object syncObj = new Object();
@@ -150,15 +175,16 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     // Fragment shader source - performs zoom, max-finding, and color mapping
     // Uses SSBO with pre-computed mipmap levels for fast max-finding
+    // Supports two modes: mipmap mode (for zoomed out) and streaming mode (for zoomed in)
     private static final String FRAGMENT_SHADER = """
         #version 430 core
 
         in vec2 TexCoord;
         out vec4 FragColor;
 
-        // FFT data with mipmaps - packed half-floats (2 per uint)
-        layout(std430, binding = 0) readonly buffer FftData {
-            uint fftData[];
+        // GPU mipmap data (levels 3+) - packed half-floats (2 per uint)
+        layout(std430, binding = 0) readonly buffer GpuMipData {
+            uint gpuMipData[];
         };
 
         // FFT sizes per line
@@ -166,9 +192,14 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             int fftSizes[];
         };
 
-        // Mipmap level offsets within each line's data
-        layout(std430, binding = 2) readonly buffer MipOffsets {
-            int mipOffsets[];
+        // GPU mipmap level offsets within each line's data
+        layout(std430, binding = 2) readonly buffer GpuMipOffsets {
+            int gpuMipOffsets[];
+        };
+
+        // Streaming buffer for high-res data when zoomed in - packed half-floats
+        layout(std430, binding = 3) readonly buffer StreamingData {
+            uint streamingData[];
         };
 
         // Palette texture
@@ -181,9 +212,15 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         uniform float uOffsetFactor;
         uniform int uCurrentLine;
         uniform int uNumLines;
-        uniform int uTotalLineSize;
+        uniform int uGpuMipLineSize;
         uniform int uWaterfallWidth;
-        uniform int uNumMipLevels;
+        uniform int uNumGpuMipLevels;
+        uniform int uGpuMipLevelStart;  // First mip level stored on GPU (e.g., 3)
+
+        // Streaming mode uniforms
+        uniform int uStreamingMode;     // 0 = use GPU mipmaps, 1 = use streaming buffer
+        uniform int uStreamingStartBin; // Start bin of streaming window (in full resolution)
+        uniform int uStreamingWidth;    // Width of streaming window (in bins)
 
         // Unpack a half-float from a uint (index 0 = lower 16 bits, index 1 = upper 16 bits)
         float unpackHalf(uint packedVal, int idx) {
@@ -210,40 +247,73 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             // Calculate how many full-resolution bins map to this pixel
             float binsPerPixel = float(drawDataSize) / float(uWaterfallWidth);
 
-            // Select appropriate mip level: we want binsPerPixel / 2^mipLevel <= 4
-            // mipLevel = max(0, floor(log2(binsPerPixel / 4)))
-            int mipLevel = 0;
-            if (binsPerPixel > 4.0) {
-                mipLevel = int(log2(binsPerPixel / 4.0));
-            }
-            mipLevel = clamp(mipLevel, 0, uNumMipLevels - 1);
-
-            // Calculate the scaling factor for this mip level
-            int mipScale = 1 << mipLevel;
-            int mipFftSize = fftSize >> mipLevel;
-
-            // Map pixel position to mip-level bin range
-            float mipFactor = float(drawDataSize >> mipLevel) / float(uWaterfallWidth);
-            float mipId = float(drawDataStart >> mipLevel) + TexCoord.x * float(drawDataSize >> mipLevel);
-            int searchStart = int(mipId);
-            int searchEnd = searchStart + max(1, int(ceil(mipFactor)));
-
-            // Clamp to valid range for this mip level
-            searchStart = clamp(searchStart, 0, mipFftSize - 1);
-            searchEnd = clamp(searchEnd, searchStart + 1, mipFftSize);
-
-            // Calculate base index: line offset + mip level offset
-            int lineBase = lineIdx * (uTotalLineSize / 2); // /2 because we pack 2 shorts per uint
-            int mipOffset = mipOffsets[mipLevel] / 2; // /2 for same reason
-            int baseIdx = lineBase + mipOffset;
-
             float maxVal = -1e30;
 
-            // Read from the mip level (now at most ~4-8 iterations per pixel)
-            for (int i = searchStart; i < searchEnd; i++) {
-                int idx = baseIdx + (i >> 1);
-                float val = unpackHalf(fftData[idx], i & 1);
-                maxVal = max(maxVal, val);
+            if (uStreamingMode == 1 && binsPerPixel <= 8.0) {
+                // STREAMING MODE: use high-resolution data from RAM
+                // Map pixel position to bin position
+                float binId = float(drawDataStart) + TexCoord.x * float(drawDataSize);
+                int searchStart = int(binId);
+                int searchEnd = searchStart + max(1, int(ceil(binsPerPixel)));
+
+                // Clamp to valid range
+                searchStart = clamp(searchStart, 0, fftSize - 1);
+                searchEnd = clamp(searchEnd, searchStart + 1, fftSize);
+
+                // Map to streaming buffer coordinates
+                int streamingLineBase = lineIdx * uStreamingWidth / 2;
+
+                for (int i = searchStart; i < searchEnd; i++) {
+                    // Convert global bin to streaming buffer bin
+                    int streamBin = i - uStreamingStartBin;
+                    if (streamBin < 0 || streamBin >= uStreamingWidth) continue;
+
+                    int idx = streamingLineBase + (streamBin >> 1);
+                    float val = unpackHalf(streamingData[idx], streamBin & 1);
+                    maxVal = max(maxVal, val);
+                }
+            } else {
+                // MIPMAP MODE: use GPU mipmap data (levels 3+)
+                // Select appropriate mip level: we want binsPerPixel / 2^mipLevel <= 4
+                // mipLevel = max(0, floor(log2(binsPerPixel / 4)))
+                int mipLevel = uGpuMipLevelStart;
+                if (binsPerPixel > 4.0) {
+                    mipLevel = max(uGpuMipLevelStart, int(log2(binsPerPixel / 4.0)));
+                }
+                int maxMipLevel = uGpuMipLevelStart + uNumGpuMipLevels - 1;
+                mipLevel = clamp(mipLevel, uGpuMipLevelStart, maxMipLevel);
+
+                // Calculate the scaling factor for this mip level
+                int mipFftSize = fftSize >> mipLevel;
+
+                // Map pixel position to mip-level bin range
+                float mipFactor = float(drawDataSize >> mipLevel) / float(uWaterfallWidth);
+                float mipId = float(drawDataStart >> mipLevel) + TexCoord.x * float(drawDataSize >> mipLevel);
+                int searchStart = int(mipId);
+                int searchEnd = searchStart + max(1, int(ceil(mipFactor)));
+
+                // Clamp to valid range for this mip level
+                searchStart = clamp(searchStart, 0, mipFftSize - 1);
+                searchEnd = clamp(searchEnd, searchStart + 1, mipFftSize);
+
+                // Calculate base index: line offset + mip level offset
+                int gpuMipIdx = mipLevel - uGpuMipLevelStart;
+                int lineBase = lineIdx * (uGpuMipLineSize / 2); // /2 because we pack 2 shorts per uint
+                int mipOffset = gpuMipOffsets[gpuMipIdx] / 2; // /2 for same reason
+                int baseIdx = lineBase + mipOffset;
+
+                // Read from the mip level (now at most ~4-8 iterations per pixel)
+                for (int i = searchStart; i < searchEnd; i++) {
+                    int idx = baseIdx + (i >> 1);
+                    float val = unpackHalf(gpuMipData[idx], i & 1);
+                    maxVal = max(maxVal, val);
+                }
+            }
+
+            // Handle case where no valid data was found
+            if (maxVal < -1e20) {
+                FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
             }
 
             // Normalize and lookup color
@@ -262,18 +332,20 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         setPreferredSize(new Dimension(width, height));
         addComponentListener(this);
 
-        // Allocate CPU-side buffers (using short for half-float storage)
-        // TOTAL_LINE_SIZE includes all mip levels (2x original size)
-        fftDataBuffer = new short[MAX_WATERFALL_HEIGHT * TOTAL_LINE_SIZE];
+        // Allocate CPU-side buffers
+        // RAM buffer: stores full resolution (level 0) FFT data for all lines
+        ramFftBuffer = new short[MAX_WATERFALL_HEIGHT * MAX_FFT_SIZE];
+        // GPU mipmap buffer: stores only levels 3-8 for upload
+        gpuMipBuffer = new short[MAX_WATERFALL_HEIGHT * GPU_MIP_LINE_SIZE];
         fftSizesBuffer = new int[MAX_WATERFALL_HEIGHT];
 
-        // Precompute mip level offsets within a line's data
-        // Layout: [level0: size N] [level1: size N/2] [level2: size N/4] ...
-        mipOffsetsBuffer = new int[NUM_MIP_LEVELS];
+        // Precompute GPU mip level offsets within a line's GPU mip data
+        // Layout: [level3: size N/8] [level4: size N/16] ...
+        gpuMipOffsetsBuffer = new int[NUM_GPU_MIP_LEVELS];
         int offset = 0;
-        for (int level = 0; level < NUM_MIP_LEVELS; level++) {
-            mipOffsetsBuffer[level] = offset;
-            offset += MAX_FFT_SIZE >> level;
+        for (int level = 0; level < NUM_GPU_MIP_LEVELS; level++) {
+            gpuMipOffsetsBuffer[level] = offset;
+            offset += MAX_FFT_SIZE >> (GPU_MIP_LEVEL_START + level);
         }
     }
     
@@ -383,9 +455,13 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         uOffsetFactorLoc = GL20.glGetUniformLocation(shaderProgram, "uOffsetFactor");
         uCurrentLineLoc = GL20.glGetUniformLocation(shaderProgram, "uCurrentLine");
         uNumLinesLoc = GL20.glGetUniformLocation(shaderProgram, "uNumLines");
-        uTotalLineSizeLoc = GL20.glGetUniformLocation(shaderProgram, "uTotalLineSize");
+        uGpuMipLineSizeLoc = GL20.glGetUniformLocation(shaderProgram, "uGpuMipLineSize");
         uWaterfallWidthLoc = GL20.glGetUniformLocation(shaderProgram, "uWaterfallWidth");
-        uNumMipLevelsLoc = GL20.glGetUniformLocation(shaderProgram, "uNumMipLevels");
+        uNumGpuMipLevelsLoc = GL20.glGetUniformLocation(shaderProgram, "uNumGpuMipLevels");
+        uGpuMipLevelStartLoc = GL20.glGetUniformLocation(shaderProgram, "uGpuMipLevelStart");
+        uStreamingModeLoc = GL20.glGetUniformLocation(shaderProgram, "uStreamingMode");
+        uStreamingStartBinLoc = GL20.glGetUniformLocation(shaderProgram, "uStreamingStartBin");
+        uStreamingWidthLoc = GL20.glGetUniformLocation(shaderProgram, "uStreamingWidth");
 
         // Create fullscreen quad VAO/VBO
         float[] quadVertices = {
@@ -422,12 +498,12 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
         GL30.glBindVertexArray(0);
 
-        // Create FFT data SSBO (includes all mipmap levels, packed as shorts -> uints on GPU)
-        fftSsbo = GL15.glGenBuffers();
-        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
+        // Create GPU mipmap data SSBO (levels 3+ only)
+        fftMipSsbo = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftMipSsbo);
         GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER,
-            (long) MAX_WATERFALL_HEIGHT * TOTAL_LINE_SIZE * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
-        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, fftSsbo);
+            (long) MAX_WATERFALL_HEIGHT * GPU_MIP_LINE_SIZE * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
+        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, fftMipSsbo);
 
         // Create FFT sizes SSBO
         fftSizesSsbo = GL15.glGenBuffers();
@@ -436,18 +512,25 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             (long) MAX_WATERFALL_HEIGHT * Integer.BYTES, GL15.GL_DYNAMIC_DRAW);
         GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, fftSizesSsbo);
 
-        // Create mip offsets SSBO (static data)
-        mipOffsetsSsbo = GL15.glGenBuffers();
-        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, mipOffsetsSsbo);
-        IntBuffer mipOffsetsBuf = ByteBuffer.allocateDirect(NUM_MIP_LEVELS * Integer.BYTES)
+        // Create GPU mip offsets SSBO (static data)
+        gpuMipOffsetsSsbo = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, gpuMipOffsetsSsbo);
+        IntBuffer mipOffsetsBuf = ByteBuffer.allocateDirect(NUM_GPU_MIP_LEVELS * Integer.BYTES)
             .order(ByteOrder.nativeOrder())
             .asIntBuffer();
-        for (int i = 0; i < NUM_MIP_LEVELS; i++) {
-            mipOffsetsBuf.put(mipOffsetsBuffer[i]);
+        for (int i = 0; i < NUM_GPU_MIP_LEVELS; i++) {
+            mipOffsetsBuf.put(gpuMipOffsetsBuffer[i]);
         }
         mipOffsetsBuf.flip();
         GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER, mipOffsetsBuf, GL15.GL_STATIC_DRAW);
-        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, mipOffsetsSsbo);
+        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, gpuMipOffsetsSsbo);
+
+        // Create streaming buffer SSBO for high-res data when zoomed in
+        streamingSsbo = GL15.glGenBuffers();
+        GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, streamingSsbo);
+        GL15.glBufferData(GL43.GL_SHADER_STORAGE_BUFFER,
+            (long) MAX_WATERFALL_HEIGHT * MAX_STREAMING_WIDTH * Short.BYTES, GL15.GL_DYNAMIC_DRAW);
+        GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, streamingSsbo);
 
         // Create palette texture
         createPaletteTexture();
@@ -551,6 +634,12 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             uploadFftData();
         }
 
+        // Check if we need streaming mode and upload streaming data
+        updateStreamingState(w);
+        if (needsStreamingUpload.compareAndSet(true, false)) {
+            uploadStreamingData();
+        }
+
         // Use shader program
         GL20.glUseProgram(shaderProgram);
 
@@ -562,9 +651,13 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             GL20.glUniform1f(uOffsetFactorLoc, (float) offsetFactor);
             GL20.glUniform1i(uCurrentLineLoc, currentLine);
             GL20.glUniform1i(uNumLinesLoc, numLines);
-            GL20.glUniform1i(uTotalLineSizeLoc, TOTAL_LINE_SIZE);
+            GL20.glUniform1i(uGpuMipLineSizeLoc, GPU_MIP_LINE_SIZE);
             GL20.glUniform1i(uWaterfallWidthLoc, w);
-            GL20.glUniform1i(uNumMipLevelsLoc, NUM_MIP_LEVELS);
+            GL20.glUniform1i(uNumGpuMipLevelsLoc, NUM_GPU_MIP_LEVELS);
+            GL20.glUniform1i(uGpuMipLevelStartLoc, GPU_MIP_LEVEL_START);
+            GL20.glUniform1i(uStreamingModeLoc, streamingMode ? 1 : 0);
+            GL20.glUniform1i(uStreamingStartBinLoc, streamingStartBin);
+            GL20.glUniform1i(uStreamingWidthLoc, streamingWidth);
         }
 
         // Bind palette texture to unit 0
@@ -580,35 +673,138 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
         GL20.glUseProgram(0);
     }
 
+    /**
+     * Check if we need streaming mode and whether we need to re-upload streaming data.
+     * Streaming mode is activated when zoomed in enough that binsPerPixel <= STREAMING_THRESHOLD.
+     */
+    private void updateStreamingState(int screenWidth) {
+        resizingLock.readLock().lock();
+        try {
+            // Get a representative FFT size (use most recent line or max)
+            int representativeFftSize = MAX_FFT_SIZE;
+            int lastLine = (currentLine - 1 + numLines) % numLines;
+            if (fftSizesBuffer[lastLine] > 0) {
+                representativeFftSize = fftSizesBuffer[lastLine];
+            }
+
+            // Calculate bins per pixel at current zoom
+            int drawDataSize = (int) (representativeFftSize * zoomFactor);
+            float binsPerPixel = (float) drawDataSize / screenWidth;
+
+            // Determine if we need streaming mode
+            boolean needsStreaming = binsPerPixel <= STREAMING_THRESHOLD;
+
+            if (needsStreaming) {
+                // Calculate the visible range in full-resolution bins
+                int drawDataStart = (int) ((representativeFftSize / 2.0) * (offsetFactor + 1.0) - drawDataSize / 2.0);
+                int drawDataEnd = drawDataStart + drawDataSize;
+
+                // Add overlap (10% on each side)
+                int overlap = (int) (drawDataSize * STREAMING_OVERLAP);
+                int newStartBin = Math.max(0, drawDataStart - overlap);
+                int newEndBin = Math.min(representativeFftSize, drawDataEnd + overlap);
+                int newWidth = newEndBin - newStartBin;
+
+                // Cap at maximum streaming width
+                if (newWidth > MAX_STREAMING_WIDTH) {
+                    int center = (newStartBin + newEndBin) / 2;
+                    newStartBin = center - MAX_STREAMING_WIDTH / 2;
+                    newEndBin = center + MAX_STREAMING_WIDTH / 2;
+                    newStartBin = Math.max(0, newStartBin);
+                    newEndBin = Math.min(representativeFftSize, newEndBin);
+                    newWidth = newEndBin - newStartBin;
+                }
+
+                // Check if we need to update the streaming buffer
+                // Re-upload if: streaming just started, or we've panned beyond the buffered region
+                boolean needsUpload = !streamingMode ||
+                    newStartBin < streamingStartBin ||
+                    newEndBin > streamingStartBin + streamingWidth;
+
+                if (needsUpload) {
+                    streamingStartBin = newStartBin;
+                    streamingWidth = newWidth;
+                    needsStreamingUpload.set(true);
+                }
+
+                streamingMode = true;
+            } else {
+                streamingMode = false;
+            }
+        } finally {
+            resizingLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Upload the streaming buffer data from RAM to GPU.
+     * Only uploads the visible range (with overlap) for all waterfall lines.
+     */
+    private void uploadStreamingData() {
+        resizingLock.readLock().lock();
+        try {
+            if (streamingWidth <= 0) return;
+
+            // Allocate buffer for all lines' streaming data
+            ShortBuffer streamingBuffer = ByteBuffer.allocateDirect(
+                numLines * streamingWidth * Short.BYTES)
+                .order(ByteOrder.nativeOrder())
+                .asShortBuffer();
+
+            // Copy the streaming window from each line
+            for (int line = 0; line < numLines; line++) {
+                int fftSize = fftSizesBuffer[line];
+                int lineRamBase = line * MAX_FFT_SIZE;
+
+                for (int i = 0; i < streamingWidth; i++) {
+                    int globalBin = streamingStartBin + i;
+                    if (globalBin >= 0 && globalBin < fftSize) {
+                        streamingBuffer.put(ramFftBuffer[lineRamBase + globalBin]);
+                    } else {
+                        streamingBuffer.put((short) 0);
+                    }
+                }
+            }
+            streamingBuffer.flip();
+
+            // Upload to GPU
+            GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, streamingSsbo);
+            GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, 0, streamingBuffer);
+        } finally {
+            resizingLock.readLock().unlock();
+        }
+    }
+
     private void uploadFftData() {
         resizingLock.readLock().lock();
         try {
-            // Upload the FFT line that was just added (including all mip levels)
+            // Upload the GPU mipmap data for the line that was just added (levels 3+)
             int lineToUpload = (currentLine - 1 + numLines) % numLines;
             int fftSize = fftSizesBuffer[lineToUpload];
 
             if (fftSize > 0) {
-                // Calculate total data size for this line (all mip levels)
+                // Calculate total data size for GPU mip levels (levels 3+)
                 int totalDataSize = 0;
-                for (int level = 0; level < NUM_MIP_LEVELS; level++) {
-                    int mipSize = fftSize >> level;
+                for (int level = 0; level < NUM_GPU_MIP_LEVELS; level++) {
+                    int actualLevel = GPU_MIP_LEVEL_START + level;
+                    int mipSize = fftSize >> actualLevel;
                     if (mipSize < 1) break;
                     totalDataSize += mipSize;
                 }
 
-                // Upload this line's FFT data + all mip levels to SSBO
-                long offset = (long) lineToUpload * TOTAL_LINE_SIZE * Short.BYTES;
+                // Upload this line's GPU mipmap data to SSBO
+                long offset = (long) lineToUpload * GPU_MIP_LINE_SIZE * Short.BYTES;
                 ShortBuffer lineData = ByteBuffer.allocateDirect(totalDataSize * Short.BYTES)
                     .order(ByteOrder.nativeOrder())
                     .asShortBuffer();
 
-                int baseIdx = lineToUpload * TOTAL_LINE_SIZE;
+                int baseIdx = lineToUpload * GPU_MIP_LINE_SIZE;
                 for (int i = 0; i < totalDataSize; i++) {
-                    lineData.put(fftDataBuffer[baseIdx + i]);
+                    lineData.put(gpuMipBuffer[baseIdx + i]);
                 }
                 lineData.flip();
 
-                GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSsbo);
+                GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftMipSsbo);
                 GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, offset, lineData);
 
                 // Upload this line's FFT size
@@ -628,14 +824,16 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
     /**
      * Add a new FFT line to the waterfall.
-     * FFT data is rearranged (DC in center), converted to half-float, and mipmap levels are generated.
+     * FFT data is rearranged (DC in center), converted to half-float.
+     * Full resolution data is stored in RAM, and only mipmap levels 3+ are stored on GPU.
      */
     public void addLine(FFT fftGen) {
         resizingLock.readLock().lock();
         try {
             final int fftSize = (int) fftGen.getSize();
             int lineIdx = currentLine % numLines;
-            int baseIdx = lineIdx * TOTAL_LINE_SIZE;
+            int ramBaseIdx = lineIdx * MAX_FFT_SIZE;
+            int gpuMipBaseIdx = lineIdx * GPU_MIP_LINE_SIZE;
 
             // Copy FFT data with DC-center rearrangement and convert to half-float
             // Source: [0..fftSize/2) = positive frequencies, [fftSize/2..fftSize) = negative frequencies
@@ -644,40 +842,66 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             // Copy positive frequencies (source first half) to destination second half
             for (int i = 0; i < fftSize / 2; i++) {
                 float val = fftGen.fft_out.getAtIndex(ValueLayout.JAVA_FLOAT, i);
-                fftDataBuffer[baseIdx + fftSize / 2 + i] = Float.floatToFloat16(val);
+                ramFftBuffer[ramBaseIdx + fftSize / 2 + i] = Float.floatToFloat16(val);
             }
 
             // Copy negative frequencies (source second half) to destination first half
             for (int i = 0; i < fftSize / 2; i++) {
                 float val = fftGen.fft_out.getAtIndex(ValueLayout.JAVA_FLOAT, fftSize / 2 + i);
-                fftDataBuffer[baseIdx + i] = Float.floatToFloat16(val);
+                ramFftBuffer[ramBaseIdx + i] = Float.floatToFloat16(val);
             }
 
-            // Generate mipmap levels: each level is max of 2 adjacent values from previous level
-            int prevLevelOffset = 0;
-            int prevLevelSize = fftSize;
+            // Generate mipmap levels 1-2 in a temporary buffer (not stored on GPU)
+            // Then generate levels 3+ and store in gpuMipBuffer
+            short[] tempMipLevel = new short[MAX_FFT_SIZE / 2]; // For level 1
+            short[] tempMipLevel2 = new short[MAX_FFT_SIZE / 4]; // For level 2
 
-            for (int level = 1; level < NUM_MIP_LEVELS; level++) {
-                int mipSize = prevLevelSize >> 1;
+            // Generate level 1 from level 0 (RAM buffer)
+            int level1Size = fftSize >> 1;
+            for (int i = 0; i < level1Size; i++) {
+                short h1 = ramFftBuffer[ramBaseIdx + i * 2];
+                short h2 = ramFftBuffer[ramBaseIdx + i * 2 + 1];
+                float v1 = Float.float16ToFloat(h1);
+                float v2 = Float.float16ToFloat(h2);
+                tempMipLevel[i] = Float.floatToFloat16(Math.max(v1, v2));
+            }
+
+            // Generate level 2 from level 1
+            int level2Size = fftSize >> 2;
+            for (int i = 0; i < level2Size; i++) {
+                short h1 = tempMipLevel[i * 2];
+                short h2 = tempMipLevel[i * 2 + 1];
+                float v1 = Float.float16ToFloat(h1);
+                float v2 = Float.float16ToFloat(h2);
+                tempMipLevel2[i] = Float.floatToFloat16(Math.max(v1, v2));
+            }
+
+            // Generate GPU mipmap levels (3+) and store in gpuMipBuffer
+            // Level 3 is generated from level 2
+            for (int gpuLevel = 0; gpuLevel < NUM_GPU_MIP_LEVELS; gpuLevel++) {
+                int actualLevel = GPU_MIP_LEVEL_START + gpuLevel;
+                int mipSize = fftSize >> actualLevel;
                 if (mipSize < 1) break;
 
-                int mipOffset = mipOffsetsBuffer[level];
+                int gpuMipOffset = gpuMipOffsetsBuffer[gpuLevel];
 
                 for (int i = 0; i < mipSize; i++) {
-                    // Get two adjacent values from previous level
-                    short h1 = fftDataBuffer[baseIdx + prevLevelOffset + i * 2];
-                    short h2 = fftDataBuffer[baseIdx + prevLevelOffset + i * 2 + 1];
+                    short h1, h2;
+                    if (gpuLevel == 0) {
+                        // Generate from level 2 (tempMipLevel2)
+                        h1 = tempMipLevel2[i * 2];
+                        h2 = tempMipLevel2[i * 2 + 1];
+                    } else {
+                        // Generate from previous GPU mip level
+                        int prevGpuMipOffset = gpuMipOffsetsBuffer[gpuLevel - 1];
+                        h1 = gpuMipBuffer[gpuMipBaseIdx + prevGpuMipOffset + i * 2];
+                        h2 = gpuMipBuffer[gpuMipBaseIdx + prevGpuMipOffset + i * 2 + 1];
+                    }
 
-                    // Convert to float, take max, convert back to half
                     float v1 = Float.float16ToFloat(h1);
                     float v2 = Float.float16ToFloat(h2);
-                    float maxV = Math.max(v1, v2);
-
-                    fftDataBuffer[baseIdx + mipOffset + i] = Float.floatToFloat16(maxV);
+                    gpuMipBuffer[gpuMipBaseIdx + gpuMipOffset + i] = Float.floatToFloat16(Math.max(v1, v2));
                 }
-
-                prevLevelOffset = mipOffset;
-                prevLevelSize = mipSize;
             }
 
             fftSizesBuffer[lineIdx] = fftSize;
@@ -687,6 +911,11 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             }
 
             needsUpload.set(true);
+
+            // If we're in streaming mode, mark that we need to re-upload streaming data
+            if (streamingMode) {
+                needsStreamingUpload.set(true);
+            }
 
             this.doRender();
         } finally {
@@ -1039,9 +1268,10 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 GL20.glDeleteProgram(shaderProgram);
                 GL30.glDeleteVertexArrays(vao);
                 GL15.glDeleteBuffers(vbo);
-                GL15.glDeleteBuffers(fftSsbo);
+                GL15.glDeleteBuffers(fftMipSsbo);
                 GL15.glDeleteBuffers(fftSizesSsbo);
-                GL15.glDeleteBuffers(mipOffsetsSsbo);
+                GL15.glDeleteBuffers(gpuMipOffsetsSsbo);
+                GL15.glDeleteBuffers(streamingSsbo);
                 GL11.glDeleteTextures(paletteTexture);
             });
         }
