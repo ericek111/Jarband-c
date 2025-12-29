@@ -68,14 +68,17 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private static final int GPU_MIP_LINE_SIZE = (MAX_FFT_SIZE >> GPU_MIP_LEVEL_START) * 2 - (MAX_FFT_SIZE >> (GPU_MIP_LEVEL_START + NUM_GPU_MIP_LEVELS - 1));
 
     // Streaming threshold: when binsPerPixel <= this, we stream from RAM
-    // At 8 bins per pixel on a 1920px screen, we see ~15k bins = ~32MB per screen
-    private static final float STREAMING_THRESHOLD = 8.0f;
+    // Only stream at extreme zoom (essentially 1:1 pixel mapping or closer)
+    // At level 3 mipmap (32k bins), on a 1920px screen that's ~17 mip-bins per pixel at full view
+    // Level 3 works well down to about 4 bins/pixel (each mip bin = 8 original bins)
+    // Below that we need higher resolution from RAM
+    private static final float STREAMING_THRESHOLD = 4.0f;
 
     // Streaming buffer overlap factor (10% on each side)
     private static final float STREAMING_OVERLAP = 0.1f;
 
-    // Maximum streaming buffer width (in bins) - sized for worst case of max width * threshold * overlap
-    private static final int MAX_STREAMING_WIDTH = 4096 * 16;  // ~65k bins
+    // Maximum streaming buffer width (in bins) - sized for typical zoomed view
+    private static final int MAX_STREAMING_WIDTH = 32768;  // ~32k bins max
 
     // OpenGL resources
     private AWTGLCanvas glCanvas;
@@ -119,7 +122,24 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     private int streamingStartBin = 0;
     private int streamingWidth = 0;
     private boolean streamingMode = false;
-    private AtomicBoolean needsStreamingUpload = new AtomicBoolean(false);
+    private AtomicBoolean needsFullStreamingUpload = new AtomicBoolean(false);
+
+    // Track last streaming parameters to avoid redundant recalculations
+    private double lastStreamingZoom = -1;
+    private double lastStreamingOffset = -1;
+
+    // Pre-allocated direct buffers for GPU uploads (avoids GC pressure)
+    private ByteBuffer lineUploadBuffer;      // For single line mipmap uploads
+    private ByteBuffer streamingUploadBuffer; // For streaming data uploads
+    private ByteBuffer sizeUploadBuffer;      // For FFT size uploads
+
+    // Dirty line tracking for incremental streaming updates
+    private int lastStreamingCurrentLine = -1;
+    private AtomicBoolean needsIncrementalStreamingUpload = new AtomicBoolean(false);
+    private int incrementalStreamingLine = -1;
+
+    // Pre-allocated buffer for single line streaming upload
+    private ByteBuffer singleLineStreamingBuffer;
 
     // Synchronization
     private Object syncObj = new Object();
@@ -347,6 +367,19 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             gpuMipOffsetsBuffer[level] = offset;
             offset += MAX_FFT_SIZE >> (GPU_MIP_LEVEL_START + level);
         }
+
+        // Pre-allocate direct buffers for GPU uploads (avoid allocation during rendering)
+        // Line upload buffer: max size for one line's GPU mipmap data
+        lineUploadBuffer = ByteBuffer.allocateDirect(GPU_MIP_LINE_SIZE * Short.BYTES)
+            .order(ByteOrder.nativeOrder());
+        // Size upload buffer: for single int
+        sizeUploadBuffer = ByteBuffer.allocateDirect(Integer.BYTES)
+            .order(ByteOrder.nativeOrder());
+        // Single line streaming buffer: for incremental streaming updates
+        singleLineStreamingBuffer = ByteBuffer.allocateDirect(MAX_STREAMING_WIDTH * Short.BYTES)
+            .order(ByteOrder.nativeOrder());
+        // Full streaming buffer: for streaming high-res data (allocated lazily when needed)
+        streamingUploadBuffer = null;
     }
     
     public void start() {
@@ -634,10 +667,27 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             uploadFftData();
         }
 
-        // Check if we need streaming mode and upload streaming data
-        updateStreamingState(w);
-        if (needsStreamingUpload.compareAndSet(true, false)) {
+        // Check if we need streaming mode - only recalculate when zoom/offset changes
+        boolean streamingParamsChanged;
+        synchronized (syncObj) {
+            streamingParamsChanged = (zoomFactor != lastStreamingZoom || offsetFactor != lastStreamingOffset);
+            if (streamingParamsChanged) {
+                lastStreamingZoom = zoomFactor;
+                lastStreamingOffset = offsetFactor;
+            }
+        }
+
+        if (streamingParamsChanged) {
+            updateStreamingState(w);
+        }
+
+        // Upload streaming data only when truly needed
+        if (needsFullStreamingUpload.compareAndSet(true, false)) {
             uploadStreamingData();
+            needsIncrementalStreamingUpload.set(false); // Full upload supersedes incremental
+        } else if (needsIncrementalStreamingUpload.compareAndSet(true, false)) {
+            // Incremental update for single line - much faster
+            uploadStreamingDataIncremental();
         }
 
         // Use shader program
@@ -724,7 +774,7 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 if (needsUpload) {
                     streamingStartBin = newStartBin;
                     streamingWidth = newWidth;
-                    needsStreamingUpload.set(true);
+                    needsFullStreamingUpload.set(true);
                 }
 
                 streamingMode = true;
@@ -737,19 +787,33 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
     }
 
     /**
+     * Ensure streaming buffer is allocated with sufficient size.
+     * Allocates lazily and only reallocates when needed.
+     */
+    private void ensureStreamingBuffer(int requiredSize) {
+        if (streamingUploadBuffer == null || streamingUploadBuffer.capacity() < requiredSize) {
+            // Allocate with some headroom to avoid frequent reallocations
+            int allocSize = Math.max(requiredSize, MAX_STREAMING_WIDTH * MAX_WATERFALL_HEIGHT * Short.BYTES / 4);
+            streamingUploadBuffer = ByteBuffer.allocateDirect(allocSize).order(ByteOrder.nativeOrder());
+        }
+    }
+
+    /**
      * Upload the streaming buffer data from RAM to GPU.
      * Only uploads the visible range (with overlap) for all waterfall lines.
+     * Uses pre-allocated buffer to avoid GC pressure.
      */
     private void uploadStreamingData() {
         resizingLock.readLock().lock();
         try {
             if (streamingWidth <= 0) return;
 
-            // Allocate buffer for all lines' streaming data
-            ShortBuffer streamingBuffer = ByteBuffer.allocateDirect(
-                numLines * streamingWidth * Short.BYTES)
-                .order(ByteOrder.nativeOrder())
-                .asShortBuffer();
+            int requiredBytes = numLines * streamingWidth * Short.BYTES;
+            ensureStreamingBuffer(requiredBytes);
+
+            // Reuse pre-allocated buffer
+            streamingUploadBuffer.clear();
+            ShortBuffer streamingBuffer = streamingUploadBuffer.asShortBuffer();
 
             // Copy the streaming window from each line
             for (int line = 0; line < numLines; line++) {
@@ -770,6 +834,46 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
             // Upload to GPU
             GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, streamingSsbo);
             GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, 0, streamingBuffer);
+
+            // Track last upload state for incremental updates
+            lastStreamingCurrentLine = currentLine;
+        } finally {
+            resizingLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Upload streaming data for a single line incrementally.
+     * Much faster than full upload - only touches ~32KB instead of ~70MB.
+     */
+    private void uploadStreamingDataIncremental() {
+        resizingLock.readLock().lock();
+        try {
+            if (streamingWidth <= 0 || incrementalStreamingLine < 0) return;
+
+            int lineIdx = incrementalStreamingLine;
+            int fftSize = fftSizesBuffer[lineIdx];
+            int lineRamBase = lineIdx * MAX_FFT_SIZE;
+
+            // Reuse pre-allocated single-line buffer
+            singleLineStreamingBuffer.clear();
+            ShortBuffer lineBuffer = singleLineStreamingBuffer.asShortBuffer();
+
+            // Copy the streaming window for this line
+            for (int i = 0; i < streamingWidth; i++) {
+                int globalBin = streamingStartBin + i;
+                if (globalBin >= 0 && globalBin < fftSize) {
+                    lineBuffer.put(ramFftBuffer[lineRamBase + globalBin]);
+                } else {
+                    lineBuffer.put((short) 0);
+                }
+            }
+            lineBuffer.flip();
+
+            // Upload just this line's data to GPU at the correct offset
+            long offset = (long) lineIdx * streamingWidth * Short.BYTES;
+            GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, streamingSsbo);
+            GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, offset, lineBuffer);
         } finally {
             resizingLock.readLock().unlock();
         }
@@ -792,11 +896,9 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                     totalDataSize += mipSize;
                 }
 
-                // Upload this line's GPU mipmap data to SSBO
-                long offset = (long) lineToUpload * GPU_MIP_LINE_SIZE * Short.BYTES;
-                ShortBuffer lineData = ByteBuffer.allocateDirect(totalDataSize * Short.BYTES)
-                    .order(ByteOrder.nativeOrder())
-                    .asShortBuffer();
+                // Use pre-allocated buffer - clear and reuse
+                lineUploadBuffer.clear();
+                ShortBuffer lineData = lineUploadBuffer.asShortBuffer();
 
                 int baseIdx = lineToUpload * GPU_MIP_LINE_SIZE;
                 for (int i = 0; i < totalDataSize; i++) {
@@ -804,18 +906,18 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
                 }
                 lineData.flip();
 
+                // Upload this line's GPU mipmap data to SSBO
+                long offset = (long) lineToUpload * GPU_MIP_LINE_SIZE * Short.BYTES;
                 GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftMipSsbo);
                 GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER, offset, lineData);
 
-                // Upload this line's FFT size
-                IntBuffer sizeBuf = ByteBuffer.allocateDirect(Integer.BYTES)
-                    .order(ByteOrder.nativeOrder())
-                    .asIntBuffer()
-                    .put(fftSize)
-                    .flip();
+                // Upload this line's FFT size using pre-allocated buffer
+                sizeUploadBuffer.clear();
+                sizeUploadBuffer.putInt(fftSize);
+                sizeUploadBuffer.flip();
                 GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, fftSizesSsbo);
                 GL15.glBufferSubData(GL43.GL_SHADER_STORAGE_BUFFER,
-                    (long) lineToUpload * Integer.BYTES, sizeBuf);
+                    (long) lineToUpload * Integer.BYTES, sizeUploadBuffer);
             }
         } finally {
             resizingLock.readLock().unlock();
@@ -912,9 +1014,11 @@ public class GLWaterfallPanel extends JPanel implements ComponentListener, Mouse
 
             needsUpload.set(true);
 
-            // If we're in streaming mode, mark that we need to re-upload streaming data
-            if (streamingMode) {
-                needsStreamingUpload.set(true);
+            // In streaming mode, trigger incremental upload for just this new line
+            // This is much faster than re-uploading all lines
+            if (streamingMode && streamingWidth > 0) {
+                incrementalStreamingLine = lineIdx;
+                needsIncrementalStreamingUpload.set(true);
             }
 
             this.doRender();
