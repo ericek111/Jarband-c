@@ -14,12 +14,12 @@ import eu.lixko.jarband.fft.Volk;
  * - L-R (stereo difference): 23-53 kHz (38 kHz ± 15 kHz)
  * - RDS (optional): 57 kHz (not decoded)
  *
- * Processing chain (L/R kept separate - no wasteful interleave/deinterleave):
+ * Optimized processing chain (L/R kept separate - no wasteful interleave/deinterleave):
  * 1. Channel filter (complex low-pass)
  * 2. FM demodulation → mono MPX
  * 3. Stereo decode → separate L, R buffers
- * 4. De-emphasis → L, R independently
- * 5. Resample → L, R independently
+ * 4. Resample → L, R independently (reduces sample count by ~4x)
+ * 5. De-emphasis → L, R at lower rate (runs ~4x faster after resampling)
  * 6. Interleave L/R only at final output
  */
 public class WFMStereoDemodulator extends Demodulator {
@@ -74,13 +74,13 @@ public class WFMStereoDemodulator extends Demodulator {
         // Create stereo processing components (separate from pipeline)
         stereoDecoder = new StereoDecoder(arena, inputSampleRate);
 
-        // De-emphasis - one per channel
-        deemphL = new Deemphasis(arena, inputSampleRate, deemphasisTau);
-        deemphR = new Deemphasis(arena, inputSampleRate, deemphasisTau);
-
-        // Resamplers - one per channel
+        // Resamplers - one per channel (run FIRST to reduce sample count)
         resamplerL = new Resampler(arena, inputSampleRate, outputSampleRate);
         resamplerR = new Resampler(arena, inputSampleRate, outputSampleRate);
+
+        // De-emphasis - one per channel (run AFTER resampling at lower rate for efficiency)
+        deemphL = new Deemphasis(arena, outputSampleRate, deemphasisTau);
+        deemphR = new Deemphasis(arena, outputSampleRate, deemphasisTau);
     }
 
     @Override
@@ -100,20 +100,22 @@ public class WFMStereoDemodulator extends Demodulator {
         // Outputs directly to leftBlock1, rightBlock1
         stereoDecoder.process(mpxBlock, leftBlock1, rightBlock1);
 
-        // Step 3: De-emphasis on each channel separately
+        // Step 3: Resample each channel separately (do this FIRST for efficiency)
+        // Resampling from ~200kHz to ~48kHz reduces sample count by ~4x
         // L: leftBlock1 → leftBlock2
         // R: rightBlock1 → rightBlock2
         leftBlock1.setSampleCount(mpxCount);
         rightBlock1.setSampleCount(mpxCount);
-        deemphL.process(leftBlock1, leftBlock2);
-        deemphR.process(rightBlock1, rightBlock2);
+        resamplerL.process(leftBlock1, leftBlock2);
+        resamplerR.process(rightBlock1, rightBlock2);
+        int outCount = Math.min(leftBlock2.sampleCount(), rightBlock2.sampleCount());
 
-        // Step 4: Resample each channel separately
+        // Step 4: De-emphasis on each channel at the lower resampled rate
+        // This is ~4x more efficient than de-emphasis before resampling
         // L: leftBlock2 → leftBlock1 (reuse buffer)
         // R: rightBlock2 → rightBlock1 (reuse buffer)
-        resamplerL.process(leftBlock2, leftBlock1);
-        resamplerR.process(rightBlock2, rightBlock1);
-        int outCount = Math.min(leftBlock1.sampleCount(), rightBlock1.sampleCount());
+        deemphL.process(leftBlock2, leftBlock1);
+        deemphR.process(rightBlock2, rightBlock1);
 
         // Step 5: Interleave L/R ONLY at final output
         // This is the only interleave in the entire chain
