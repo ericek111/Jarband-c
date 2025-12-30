@@ -206,41 +206,54 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	}
     
     private void drawFftLine(int imageData[], int fftIdx, int yPos) {
+        drawFftLine(imageData, fftIdx, yPos, 0, waterfallImage.getWidth());
+    }
+
+    /**
+     * Draw an FFT line (or a portion of it) to the image buffer.
+     *
+     * @param imageData The image pixel buffer
+     * @param fftIdx Index into the FFT data circular buffer
+     * @param yPos Y position in the image
+     * @param startPx Starting pixel X (inclusive)
+     * @param endPx Ending pixel X (exclusive)
+     */
+    private void drawFftLine(int imageData[], int fftIdx, int yPos, int startPx, int endPx) {
     	float dataRange = waterfallMax - waterfallMin;
-    	    	
+
     	int waterfallWidth = waterfallImage.getWidth();
     	int yIdx = waterfallImage.getWidth() * yPos;
-    	if (waterfallWidth == 0)
+    	if (waterfallWidth == 0 || startPx >= endPx)
     		return;
-    	
+
     	float[] fftLineBuf = this.fftData[fftIdx];
     	int fftSize = fftSizes[fftIdx]; // fftLineBuf.length;
-    	
+
     	int drawDataSize, drawDataStart;
     	synchronized(waterfallSyncObj) {
 	    	drawDataSize = (int) (fftSize * zoomFactor);
 	    	drawDataStart = (int) (((double) fftSize / 2.0) * (offsetFactor + 1) - (drawDataSize / 2));
     	}
-    	
+
     	final VectorSpecies<Float> species = FloatVector.SPECIES_PREFERRED;
-    	
-    	double searchCursor = (double) drawDataStart;
+
     	double searchStep = ((double) drawDataSize / waterfallWidth);
-    	
-    	for (int px = 0; px < waterfallWidth; px++) {
+    	double searchCursor = (double) drawDataStart + startPx * searchStep;
+
+    	for (int px = startPx; px < endPx; px++) {
     		float maxVal = -Float.MAX_VALUE;
     		int searchStart = (int) (searchCursor);
     		searchCursor += searchStep;
     		int searchEnd = Math.min(fftSize - 1, (int) Math.ceil(searchCursor));
-    		
+
 			// int simdEnd = species.loopBound(searchEnd); // this would need aligned searchStart
 			int simdDiff = searchEnd - searchStart;
 			int simdCount = simdDiff - simdDiff % species.length();
-						
+
 			// FloatVector vr = FloatVector.broadcast(species, maxVal);
 			if (simdCount > 0 && simdDiff >= species.length()) { // don't vectorize if it's not worth it
 				int simdEnd = searchStart + simdCount;
-				
+
 				FloatVector vr = FloatVector.fromArray(species, fftLineBuf, searchStart);
 				searchStart += species.length();
 				for (; searchStart < simdEnd; searchStart += species.length()) {
@@ -249,82 +262,20 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 				}
 				maxVal = vr.reduceLanes(VectorOperators.MAX);
 			}
-			
+
 			for (; searchStart < searchEnd; searchStart++) {
     			float curVal = fftLineBuf[searchStart];
     			if (curVal > maxVal) {
     				maxVal = curVal;
     			}
     		}
-						
+
        		float ampl = maxVal;
 			float pixel = (Math.clamp(ampl, waterfallMin, waterfallMax) - waterfallMin) / dataRange;
 
 			int paletteIdx = Math.clamp((int) (pixel * palette.length), 0, palette.length - 1);
 			imageData[yIdx + px] = palette[paletteIdx];
     	}
-    }
-
-    /**
-     * Draw a partial FFT line, only rendering pixels in the range [startPx, endPx).
-     * This is used for incremental pan updates to "in-paint" newly visible areas.
-     */
-    private void drawFftLinePartial(int imageData[], int fftIdx, int yPos, int startPx, int endPx) {
-        float dataRange = waterfallMax - waterfallMin;
-
-        int waterfallWidth = waterfallImage.getWidth();
-        int yIdx = waterfallImage.getWidth() * yPos;
-        if (waterfallWidth == 0 || startPx >= endPx)
-            return;
-
-        float[] fftLineBuf = this.fftData[fftIdx];
-        int fftSize = fftSizes[fftIdx];
-
-        int drawDataSize, drawDataStart;
-        synchronized(waterfallSyncObj) {
-            drawDataSize = (int) (fftSize * zoomFactor);
-            drawDataStart = (int) (((double) fftSize / 2.0) * (offsetFactor + 1) - (drawDataSize / 2));
-        }
-
-        final VectorSpecies<Float> species = FloatVector.SPECIES_PREFERRED;
-
-        double searchStep = ((double) drawDataSize / waterfallWidth);
-        double searchCursor = (double) drawDataStart + startPx * searchStep;
-
-        for (int px = startPx; px < endPx; px++) {
-            float maxVal = -Float.MAX_VALUE;
-            int searchStart = (int) (searchCursor);
-            searchCursor += searchStep;
-            int searchEnd = Math.min(fftSize - 1, (int) Math.ceil(searchCursor));
-
-            int simdDiff = searchEnd - searchStart;
-            int simdCount = simdDiff - simdDiff % species.length();
-
-            if (simdCount > 0 && simdDiff >= species.length()) {
-                int simdEnd = searchStart + simdCount;
-
-                FloatVector vr = FloatVector.fromArray(species, fftLineBuf, searchStart);
-                searchStart += species.length();
-                for (; searchStart < simdEnd; searchStart += species.length()) {
-                    var vi = FloatVector.fromArray(species, fftLineBuf, searchStart);
-                    vr = vr.max(vi);
-                }
-                maxVal = vr.reduceLanes(VectorOperators.MAX);
-            }
-
-            for (; searchStart < searchEnd; searchStart++) {
-                float curVal = fftLineBuf[searchStart];
-                if (curVal > maxVal) {
-                    maxVal = curVal;
-                }
-            }
-
-            float ampl = maxVal;
-            float pixel = (Math.clamp(ampl, waterfallMin, waterfallMax) - waterfallMin) / dataRange;
-
-            int paletteIdx = Math.clamp((int) (pixel * palette.length), 0, palette.length - 1);
-            imageData[yIdx + px] = palette[paletteIdx];
-        }
     }
 
     /**
@@ -365,7 +316,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
                 int fftIdx = (currentLine + i) % this.fftData.length;
                 int yPos = height - 1 - i;
                 if (yPos >= 0 && yPos < height) {
-                    drawFftLinePartial(imageData, fftIdx, yPos, stripStart, stripEnd);
+                    drawFftLine(imageData, fftIdx, yPos, stripStart, stripEnd);
                 }
             }
         } else {
@@ -385,7 +336,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
                 int fftIdx = (currentLine + i) % this.fftData.length;
                 int yPos = height - 1 - i;
                 if (yPos >= 0 && yPos < height) {
-                    drawFftLinePartial(imageData, fftIdx, yPos, stripStart, stripEnd);
+                    drawFftLine(imageData, fftIdx, yPos, stripStart, stripEnd);
                 }
             }
         }
