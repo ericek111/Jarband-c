@@ -293,51 +293,32 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         int width = raster.getWidth();
         int height = raster.getHeight();
 
-        if (Math.abs(pixelDelta) >= width) {
+        int shift = Math.abs(pixelDelta);
+        if (shift >= width) {
             // Shift is larger than the image width, fall back to full update
             doFullUpdateWork();
             return;
         }
 
+        // Compute arraycopy offsets and strip bounds based on pan direction
+        int srcOffset = pixelDelta > 0 ? pixelDelta : 0;
+        int dstOffset = pixelDelta > 0 ? 0 : shift;
+        int stripStart = pixelDelta > 0 ? width - shift : 0;
+        int stripEnd = pixelDelta > 0 ? width : shift;
+
         // Shift existing pixels horizontally
-        if (pixelDelta > 0) {
-            // Panning right: shift pixels left, new content appears on the right
-            for (int y = 0; y < height; y++) {
-                int rowStart = y * width;
-                // Shift pixels to the left by pixelDelta
-                System.arraycopy(imageData, rowStart + pixelDelta, imageData, rowStart, width - pixelDelta);
-            }
+        for (int y = 0; y < height; y++) {
+            int rowStart = y * width;
+            System.arraycopy(imageData, rowStart + srcOffset, imageData, rowStart + dstOffset, width - shift);
+        }
 
-            // Render only the new right strip for all FFT lines
-            int stripStart = width - pixelDelta;
-            int stripEnd = width;
-            for (int i = this.fftData.length - 1; i > 0; i--) {
-                if (zoomWorkAvailable.get()) return;
-                int fftIdx = (currentLine + i) % this.fftData.length;
-                int yPos = height - 1 - i;
-                if (yPos >= 0 && yPos < height) {
-                    drawFftLine(imageData, fftIdx, yPos, stripStart, stripEnd);
-                }
-            }
-        } else {
-            // Panning left: shift pixels right, new content appears on the left
-            int shift = -pixelDelta;
-            for (int y = 0; y < height; y++) {
-                int rowStart = y * width;
-                // Shift pixels to the right by shift amount
-                System.arraycopy(imageData, rowStart, imageData, rowStart + shift, width - shift);
-            }
-
-            // Render only the new left strip for all FFT lines
-            int stripStart = 0;
-            int stripEnd = shift;
-            for (int i = this.fftData.length - 1; i > 0; i--) {
-                if (zoomWorkAvailable.get()) return;
-                int fftIdx = (currentLine + i) % this.fftData.length;
-                int yPos = height - 1 - i;
-                if (yPos >= 0 && yPos < height) {
-                    drawFftLine(imageData, fftIdx, yPos, stripStart, stripEnd);
-                }
+        // Render only the newly visible strip for all FFT lines
+        for (int i = this.fftData.length - 1; i > 0; i--) {
+            if (zoomWorkAvailable.get()) return;
+            int fftIdx = (currentLine + i) % this.fftData.length;
+            int yPos = height - 1 - i;
+            if (yPos >= 0 && yPos < height) {
+                drawFftLine(imageData, fftIdx, yPos, stripStart, stripEnd);
             }
         }
     }
