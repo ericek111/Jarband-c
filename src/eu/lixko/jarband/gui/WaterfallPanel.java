@@ -195,7 +195,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	    	MemorySegment.copy(fftGen.fft_out, ValueLayout.JAVA_FLOAT, 0, this.fftData[currentLine], fftSize / 2, fftSize / 2);
 	    	MemorySegment.copy(fftGen.fft_out, ValueLayout.JAVA_FLOAT, fftSize * Float.BYTES / 2, this.fftData[currentLine], 0, fftSize / 2);
 	    	fftSizes[currentLine] = fftSize;
-	    	drawFftLine(imageData, currentLine, 0);
+	    	drawFftLine(imageData, currentLine, 0, 0, waterfallImage.getWidth());
 	    	
 	    	currentLine = (currentLine + 1) % this.fftData.length;
 	    	
@@ -204,19 +204,15 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 			resizingLock.readLock().unlock();
 		}
 	}
-    
-    private void drawFftLine(int imageData[], int fftIdx, int yPos) {
-        drawFftLine(imageData, fftIdx, yPos, 0, waterfallImage.getWidth());
-    }
 
     /**
      * Draw an FFT line (or a portion of it) to the image buffer.
      *
-     * @param imageData The image pixel buffer
-     * @param fftIdx Index into the FFT data circular buffer
-     * @param yPos Y position in the image
-     * @param startPx Starting pixel X (inclusive)
-     * @param endPx Ending pixel X (exclusive)
+     * @param imageData the image pixel buffer
+     * @param fftIdx index into the FFT data circular buffer
+     * @param yPos Y position (line) in the image
+     * @param startPx starting pixel X (inclusive)
+     * @param endPx ending pixel X (exclusive)
      */
     private void drawFftLine(int imageData[], int fftIdx, int yPos, int startPx, int endPx) {
     	float dataRange = waterfallMax - waterfallMin;
@@ -279,13 +275,11 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     }
 
     /**
-     * Perform an incremental horizontal pan update by shifting existing pixels
-     * and only rendering the newly visible strip.
-     *
-     * @param pixelDelta Number of pixels to shift (positive = panning right, negative = panning left)
+     * @param pixelDelta number of pixels to shift (positive = panning right, negative = panning left)
      */
-    private void doIncrementalPanUpdate(int pixelDelta) {
-        if (pixelDelta == 0) return;
+    private void doIncrementalUpdateWork(int pixelDelta) {
+        if (pixelDelta == 0)
+            return;
 
         WritableRaster raster = waterfallImage.getRaster();
         int[] imageData = ((DataBufferInt) raster.getDataBuffer()).getData();
@@ -294,27 +288,27 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         int height = raster.getHeight();
 
         int shift = Math.abs(pixelDelta);
-        if (shift >= width) {
-            // Shift is larger than the image width, fall back to full update
-            doFullUpdateWork();
+        if (shift >= (width * 0.9f)) {
+            doFullUpdateWork(); // if the waterfall was panned more than 90 % of its width
             return;
         }
 
-        // Compute arraycopy offsets and strip bounds based on pan direction
         int srcOffset = pixelDelta > 0 ? pixelDelta : 0;
         int dstOffset = pixelDelta > 0 ? 0 : shift;
         int stripStart = pixelDelta > 0 ? width - shift : 0;
         int stripEnd = pixelDelta > 0 ? width : shift;
 
-        // Shift existing pixels horizontally
+        // shift existing pixels horizontally
         for (int y = 0; y < height; y++) {
             int rowStart = y * width;
             System.arraycopy(imageData, rowStart + srcOffset, imageData, rowStart + dstOffset, width - shift);
         }
 
-        // Render only the newly visible strip for all FFT lines
+        // render only the newly visible strip for all FFT lines
         for (int i = this.fftData.length - 1; i > 0; i--) {
-            if (zoomWorkAvailable.get()) return;
+            if (zoomWorkAvailable.get())
+                return; // bail, the user has changed the waterfall settings again 
+
             int fftIdx = (currentLine + i) % this.fftData.length;
             int yPos = height - 1 - i;
             if (yPos >= 0 && yPos < height) {
@@ -337,30 +331,25 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     	
     	long t1 = System.nanoTime();
     	for (int i = this.fftData.length - 1; i > 0; i--) {
-    		if (zoomWorkAvailable.get()) {
-    			// System.out.println("Bailing");
-    			return;
-    		}
-    		drawFftLine(imageData, (currentLine + i) % this.fftData.length, raster.getHeight() - 1 - i);    		
+    		if (zoomWorkAvailable.get())
+    			return; // bail, the user has changed the waterfall settings again
+
+    		drawFftLine(imageData, (currentLine + i) % this.fftData.length, raster.getHeight() - 1 - i, 0, waterfallImage.getWidth());    		
     	}
     	long took = System.nanoTime() - t1;
     	// System.out.println("Full update took: " + (took / 1000000) + " ms");
-    	//repaint();
-    }
-    
-    public void setViewOffset(double offset) {
-        setViewOffset(offset, false);
+    	// repaint();
     }
 
     /**
-     * Set the view offset with optional incremental pan update.
-     *
-     * @param offset The new offset factor
-     * @param incrementalPan If true, use fast incremental pan (shift pixels + in-paint edges)
+     * @param offset
+     * @param incrementalPan if true, use fast incremental pan (shift pixels + in-paint edges)
      */
     public void setViewOffset(double offset, boolean incrementalPan) {
         int pixelDelta = 0;
         int waterfallWidth = waterfallImage != null ? waterfallImage.getWidth() : 0;
+        if (waterfallWidth == 0)
+            return;
 
         synchronized(waterfallSyncObj) {
             double oldOffset = this.offsetFactor;
@@ -373,28 +362,23 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
                 this.offsetFactor = -1.0 + this.zoomFactor;
             }
 
-            // Calculate pixel delta for incremental pan
-            if (incrementalPan && waterfallWidth > 0) {
+            if (incrementalPan) {
                 double offsetDelta = this.offsetFactor - oldOffset;
-                // Convert offset delta to pixels:
-                // The full view spans 2 * zoomFactor in offset space
-                // This corresponds to waterfallWidth pixels
+                // Convert offset delta to pixels: the full view spans 2 * zoomFactor -> waterfallWidth pixels.
                 pixelDelta = (int) Math.round(offsetDelta * waterfallWidth / (2.0 * this.zoomFactor));
             }
         }
 
         invalidateVfoOverlay();
 
-        if (incrementalPan && pixelDelta != 0 && waterfallWidth > 0 && Math.abs(pixelDelta) < waterfallWidth) {
-            // Use fast incremental pan update
+        if (incrementalPan && pixelDelta != 0 && Math.abs(pixelDelta) < (waterfallWidth * 0.9f)) {
             resizingLock.readLock().lock();
             try {
-                doIncrementalPanUpdate(pixelDelta);
+                doIncrementalUpdateWork(pixelDelta);
             } finally {
                 resizingLock.readLock().unlock();
             }
         } else {
-            // Fall back to full update
             doFullUpdate();
         }
         repaint();
@@ -422,7 +406,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             
 	    	this.rawZoomLevel = zoomLevel;
 	        this.zoomFactor = newZoom;
-	        this.setViewOffset(newViewOffset);
+	        this.setViewOffset(newViewOffset, false);
     	}
     	
     	doFullUpdate();

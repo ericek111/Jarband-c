@@ -104,7 +104,7 @@ public class SoapyRxFft extends JFrame {
         });
 
         offsetSlider.addChangeListener((ChangeEvent e) -> {
-            waterfall.setViewOffset(offsetSlider.getValue() / 1000d);
+            waterfall.setViewOffset(offsetSlider.getValue() / 1000d, true);
             offsetSlider.setValue((int) (waterfall.getViewOffset() * 1000d));
         });
 
