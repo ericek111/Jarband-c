@@ -264,7 +264,133 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 			imageData[yIdx + px] = palette[paletteIdx];
     	}
     }
-    
+
+    /**
+     * Draw a partial FFT line, only rendering pixels in the range [startPx, endPx).
+     * This is used for incremental pan updates to "in-paint" newly visible areas.
+     */
+    private void drawFftLinePartial(int imageData[], int fftIdx, int yPos, int startPx, int endPx) {
+        float dataRange = waterfallMax - waterfallMin;
+
+        int waterfallWidth = waterfallImage.getWidth();
+        int yIdx = waterfallImage.getWidth() * yPos;
+        if (waterfallWidth == 0 || startPx >= endPx)
+            return;
+
+        float[] fftLineBuf = this.fftData[fftIdx];
+        int fftSize = fftSizes[fftIdx];
+
+        int drawDataSize, drawDataStart;
+        synchronized(waterfallSyncObj) {
+            drawDataSize = (int) (fftSize * zoomFactor);
+            drawDataStart = (int) (((double) fftSize / 2.0) * (offsetFactor + 1) - (drawDataSize / 2));
+        }
+
+        final VectorSpecies<Float> species = FloatVector.SPECIES_PREFERRED;
+
+        double searchStep = ((double) drawDataSize / waterfallWidth);
+        double searchCursor = (double) drawDataStart + startPx * searchStep;
+
+        for (int px = startPx; px < endPx; px++) {
+            float maxVal = -Float.MAX_VALUE;
+            int searchStart = (int) (searchCursor);
+            searchCursor += searchStep;
+            int searchEnd = Math.min(fftSize - 1, (int) Math.ceil(searchCursor));
+
+            int simdDiff = searchEnd - searchStart;
+            int simdCount = simdDiff - simdDiff % species.length();
+
+            if (simdCount > 0 && simdDiff >= species.length()) {
+                int simdEnd = searchStart + simdCount;
+
+                FloatVector vr = FloatVector.fromArray(species, fftLineBuf, searchStart);
+                searchStart += species.length();
+                for (; searchStart < simdEnd; searchStart += species.length()) {
+                    var vi = FloatVector.fromArray(species, fftLineBuf, searchStart);
+                    vr = vr.max(vi);
+                }
+                maxVal = vr.reduceLanes(VectorOperators.MAX);
+            }
+
+            for (; searchStart < searchEnd; searchStart++) {
+                float curVal = fftLineBuf[searchStart];
+                if (curVal > maxVal) {
+                    maxVal = curVal;
+                }
+            }
+
+            float ampl = maxVal;
+            float pixel = (Math.clamp(ampl, waterfallMin, waterfallMax) - waterfallMin) / dataRange;
+
+            int paletteIdx = Math.clamp((int) (pixel * palette.length), 0, palette.length - 1);
+            imageData[yIdx + px] = palette[paletteIdx];
+        }
+    }
+
+    /**
+     * Perform an incremental horizontal pan update by shifting existing pixels
+     * and only rendering the newly visible strip.
+     *
+     * @param pixelDelta Number of pixels to shift (positive = panning right, negative = panning left)
+     */
+    private void doIncrementalPanUpdate(int pixelDelta) {
+        if (pixelDelta == 0) return;
+
+        WritableRaster raster = waterfallImage.getRaster();
+        int[] imageData = ((DataBufferInt) raster.getDataBuffer()).getData();
+
+        int width = raster.getWidth();
+        int height = raster.getHeight();
+
+        if (Math.abs(pixelDelta) >= width) {
+            // Shift is larger than the image width, fall back to full update
+            doFullUpdateWork();
+            return;
+        }
+
+        // Shift existing pixels horizontally
+        if (pixelDelta > 0) {
+            // Panning right: shift pixels left, new content appears on the right
+            for (int y = 0; y < height; y++) {
+                int rowStart = y * width;
+                // Shift pixels to the left by pixelDelta
+                System.arraycopy(imageData, rowStart + pixelDelta, imageData, rowStart, width - pixelDelta);
+            }
+
+            // Render only the new right strip for all FFT lines
+            int stripStart = width - pixelDelta;
+            int stripEnd = width;
+            for (int i = this.fftData.length - 1; i > 0; i--) {
+                if (zoomWorkAvailable.get()) return;
+                int fftIdx = (currentLine + i) % this.fftData.length;
+                int yPos = height - 1 - i;
+                if (yPos >= 0 && yPos < height) {
+                    drawFftLinePartial(imageData, fftIdx, yPos, stripStart, stripEnd);
+                }
+            }
+        } else {
+            // Panning left: shift pixels right, new content appears on the left
+            int shift = -pixelDelta;
+            for (int y = 0; y < height; y++) {
+                int rowStart = y * width;
+                // Shift pixels to the right by shift amount
+                System.arraycopy(imageData, rowStart, imageData, rowStart + shift, width - shift);
+            }
+
+            // Render only the new left strip for all FFT lines
+            int stripStart = 0;
+            int stripEnd = shift;
+            for (int i = this.fftData.length - 1; i > 0; i--) {
+                if (zoomWorkAvailable.get()) return;
+                int fftIdx = (currentLine + i) % this.fftData.length;
+                int yPos = height - 1 - i;
+                if (yPos >= 0 && yPos < height) {
+                    drawFftLinePartial(imageData, fftIdx, yPos, stripStart, stripEnd);
+                }
+            }
+        }
+    }
+
     public void doFullUpdate() {
     	zoomWorkAvailable.set(true);
     	synchronized (zoomWorkAvailable) {
@@ -291,22 +417,55 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     }
     
     public void setViewOffset(double offset) {
-    	synchronized(waterfallSyncObj) {
-	    	this.offsetFactor = offset;
-	    	if (this.offsetFactor + this.zoomFactor > 1.0) {
-	    		this.offsetFactor = 1.0 - this.zoomFactor;
-	    	}
+        setViewOffset(offset, false);
+    }
 
-	    	if (this.offsetFactor - this.zoomFactor < -1.0) {
-	    		this.offsetFactor = -1.0 + this.zoomFactor;
-	    	}
-	    }
+    /**
+     * Set the view offset with optional incremental pan update.
+     *
+     * @param offset The new offset factor
+     * @param incrementalPan If true, use fast incremental pan (shift pixels + in-paint edges)
+     */
+    public void setViewOffset(double offset, boolean incrementalPan) {
+        int pixelDelta = 0;
+        int waterfallWidth = waterfallImage != null ? waterfallImage.getWidth() : 0;
 
-    	// this.offsetFactor = Math.clamp(this.offsetFactor, -this.zoomFactor, this.zoomFactor);
+        synchronized(waterfallSyncObj) {
+            double oldOffset = this.offsetFactor;
+            this.offsetFactor = offset;
+            if (this.offsetFactor + this.zoomFactor > 1.0) {
+                this.offsetFactor = 1.0 - this.zoomFactor;
+            }
 
-    	invalidateVfoOverlay();
-    	doFullUpdate();
-    	repaint();
+            if (this.offsetFactor - this.zoomFactor < -1.0) {
+                this.offsetFactor = -1.0 + this.zoomFactor;
+            }
+
+            // Calculate pixel delta for incremental pan
+            if (incrementalPan && waterfallWidth > 0) {
+                double offsetDelta = this.offsetFactor - oldOffset;
+                // Convert offset delta to pixels:
+                // The full view spans 2 * zoomFactor in offset space
+                // This corresponds to waterfallWidth pixels
+                pixelDelta = (int) Math.round(offsetDelta * waterfallWidth / (2.0 * this.zoomFactor));
+            }
+        }
+
+        invalidateVfoOverlay();
+
+        if (incrementalPan && pixelDelta != 0 && waterfallWidth > 0 && Math.abs(pixelDelta) < waterfallWidth) {
+            // Use fast incremental pan update
+            resizingLock.readLock().lock();
+            try {
+                doIncrementalPanUpdate(pixelDelta);
+            } finally {
+                resizingLock.readLock().unlock();
+            }
+        } else {
+            // Fall back to full update
+            doFullUpdate();
+        }
+        repaint();
     }
     
     public double getViewOffset() {
@@ -618,10 +777,13 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         int deltaX = lastX - e.getX();
         lastX = e.getX();
 
+        double newOffset;
         synchronized (waterfallSyncObj) {
             double viewShift = deltaX * (2.0 * this.zoomFactor) / e.getComponent().getWidth();
-            this.setViewOffset(this.offsetFactor + viewShift);
+            newOffset = this.offsetFactor + viewShift;
 		}
+        // Use incremental pan for smooth dragging (shift pixels + in-paint edges)
+        this.setViewOffset(newOffset, true);
 	}
 
 	@Override
