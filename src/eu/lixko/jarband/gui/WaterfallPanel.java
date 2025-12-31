@@ -58,13 +58,10 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
     private int lastX = -1;
 
-    protected double offsetFactor = 0.0;
-    protected double viewBandwidth = 0.0;
-	protected double viewZoom;
+    private double offsetFactor = 0.0;
 	private double zoomFactor;
 	private double rawZoomLevel;
 
-    /** Optional overlay handler for drawing overlays on top of the waterfall */
     private VFOOverlayHandler overlayHandler;
 
     public WaterfallPanel(int width, int height) {
@@ -344,7 +341,6 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         super.paintComponent(g);
         g.drawImage(waterfallImage, 0, 0, null);
 
-        // Draw overlay if handler is set
         if (overlayHandler != null) {
             overlayHandler.drawOverlay((Graphics2D) g, getWidth(), getHeight());
         }
@@ -485,45 +481,30 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         }
 	}
 
-    // ========== Configuration Methods ==========
+    // ========== View State Accessors ==========
 
-    /**
-     * Get the current view offset factor (-1 to 1).
-     */
     public double getOffsetFactor() {
         synchronized (waterfallSyncObj) {
             return offsetFactor;
         }
     }
 
-    /**
-     * Get the current zoom factor (0 to 1, smaller = more zoomed in).
-     */
     public double getZoomFactor() {
         synchronized (waterfallSyncObj) {
             return zoomFactor;
         }
     }
 
-    /**
-     * Set the overlay handler for drawing overlays (e.g., VFO markers) on top of the waterfall.
-     */
     public void setOverlayHandler(VFOOverlayHandler handler) {
         this.overlayHandler = handler;
     }
 
-    /**
-     * Get the overlay handler.
-     */
     public VFOOverlayHandler getOverlayHandler() {
         return overlayHandler;
     }
 
-    // ========== Static Frequency Calculation Helpers ==========
+    // ========== Static Frequency Helpers ==========
 
-    /**
-     * Calculate the frequency offset from a pixel position given view parameters.
-     */
     public static double calculateFrequencyOffset(int pixelX, int panelWidth, double sampleRate,
                                                    double offsetFactor, double zoomFactor) {
         double normalizedX = (double) pixelX / panelWidth;
@@ -532,9 +513,6 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         return normalizedFreq * (sampleRate / 2.0);
     }
 
-    /**
-     * Calculate the absolute frequency from a pixel position.
-     */
     public static double calculateAbsoluteFrequency(int pixelX, int panelWidth, double sampleRate,
                                                      double centerFrequency, double offsetFactor,
                                                      double zoomFactor) {

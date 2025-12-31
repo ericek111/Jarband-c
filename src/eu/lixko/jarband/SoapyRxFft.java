@@ -90,7 +90,6 @@ public class SoapyRxFft extends JFrame {
             waterfall
         );
 
-        // Set up VFO creation listener
         overlayHandler.setCreationListener(frequencyOffset -> {
             VFO newVfo = vfoManager.createVFO(frequencyOffset, vfoPanel.getDefaultDemodType());
             if (newVfo != null) {

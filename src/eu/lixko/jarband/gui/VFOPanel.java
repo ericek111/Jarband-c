@@ -29,14 +29,7 @@ import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
 
 /**
- * Panel for managing VFO settings, inspired by SDR++ style.
- *
- * Displays a list of VFOs with their individual settings:
- * - Demodulator type selection
- * - Bandwidth control
- * - Gain control
- * - Mute/Enable toggles
- * - Frequency display
+ * Panel for managing VFO settings (SDR++ style).
  */
 @SuppressWarnings("serial")
 public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
@@ -45,10 +38,7 @@ public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
     private final JPanel vfoListPanel;
     private final JComboBox<DemodulatorType> newVfoModeSelector;
 
-    /** Center frequency in Hz (for display purposes only) */
-    private double centerFrequency = 100_000_000.0;
-
-    /** Default demodulator type for new VFOs */
+    private double centerFrequency = 100_000_000.0; // for display only
     private DemodulatorType defaultDemodType = DemodulatorType.NFM;
 
     private static final Font TITLE_FONT = new Font("SansSerif", Font.BOLD, 12);
@@ -255,8 +245,6 @@ public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
         return panel;
     }
 
-    // ========== VFOManager Listener Methods ==========
-
     @Override
     public void onVFOAdded(VFO vfo) {
         rebuildVfoList();
@@ -277,40 +265,23 @@ public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
         rebuildVfoList();
     }
 
-    // ========== Public Methods ==========
-
-    /**
-     * Set the center frequency for display purposes.
-     */
     public void setCenterFrequency(double frequency) {
         this.centerFrequency = frequency;
         rebuildVfoList();
     }
 
-    /**
-     * Get the center frequency.
-     */
     public double getCenterFrequency() {
         return centerFrequency;
     }
 
-    /**
-     * Set the default demodulator type for new VFOs.
-     */
     public void setDefaultDemodType(DemodulatorType type) {
         this.defaultDemodType = type;
     }
 
-    /**
-     * Get the default demodulator type.
-     */
     public DemodulatorType getDefaultDemodType() {
         return defaultDemodType;
     }
 
-    /**
-     * Get the VFO manager.
-     */
     public VFOManager getVFOManager() {
         return vfoManager;
     }

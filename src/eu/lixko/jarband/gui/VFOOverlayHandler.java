@@ -16,27 +16,13 @@ import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
 
 /**
- * Handles VFO overlay rendering and mouse interactions.
- *
- * This class is responsible for:
- * - Rendering VFO overlays on top of a waterfall display
- * - Handling mouse interactions for VFO manipulation (drag, select, delete)
- * - Managing the overlay cache for efficient rendering
- *
- * It requires a FrequencyConverter to translate between pixel positions and frequencies.
+ * Handles VFO overlay rendering and mouse interactions on a waterfall display.
  */
 public class VFOOverlayHandler implements VFOManager.VFOManagerListener {
 
-    /** Height of VFO overlay area in pixels */
     public static final int VFO_OVERLAY_HEIGHT = 60;
-
-    /** Tolerance in pixels for edge detection */
     private static final int EDGE_TOLERANCE_PX = 8;
-
-    /** Font for VFO labels */
     private static final Font VFO_FONT = new Font("SansSerif", Font.PLAIN, 11);
-
-    /** Pre-allocated strokes for VFO rendering */
     private static final BasicStroke VFO_STROKE_THIN = new BasicStroke(1.0f);
     private static final BasicStroke VFO_STROKE_MEDIUM = new BasicStroke(2.0f);
 
@@ -44,42 +30,23 @@ public class VFOOverlayHandler implements VFOManager.VFOManagerListener {
     private final FrequencyConverter frequencyConverter;
     private final JComponent parentComponent;
 
-    /** Cached VFO overlay image */
     private BufferedImage overlayImage;
-
-    /** Flag indicating the overlay needs to be redrawn */
     private volatile boolean overlayDirty = true;
 
-    /** VFO currently being dragged */
     private VFO dragVfo = null;
-
-    /** Drag mode: -1 = left edge, 0 = center, 1 = right edge */
-    private int dragMode = 0;
-
-    /** Starting frequency offset when drag began */
+    private int dragMode = 0; // -1 = left edge, 0 = center, 1 = right edge
     private double dragStartOffset = 0;
-
-    /** Starting bandwidth when drag began */
     private int dragStartBandwidth = 0;
-
-    /** X position when drag began */
     private int dragStartX = 0;
 
-    /** Listener for VFO creation requests */
     private VFOCreationListener creationListener;
 
-    /**
-     * Interface for converting between pixel positions and frequencies.
-     */
     public interface FrequencyConverter {
         double pixelToFrequencyOffset(int pixelX);
         int frequencyOffsetToPixel(double frequencyOffset);
         double pixelDeltaToFrequency(int deltaPixels);
     }
 
-    /**
-     * Listener for VFO creation requests.
-     */
     public interface VFOCreationListener {
         void onVFOCreationRequested(double frequencyOffset);
     }
@@ -91,17 +58,10 @@ public class VFOOverlayHandler implements VFOManager.VFOManagerListener {
         this.vfoManager.addListener(this);
     }
 
-    /**
-     * Invalidate the overlay cache, forcing a redraw on next paint.
-     */
     public void invalidateOverlay() {
         overlayDirty = true;
     }
 
-    /**
-     * Draw the VFO overlay.
-     * Call this from the parent component's paintComponent method.
-     */
     public void drawOverlay(Graphics2D g, int width, int height) {
         if (overlayDirty || overlayImage == null ||
             overlayImage.getWidth() != width || overlayImage.getHeight() != height) {
@@ -206,8 +166,6 @@ public class VFOOverlayHandler implements VFOManager.VFOManagerListener {
         return bandwidthHz + " Hz";
     }
 
-    // ========== Mouse Event Handlers ==========
-
     public void handleMouseMoved(MouseEvent e) {
         if (e.getY() < VFO_OVERLAY_HEIGHT) {
             double freqOffset = frequencyConverter.pixelToFrequencyOffset(e.getX());
@@ -311,9 +269,6 @@ public class VFOOverlayHandler implements VFOManager.VFOManagerListener {
         }
     }
 
-    /**
-     * Check if a VFO drag is in progress.
-     */
     public boolean isDragging() {
         return dragVfo != null;
     }
@@ -321,8 +276,6 @@ public class VFOOverlayHandler implements VFOManager.VFOManagerListener {
     public void setCreationListener(VFOCreationListener listener) {
         this.creationListener = listener;
     }
-
-    // ========== VFOManager Listener ==========
 
     @Override
     public void onVFOAdded(VFO vfo) {
