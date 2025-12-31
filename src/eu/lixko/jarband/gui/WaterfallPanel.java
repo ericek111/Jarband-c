@@ -64,9 +64,6 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	private double zoomFactor;
 	private double rawZoomLevel;
 
-    /** Sample rate in Hz (for frequency calculations) */
-    private double sampleRate = 10_000_000.0;
-
     /** Optional overlay handler for drawing overlays on top of the waterfall */
     private VFOOverlayHandler overlayHandler;
 
@@ -488,59 +485,24 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         }
 	}
 
-    // ========== Frequency/Pixel Conversion Methods ==========
-
-    /**
-     * Convert a pixel X position to a frequency offset from center.
-     */
-    public double pixelToFrequencyOffset(int pixelX) {
-        synchronized (waterfallSyncObj) {
-            double normalizedX = (double) pixelX / getWidth();
-            double viewLeft = offsetFactor - zoomFactor;
-            double normalizedFreq = viewLeft + normalizedX * 2.0 * zoomFactor;
-            return normalizedFreq * (sampleRate / 2.0);
-        }
-    }
-
-    /**
-     * Convert a frequency offset to a pixel X position.
-     */
-    public int frequencyOffsetToPixel(double frequencyOffset) {
-        synchronized (waterfallSyncObj) {
-            double normalizedFreq = frequencyOffset / (sampleRate / 2.0);
-            double viewLeft = offsetFactor - zoomFactor;
-            double normalizedX = (normalizedFreq - viewLeft) / (2.0 * zoomFactor);
-            return (int) (normalizedX * getWidth());
-        }
-    }
-
-    /**
-     * Convert a pixel delta to a frequency delta.
-     */
-    public double pixelDeltaToFrequency(int deltaPixels) {
-        synchronized (waterfallSyncObj) {
-            double viewWidth = 2.0 * zoomFactor * (sampleRate / 2.0);
-            return (deltaPixels / (double) getWidth()) * viewWidth;
-        }
-    }
-
     // ========== Configuration Methods ==========
 
     /**
-     * Set the sample rate in Hz.
+     * Get the current view offset factor (-1 to 1).
      */
-    public void setSampleRate(double sampleRate) {
-        this.sampleRate = sampleRate;
-        if (overlayHandler != null) {
-            overlayHandler.invalidateOverlay();
+    public double getOffsetFactor() {
+        synchronized (waterfallSyncObj) {
+            return offsetFactor;
         }
     }
 
     /**
-     * Get the sample rate in Hz.
+     * Get the current zoom factor (0 to 1, smaller = more zoomed in).
      */
-    public double getSampleRate() {
-        return sampleRate;
+    public double getZoomFactor() {
+        synchronized (waterfallSyncObj) {
+            return zoomFactor;
+        }
     }
 
     /**

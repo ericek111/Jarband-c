@@ -64,24 +64,27 @@ public class SoapyRxFft extends JFrame {
         vfoPanel = new VFOPanel(vfoManager);
         vfoPanel.setCenterFrequency(centerFrequency);
 
-        // Set up waterfall with sample rate
-        waterfall.setSampleRate(sampleRate);
-
         // Create VFO overlay handler - connects waterfall display with VFO interaction
         VFOOverlayHandler overlayHandler = new VFOOverlayHandler(
             vfoManager,
             new VFOOverlayHandler.FrequencyConverter() {
                 @Override
                 public double pixelToFrequencyOffset(int pixelX) {
-                    return waterfall.pixelToFrequencyOffset(pixelX);
+                    return WaterfallPanel.calculateFrequencyOffset(
+                        pixelX, waterfall.getWidth(), sampleRate,
+                        waterfall.getOffsetFactor(), waterfall.getZoomFactor());
                 }
                 @Override
                 public int frequencyOffsetToPixel(double frequencyOffset) {
-                    return waterfall.frequencyOffsetToPixel(frequencyOffset);
+                    double normalizedFreq = frequencyOffset / (sampleRate / 2.0);
+                    double viewLeft = waterfall.getOffsetFactor() - waterfall.getZoomFactor();
+                    double normalizedX = (normalizedFreq - viewLeft) / (2.0 * waterfall.getZoomFactor());
+                    return (int) (normalizedX * waterfall.getWidth());
                 }
                 @Override
                 public double pixelDeltaToFrequency(int deltaPixels) {
-                    return waterfall.pixelDeltaToFrequency(deltaPixels);
+                    double viewWidth = 2.0 * waterfall.getZoomFactor() * (sampleRate / 2.0);
+                    return (deltaPixels / (double) waterfall.getWidth()) * viewWidth;
                 }
             },
             waterfall
