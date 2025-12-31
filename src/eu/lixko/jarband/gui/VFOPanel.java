@@ -53,11 +53,10 @@ public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
         setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5));
         setPreferredSize(new Dimension(PANEL_WIDTH, 400));
 
-        // Header with "Add VFO" controls
         JPanel headerPanel = createHeaderPanel();
         add(headerPanel, BorderLayout.NORTH);
 
-        // Scrollable list of VFO panels
+        // scrollable list of VFO panels
         vfoListPanel = new JPanel();
         vfoListPanel.setLayout(new BoxLayout(vfoListPanel, BoxLayout.Y_AXIS));
 
@@ -67,11 +66,9 @@ public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
         scrollPane.getVerticalScrollBar().setUnitIncrement(16);
         add(scrollPane, BorderLayout.CENTER);
 
-        // Initialize mode selector
         newVfoModeSelector = new JComboBox<>(DemodulatorType.values());
         newVfoModeSelector.setSelectedItem(defaultDemodType);
 
-        // Rebuild VFO list
         rebuildVfoList();
     }
 

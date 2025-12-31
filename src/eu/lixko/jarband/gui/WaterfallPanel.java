@@ -407,13 +407,13 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
 	@Override
 	public void mouseDragged(MouseEvent e) {
-        // Delegate to overlay handler first
+        // delegate to overlay handler first
         if (overlayHandler != null && overlayHandler.isDragging()) {
             overlayHandler.handleMouseDragged(e);
             return;
         }
 
-        // Handle waterfall panning
+        // handle waterfall panning
 		if (!SwingUtilities.isMiddleMouseButton(e))
 			return;
 
@@ -481,8 +481,6 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         }
 	}
 
-    // ========== View State Accessors ==========
-
     public double getOffsetFactor() {
         synchronized (waterfallSyncObj) {
             return offsetFactor;
@@ -503,19 +501,15 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         return overlayHandler;
     }
 
-    // ========== Static Frequency Helpers ==========
-
-    public static double calculateFrequencyOffset(int pixelX, int panelWidth, double sampleRate,
-                                                   double offsetFactor, double zoomFactor) {
+    public static double calculateFrequencyOffset(int pixelX, int panelWidth, double sampleRate, double offsetFactor, double zoomFactor) {
         double normalizedX = (double) pixelX / panelWidth;
         double viewLeft = offsetFactor - zoomFactor;
         double normalizedFreq = viewLeft + normalizedX * 2.0 * zoomFactor;
         return normalizedFreq * (sampleRate / 2.0);
     }
-
-    public static double calculateAbsoluteFrequency(int pixelX, int panelWidth, double sampleRate,
-                                                     double centerFrequency, double offsetFactor,
-                                                     double zoomFactor) {
-        return centerFrequency + calculateFrequencyOffset(pixelX, panelWidth, sampleRate, offsetFactor, zoomFactor);
+    
+    public double calculateFrequencyOffset(int pixelX, double sampleRate) {
+    	return calculateFrequencyOffset(pixelX, waterfallImage.getWidth(), sampleRate, this.offsetFactor, this.zoomFactor);
     }
+
 }
