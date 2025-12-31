@@ -34,450 +34,320 @@ import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
 
 /**
- * SDR++ style panel for managing VFOs.
+ * Side panel for VFO settings (SDR++ style).
  *
- * This panel provides:
- * - A list of all VFOs with selection
- * - Controls for the selected VFO (mode, bandwidth, gain)
- * - Add/Remove VFO buttons
- * - Frequency display for selected VFO
- *
- * The panel updates automatically when VFOs change via the VFOManager listener.
+ * Shows:
+ * - List of VFOs
+ * - Selected VFO settings (mode, bandwidth, gain, mute)
+ * - Add/remove buttons
  */
 @SuppressWarnings("serial")
 public class VFOPanel extends JPanel implements VFOManager.VFOManagerListener {
 
     private static final int PANEL_WIDTH = 250;
 
-    /** The VFO manager */
+    private final FrequencyConverter freqConverter;
     private VFOManager vfoManager;
 
-    /** Center frequency (for display) */
-    private double centerFrequency = 100_000_000.0;
-
-    // UI Components
-    private DefaultListModel<VFO> vfoListModel;
+    private DefaultListModel<VFO> listModel;
     private JList<VFO> vfoList;
-    private JLabel frequencyLabel;
-    private JComboBox<DemodulatorType> modeSelector;
-    private JSpinner bandwidthSpinner;
+    private JLabel freqLabel;
+    private JComboBox<DemodulatorType> modeCombo;
+    private JSpinner bwSpinner;
     private JSlider gainSlider;
-    private JCheckBox muteCheckbox;
-    private JCheckBox enableCheckbox;
-    private JButton addButton;
-    private JButton removeButton;
+    private JCheckBox muteBox;
+    private JCheckBox enableBox;
+    private JButton removeBtn;
 
-    /** Default demodulator type for new VFOs */
-    private DemodulatorType defaultDemodType = DemodulatorType.NFM;
+    private boolean updating = false;
 
-    /** Flag to prevent feedback loops during updates */
-    private boolean updatingUI = false;
+    public VFOPanel(FrequencyConverter freqConverter) {
+        this.freqConverter = freqConverter;
 
-    public VFOPanel() {
         setLayout(new BorderLayout(5, 5));
         setBorder(BorderFactory.createEmptyBorder(5, 5, 5, 5));
         setPreferredSize(new Dimension(PANEL_WIDTH, 400));
 
-        // Create the main content panel
-        JPanel contentPanel = new JPanel();
-        contentPanel.setLayout(new BoxLayout(contentPanel, BoxLayout.Y_AXIS));
+        JPanel content = new JPanel();
+        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+        content.add(createListPanel());
+        content.add(Box.createVerticalStrut(10));
+        content.add(createSettingsPanel());
+        content.add(Box.createVerticalGlue());
 
-        // VFO List section
-        contentPanel.add(createVFOListPanel());
-        contentPanel.add(Box.createVerticalStrut(10));
-
-        // Selected VFO controls section
-        contentPanel.add(createVFOControlsPanel());
-        contentPanel.add(Box.createVerticalGlue());
-
-        add(contentPanel, BorderLayout.CENTER);
+        add(content, BorderLayout.CENTER);
     }
 
-    private JPanel createVFOListPanel() {
+    private JPanel createListPanel() {
         JPanel panel = new JPanel(new BorderLayout(5, 5));
         panel.setBorder(BorderFactory.createTitledBorder(
-                BorderFactory.createEtchedBorder(),
-                "VFOs",
-                TitledBorder.LEFT,
-                TitledBorder.TOP));
+                BorderFactory.createEtchedBorder(), "VFOs",
+                TitledBorder.LEFT, TitledBorder.TOP));
 
-        // VFO list
-        vfoListModel = new DefaultListModel<>();
-        vfoList = new JList<>(vfoListModel);
+        listModel = new DefaultListModel<>();
+        vfoList = new JList<>(listModel);
         vfoList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        vfoList.setCellRenderer(new VFOListCellRenderer());
+        vfoList.setCellRenderer(new VFOCellRenderer());
         vfoList.addListSelectionListener(e -> {
-            if (!e.getValueIsAdjusting() && !updatingUI) {
-                VFO selected = vfoList.getSelectedValue();
-                if (selected != null && vfoManager != null) {
-                    vfoManager.setSelectedVFO(selected);
+            if (!e.getValueIsAdjusting() && !updating) {
+                VFO sel = vfoList.getSelectedValue();
+                if (sel != null && vfoManager != null) {
+                    vfoManager.setSelectedVFO(sel);
                 }
-                updateControlsFromSelectedVFO();
+                updateSettings();
             }
         });
 
-        JScrollPane scrollPane = new JScrollPane(vfoList);
-        scrollPane.setPreferredSize(new Dimension(PANEL_WIDTH - 20, 100));
-        panel.add(scrollPane, BorderLayout.CENTER);
+        JScrollPane scroll = new JScrollPane(vfoList);
+        scroll.setPreferredSize(new Dimension(PANEL_WIDTH - 20, 100));
+        panel.add(scroll, BorderLayout.CENTER);
 
-        // Add/Remove buttons
-        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 5, 0));
-        addButton = new JButton("+");
-        addButton.setToolTipText("Add new VFO");
-        addButton.addActionListener(e -> addNewVFO());
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.CENTER, 5, 0));
+        JButton addBtn = new JButton("+");
+        addBtn.setToolTipText("Add VFO at center");
+        addBtn.addActionListener(e -> {
+            if (vfoManager != null) {
+                VFO vfo = vfoManager.createVFO(0, DemodulatorType.NFM);
+                if (vfo != null) vfoManager.setSelectedVFO(vfo);
+            }
+        });
 
-        removeButton = new JButton("-");
-        removeButton.setToolTipText("Remove selected VFO");
-        removeButton.addActionListener(e -> removeSelectedVFO());
+        removeBtn = new JButton("-");
+        removeBtn.setToolTipText("Remove selected VFO");
+        removeBtn.addActionListener(e -> {
+            if (vfoManager != null) {
+                VFO sel = vfoManager.getSelectedVFO();
+                if (sel != null) vfoManager.removeVFO(sel);
+            }
+        });
 
-        buttonPanel.add(addButton);
-        buttonPanel.add(removeButton);
-        panel.add(buttonPanel, BorderLayout.SOUTH);
+        buttons.add(addBtn);
+        buttons.add(removeBtn);
+        panel.add(buttons, BorderLayout.SOUTH);
 
         return panel;
     }
 
-    private JPanel createVFOControlsPanel() {
+    private JPanel createSettingsPanel() {
         JPanel panel = new JPanel(new GridBagLayout());
         panel.setBorder(BorderFactory.createTitledBorder(
-                BorderFactory.createEtchedBorder(),
-                "VFO Settings",
-                TitledBorder.LEFT,
-                TitledBorder.TOP));
+                BorderFactory.createEtchedBorder(), "Settings",
+                TitledBorder.LEFT, TitledBorder.TOP));
 
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.insets = new Insets(2, 5, 2, 5);
         gbc.fill = GridBagConstraints.HORIZONTAL;
 
-        // Frequency display
-        gbc.gridx = 0;
-        gbc.gridy = 0;
-        gbc.gridwidth = 2;
-        frequencyLabel = new JLabel("--- MHz");
-        frequencyLabel.setFont(new Font("Monospaced", Font.BOLD, 16));
-        frequencyLabel.setHorizontalAlignment(SwingConstants.CENTER);
-        panel.add(frequencyLabel, gbc);
+        // Frequency
+        gbc.gridx = 0; gbc.gridy = 0; gbc.gridwidth = 2;
+        freqLabel = new JLabel("--- MHz");
+        freqLabel.setFont(new Font("Monospaced", Font.BOLD, 16));
+        freqLabel.setHorizontalAlignment(SwingConstants.CENTER);
+        panel.add(freqLabel, gbc);
 
-        // Mode selector
-        gbc.gridy = 1;
-        gbc.gridwidth = 1;
-        gbc.gridx = 0;
+        // Mode
+        gbc.gridy = 1; gbc.gridwidth = 1; gbc.gridx = 0;
         panel.add(new JLabel("Mode:"), gbc);
-        gbc.gridx = 1;
-        gbc.weightx = 1.0;
-        modeSelector = new JComboBox<>(DemodulatorType.values());
-        modeSelector.addActionListener(e -> {
-            if (!updatingUI) {
-                applyModeChange();
-            }
+        gbc.gridx = 1; gbc.weightx = 1.0;
+        modeCombo = new JComboBox<>(DemodulatorType.values());
+        modeCombo.addActionListener(e -> {
+            if (!updating) applyMode();
         });
-        panel.add(modeSelector, gbc);
+        panel.add(modeCombo, gbc);
 
-        // Bandwidth spinner
-        gbc.gridy = 2;
-        gbc.gridx = 0;
-        gbc.weightx = 0;
-        panel.add(new JLabel("Bandwidth:"), gbc);
-        gbc.gridx = 1;
-        gbc.weightx = 1.0;
-        bandwidthSpinner = new JSpinner(new SpinnerNumberModel(10000, 100, 250000, 100));
-        bandwidthSpinner.addChangeListener(e -> {
-            if (!updatingUI) {
-                applyBandwidthChange();
-            }
+        // Bandwidth
+        gbc.gridy = 2; gbc.gridx = 0; gbc.weightx = 0;
+        panel.add(new JLabel("BW:"), gbc);
+        gbc.gridx = 1; gbc.weightx = 1.0;
+        bwSpinner = new JSpinner(new SpinnerNumberModel(10000, 100, 250000, 100));
+        bwSpinner.addChangeListener(e -> {
+            if (!updating) applyBandwidth();
         });
-        panel.add(bandwidthSpinner, gbc);
+        panel.add(bwSpinner, gbc);
 
-        // Gain slider
-        gbc.gridy = 3;
-        gbc.gridx = 0;
-        gbc.weightx = 0;
+        // Gain
+        gbc.gridy = 3; gbc.gridx = 0; gbc.weightx = 0;
         panel.add(new JLabel("Gain:"), gbc);
-        gbc.gridx = 1;
-        gbc.weightx = 1.0;
+        gbc.gridx = 1; gbc.weightx = 1.0;
         gainSlider = new JSlider(0, 200, 100);
-        gainSlider.setToolTipText("VFO gain (100 = unity)");
         gainSlider.addChangeListener(e -> {
-            if (!updatingUI) {
-                applyGainChange();
-            }
+            if (!updating) applyGain();
         });
         panel.add(gainSlider, gbc);
 
-        // Mute checkbox
-        gbc.gridy = 4;
-        gbc.gridx = 0;
-        gbc.gridwidth = 1;
-        muteCheckbox = new JCheckBox("Mute");
-        muteCheckbox.addActionListener(e -> {
-            if (!updatingUI) {
-                applyMuteChange();
-            }
+        // Mute / Enable
+        gbc.gridy = 4; gbc.gridx = 0; gbc.gridwidth = 1;
+        muteBox = new JCheckBox("Mute");
+        muteBox.addActionListener(e -> {
+            if (!updating) applyMute();
         });
-        panel.add(muteCheckbox, gbc);
+        panel.add(muteBox, gbc);
 
-        // Enable checkbox
         gbc.gridx = 1;
-        enableCheckbox = new JCheckBox("Enabled");
-        enableCheckbox.setSelected(true);
-        enableCheckbox.addActionListener(e -> {
-            if (!updatingUI) {
-                applyEnableChange();
-            }
+        enableBox = new JCheckBox("Enabled");
+        enableBox.setSelected(true);
+        enableBox.addActionListener(e -> {
+            if (!updating) applyEnable();
         });
-        panel.add(enableCheckbox, gbc);
+        panel.add(enableBox, gbc);
 
         return panel;
     }
 
-    /**
-     * Set the VFO manager to manage.
-     */
     public void setVFOManager(VFOManager manager) {
-        // Remove listener from old manager
         if (this.vfoManager != null) {
             this.vfoManager.removeListener(this);
         }
-
         this.vfoManager = manager;
-
-        // Add listener to new manager
         if (manager != null) {
             manager.addListener(this);
-            refreshVFOList();
         }
+        refreshList();
     }
 
-    /**
-     * Get the VFO manager.
-     */
-    public VFOManager getVFOManager() {
-        return vfoManager;
-    }
-
-    /**
-     * Set the center frequency (for display purposes).
-     */
-    public void setCenterFrequency(double frequency) {
-        this.centerFrequency = frequency;
-        updateControlsFromSelectedVFO();
-    }
-
-    /**
-     * Get the center frequency.
-     */
-    public double getCenterFrequency() {
-        return centerFrequency;
-    }
-
-    /**
-     * Set the default demodulator type for new VFOs.
-     */
-    public void setDefaultDemodType(DemodulatorType type) {
-        this.defaultDemodType = type;
-    }
-
-    /**
-     * Get the default demodulator type.
-     */
-    public DemodulatorType getDefaultDemodType() {
-        return defaultDemodType;
-    }
-
-    private void addNewVFO() {
-        if (vfoManager == null) return;
-
-        // Create VFO at center frequency
-        VFO vfo = vfoManager.createVFO(0, defaultDemodType);
-        if (vfo != null) {
-            vfoManager.setSelectedVFO(vfo);
-        }
-    }
-
-    private void removeSelectedVFO() {
-        if (vfoManager == null) return;
-
-        VFO selected = vfoManager.getSelectedVFO();
-        if (selected != null) {
-            vfoManager.removeVFO(selected);
-        }
-    }
-
-    private void applyModeChange() {
-        VFO vfo = getSelectedVFO();
-        if (vfo != null) {
-            DemodulatorType type = (DemodulatorType) modeSelector.getSelectedItem();
-            if (type != null) {
-                vfo.setDemodulatorType(type);
-                // Update bandwidth spinner limits
-                updateBandwidthSpinnerLimits(type);
+    private void refreshList() {
+        updating = true;
+        try {
+            listModel.clear();
+            if (vfoManager != null) {
+                for (VFO vfo : vfoManager.getVFOs()) {
+                    listModel.addElement(vfo);
+                }
+                VFO sel = vfoManager.getSelectedVFO();
+                if (sel != null) {
+                    vfoList.setSelectedValue(sel, true);
+                }
             }
+            updateSettings();
+        } finally {
+            updating = false;
         }
     }
 
-    private void applyBandwidthChange() {
-        VFO vfo = getSelectedVFO();
-        if (vfo != null) {
-            int bandwidth = (Integer) bandwidthSpinner.getValue();
-            vfo.setBandwidth(bandwidth);
+    private void updateSettings() {
+        updating = true;
+        try {
+            VFO vfo = vfoManager != null ? vfoManager.getSelectedVFO() : null;
+            boolean hasVfo = vfo != null;
+
+            modeCombo.setEnabled(hasVfo);
+            bwSpinner.setEnabled(hasVfo);
+            gainSlider.setEnabled(hasVfo);
+            muteBox.setEnabled(hasVfo);
+            enableBox.setEnabled(hasVfo);
+            removeBtn.setEnabled(hasVfo);
+
+            if (hasVfo) {
+                double freqMHz = (freqConverter.getCenterFrequency() + vfo.getFrequencyOffset()) / 1_000_000.0;
+                freqLabel.setText(String.format("%.4f MHz", freqMHz));
+                modeCombo.setSelectedItem(vfo.getDemodulatorType());
+
+                SpinnerNumberModel model = (SpinnerNumberModel) bwSpinner.getModel();
+                model.setMinimum(vfo.getDemodulatorType().getMinBandwidth());
+                model.setMaximum(vfo.getDemodulatorType().getMaxBandwidth());
+                bwSpinner.setValue(vfo.getBandwidth());
+
+                gainSlider.setValue((int) (vfo.getGain() * 100));
+                muteBox.setSelected(vfo.isMuted());
+                enableBox.setSelected(vfo.isEnabled());
+            } else {
+                freqLabel.setText("--- MHz");
+            }
+        } finally {
+            updating = false;
         }
     }
 
-    private void applyGainChange() {
-        VFO vfo = getSelectedVFO();
-        if (vfo != null) {
-            float gain = gainSlider.getValue() / 100.0f;
-            vfo.setGain(gain);
-        }
-    }
-
-    private void applyMuteChange() {
-        VFO vfo = getSelectedVFO();
-        if (vfo != null) {
-            vfo.setMuted(muteCheckbox.isSelected());
-        }
-    }
-
-    private void applyEnableChange() {
-        VFO vfo = getSelectedVFO();
-        if (vfo != null) {
-            vfo.setEnabled(enableCheckbox.isSelected());
-        }
-    }
-
-    private VFO getSelectedVFO() {
+    private VFO selected() {
         return vfoManager != null ? vfoManager.getSelectedVFO() : null;
     }
 
-    private void refreshVFOList() {
-        updatingUI = true;
-        try {
-            vfoListModel.clear();
-            if (vfoManager != null) {
-                for (VFO vfo : vfoManager.getVFOs()) {
-                    vfoListModel.addElement(vfo);
-                }
-
-                // Restore selection
-                VFO selected = vfoManager.getSelectedVFO();
-                if (selected != null) {
-                    vfoList.setSelectedValue(selected, true);
-                }
-            }
-            updateControlsFromSelectedVFO();
-        } finally {
-            updatingUI = false;
+    private void applyMode() {
+        VFO vfo = selected();
+        if (vfo != null) {
+            vfo.setDemodulatorType((DemodulatorType) modeCombo.getSelectedItem());
         }
     }
 
-    private void updateControlsFromSelectedVFO() {
-        updatingUI = true;
-        try {
-            VFO vfo = getSelectedVFO();
-            boolean hasSelection = vfo != null;
-
-            // Enable/disable controls
-            modeSelector.setEnabled(hasSelection);
-            bandwidthSpinner.setEnabled(hasSelection);
-            gainSlider.setEnabled(hasSelection);
-            muteCheckbox.setEnabled(hasSelection);
-            enableCheckbox.setEnabled(hasSelection);
-            removeButton.setEnabled(hasSelection);
-
-            if (hasSelection) {
-                // Update frequency display
-                double freqMHz = (centerFrequency + vfo.getFrequencyOffset()) / 1_000_000.0;
-                frequencyLabel.setText(String.format("%.4f MHz", freqMHz));
-
-                // Update mode selector
-                modeSelector.setSelectedItem(vfo.getDemodulatorType());
-
-                // Update bandwidth spinner
-                updateBandwidthSpinnerLimits(vfo.getDemodulatorType());
-                bandwidthSpinner.setValue(vfo.getBandwidth());
-
-                // Update gain slider
-                gainSlider.setValue((int) (vfo.getGain() * 100));
-
-                // Update checkboxes
-                muteCheckbox.setSelected(vfo.isMuted());
-                enableCheckbox.setSelected(vfo.isEnabled());
-            } else {
-                frequencyLabel.setText("--- MHz");
-            }
-        } finally {
-            updatingUI = false;
+    private void applyBandwidth() {
+        VFO vfo = selected();
+        if (vfo != null) {
+            vfo.setBandwidth((Integer) bwSpinner.getValue());
         }
     }
 
-    private void updateBandwidthSpinnerLimits(DemodulatorType type) {
-        SpinnerNumberModel model = (SpinnerNumberModel) bandwidthSpinner.getModel();
-        model.setMinimum(type.getMinBandwidth());
-        model.setMaximum(type.getMaxBandwidth());
+    private void applyGain() {
+        VFO vfo = selected();
+        if (vfo != null) {
+            vfo.setGain(gainSlider.getValue() / 100.0f);
+        }
     }
 
-    // ========== VFOManagerListener Implementation ==========
+    private void applyMute() {
+        VFO vfo = selected();
+        if (vfo != null) {
+            vfo.setMuted(muteBox.isSelected());
+        }
+    }
+
+    private void applyEnable() {
+        VFO vfo = selected();
+        if (vfo != null) {
+            vfo.setEnabled(enableBox.isSelected());
+        }
+    }
+
+    // ========== VFOManagerListener ==========
 
     @Override
     public void onVFOAdded(VFO vfo) {
-        refreshVFOList();
+        refreshList();
     }
 
     @Override
     public void onVFORemoved(VFO vfo) {
-        refreshVFOList();
+        refreshList();
     }
 
     @Override
     public void onVFOChanged(VFO vfo) {
-        // Update the list to refresh display
         vfoList.repaint();
-        // Update controls if this is the selected VFO
-        if (vfo == getSelectedVFO()) {
-            updateControlsFromSelectedVFO();
+        if (vfo == selected()) {
+            updateSettings();
         }
     }
 
     @Override
     public void onVFOSelectionChanged(VFO selectedVfo) {
-        updatingUI = true;
+        updating = true;
         try {
             if (selectedVfo != null) {
                 vfoList.setSelectedValue(selectedVfo, true);
             } else {
                 vfoList.clearSelection();
             }
-            updateControlsFromSelectedVFO();
+            updateSettings();
         } finally {
-            updatingUI = false;
+            updating = false;
         }
     }
 
-    /**
-     * Custom cell renderer for VFO list items.
-     */
-    private class VFOListCellRenderer extends DefaultListCellRenderer {
+    private class VFOCellRenderer extends DefaultListCellRenderer {
         @Override
         public Component getListCellRendererComponent(JList<?> list, Object value,
                 int index, boolean isSelected, boolean cellHasFocus) {
-
             super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
 
             if (value instanceof VFO vfo) {
-                double freqMHz = (centerFrequency + vfo.getFrequencyOffset()) / 1_000_000.0;
-                String text = String.format("%s - %.3f MHz [%s]",
-                        vfo.getName(),
-                        freqMHz,
-                        vfo.getDemodulatorType().getDisplayName());
-                setText(text);
+                double freqMHz = (freqConverter.getCenterFrequency() + vfo.getFrequencyOffset()) / 1_000_000.0;
+                setText(String.format("%s %.3f [%s]", vfo.getName(), freqMHz,
+                        vfo.getDemodulatorType().getDisplayName()));
 
-                // Show VFO color indicator
                 if (!isSelected) {
                     Color c = vfo.getColor();
                     setBackground(new Color(c.getRed(), c.getGreen(), c.getBlue(), 50));
                 }
 
-                // Dim if muted or disabled
                 if (vfo.isMuted() || !vfo.isEnabled()) {
                     setForeground(Color.GRAY);
                 }
