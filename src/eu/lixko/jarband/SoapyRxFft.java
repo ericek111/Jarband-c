@@ -10,7 +10,6 @@ import java.util.ArrayList;
 
 import javax.sound.sampled.LineUnavailableException;
 import javax.swing.JButton;
-import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -22,10 +21,11 @@ import javax.swing.event.ChangeListener;
 
 import eu.lixko.jarband.audio.AudioOutput;
 import eu.lixko.jarband.dsp.ComplexSampleBlock;
-import eu.lixko.jarband.dsp.DemodulatorType;
 import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
 import eu.lixko.jarband.gui.SettingsPanel;
+import eu.lixko.jarband.gui.VFOOverlayHandler;
+import eu.lixko.jarband.gui.VFOPanel;
 import eu.lixko.jarband.gui.WaterfallPanel;
 import eu.lixko.jarband.swing.RangeSlider;
 import eu.lixko.jsoapy.soapy.Converters_h;
@@ -45,6 +45,7 @@ public class SoapyRxFft extends JFrame {
 
 	WaterfallPanel waterfall;
 	VFOManager vfoManager;
+	VFOPanel vfoPanel;
 	AudioOutput audioOutput;
 	double sampleRate = 10_000_000.0;
 	double centerFrequency = 100_000_000.0;
@@ -59,12 +60,47 @@ public class SoapyRxFft extends JFrame {
         vfoManager = new VFOManager(sampleRate, AUDIO_SAMPLE_RATE);
         audioOutput = new AudioOutput(AUDIO_SAMPLE_RATE, true); // Stereo output
 
-        // Connect VFO manager to waterfall
-        waterfall.setVFOManager(vfoManager);
-        waterfall.setSampleRate(sampleRate);
-        waterfall.setCenterFrequency(centerFrequency);
+        // Initialize VFO panel
+        vfoPanel = new VFOPanel(vfoManager);
+        vfoPanel.setCenterFrequency(centerFrequency);
+
+        // Create VFO overlay handler - connects waterfall display with VFO interaction
+        VFOOverlayHandler overlayHandler = new VFOOverlayHandler(
+            vfoManager,
+            new VFOOverlayHandler.FrequencyConverter() {
+                @Override
+                public double pixelToFrequencyOffset(int pixelX) {
+                    return WaterfallPanel.calculateFrequencyOffset(
+                        pixelX, waterfall.getWidth(), sampleRate,
+                        waterfall.getOffsetFactor(), waterfall.getZoomFactor());
+                }
+                @Override
+                public int frequencyOffsetToPixel(double frequencyOffset) {
+                    double normalizedFreq = frequencyOffset / (sampleRate / 2.0);
+                    double viewLeft = waterfall.getOffsetFactor() - waterfall.getZoomFactor();
+                    double normalizedX = (normalizedFreq - viewLeft) / (2.0 * waterfall.getZoomFactor());
+                    return (int) (normalizedX * waterfall.getWidth());
+                }
+                @Override
+                public double pixelDeltaToFrequency(int deltaPixels) {
+                    double viewWidth = 2.0 * waterfall.getZoomFactor() * (sampleRate / 2.0);
+                    return (deltaPixels / (double) waterfall.getWidth()) * viewWidth;
+                }
+            },
+            waterfall
+        );
+
+        overlayHandler.setCreationListener(frequencyOffset -> {
+            VFO newVfo = vfoManager.createVFO(frequencyOffset, vfoPanel.getDefaultDemodType());
+            if (newVfo != null) {
+                vfoManager.setSelectedVFO(newVfo);
+            }
+        });
+
+        waterfall.setOverlayHandler(overlayHandler);
 
         add(waterfall, BorderLayout.CENTER);
+        add(vfoPanel, BorderLayout.EAST);
 
         // ========== FFT Controls ==========
         JLabel sizeLabel = new JLabel("Size: ");
@@ -124,24 +160,11 @@ public class SoapyRxFft extends JFrame {
         fftControls.add(zoomSlider);
         fftControls.add(minmaxPanel);
 
-        // ========== VFO Controls ==========
-        JPanel vfoControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 5));
+        // ========== Audio Controls ==========
+        JPanel audioControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 5));
 
-        // Demodulator type selector
-        JLabel modeLabel = new JLabel("Mode:");
-        JComboBox<DemodulatorType> modeSelector = new JComboBox<>(DemodulatorType.values());
-        modeSelector.setSelectedItem(DemodulatorType.NFM);
-        modeSelector.addActionListener(e -> {
-            DemodulatorType selectedType = (DemodulatorType) modeSelector.getSelectedItem();
-            waterfall.setDefaultDemodType(selectedType);
-            VFO selectedVfo = vfoManager.getSelectedVFO();
-            if (selectedVfo != null) {
-                selectedVfo.setDemodulatorType(selectedType);
-            }
-        });
-
-        // Volume slider
-        JLabel volumeLabel = new JLabel("Volume:");
+        // Master volume slider
+        JLabel volumeLabel = new JLabel("Master Volume:");
         JSlider volumeSlider = new JSlider(JSlider.HORIZONTAL, 0, 100, 50);
         volumeSlider.addChangeListener(e -> {
             float volume = volumeSlider.getValue() / 100.0f;
@@ -155,28 +178,16 @@ public class SoapyRxFft extends JFrame {
             muteButton.setText(audioOutput.isMuted() ? "Unmute" : "Mute");
         });
 
-        // Delete VFO button
-        JButton deleteVfoButton = new JButton("Delete VFO");
-        deleteVfoButton.addActionListener(e -> {
-            VFO selectedVfo = vfoManager.getSelectedVFO();
-            if (selectedVfo != null) {
-                vfoManager.removeVFO(selectedVfo);
-            }
-        });
-
-        vfoControls.add(modeLabel);
-        vfoControls.add(modeSelector);
-        vfoControls.add(volumeLabel);
-        vfoControls.add(volumeSlider);
-        vfoControls.add(muteButton);
-        vfoControls.add(deleteVfoButton);
+        audioControls.add(volumeLabel);
+        audioControls.add(volumeSlider);
+        audioControls.add(muteButton);
 
         // ========== Help Label ==========
         JLabel helpLabel = new JLabel("  Double-click: Create VFO | Drag center: Retune | Drag edges: Resize | Right-click: Delete");
 
         // ========== Bottom Panel ==========
         JPanel bottomPanel = new JPanel(new BorderLayout());
-        bottomPanel.add(vfoControls, BorderLayout.NORTH);
+        bottomPanel.add(audioControls, BorderLayout.NORTH);
         bottomPanel.add(fftControls, BorderLayout.CENTER);
         bottomPanel.add(helpLabel, BorderLayout.SOUTH);
 
@@ -203,6 +214,10 @@ public class SoapyRxFft extends JFrame {
 
 	public AudioOutput getAudioOutput() {
 		return this.audioOutput;
+	}
+
+	public VFOPanel getVFOPanel() {
+		return this.vfoPanel;
 	}
 
 	public static void main(String[] args) {
