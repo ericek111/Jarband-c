@@ -1,13 +1,8 @@
 package eu.lixko.jarband.gui;
 
-import java.awt.BasicStroke;
-import java.awt.Color;
-import java.awt.Cursor;
 import java.awt.Dimension;
-import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
-import java.awt.RenderingHints;
 import java.awt.event.ComponentEvent;
 import java.awt.event.ComponentListener;
 import java.awt.event.MouseEvent;
@@ -29,20 +24,27 @@ import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
 import eu.lixko.jarband.FFT;
-import eu.lixko.jarband.dsp.DemodulatorType;
-import eu.lixko.jarband.dsp.VFO;
-import eu.lixko.jarband.dsp.VFOManager;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
+/**
+ * A panel that displays an FFT waterfall spectrogram.
+ *
+ * Responsibilities:
+ * - Render scrolling FFT waterfall display
+ * - Handle zoom and pan operations
+ * - Provide frequency/pixel coordinate conversions
+ *
+ * Overlay support (e.g., VFO overlays) is delegated to an external handler.
+ */
 @SuppressWarnings("serial")
 public class WaterfallPanel extends JPanel implements ComponentListener, MouseMotionListener, MouseListener, MouseWheelListener {
-    
-	private BufferedImage waterfallImage; // BufferedImage to hold the waterfall data
+
+	private BufferedImage waterfallImage;
     private final int WATERFALL_RESOLUTION = 1000000;
     private int[] palette = new int[WATERFALL_RESOLUTION];
-    
+
     private Object waterfallSyncObj = new Object();
     private float waterfallMin = 0.0f;
     private float waterfallMax = 1.0f;
@@ -53,93 +55,38 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     protected final AtomicBoolean zoomWorkAvailable = new AtomicBoolean(false);
     protected final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private ReentrantReadWriteLock resizingLock = new ReentrantReadWriteLock();
-    
+
     private int lastX = -1;
-    
+
     protected double offsetFactor = 0.0;
-    protected double viewBandwidth = 0.0; // actual bandwidth displayed
-	protected double viewZoom; // linearized representation of the current zoom (e. g. percentage on a slider)
+    protected double viewBandwidth = 0.0;
+	protected double viewZoom;
 	private double zoomFactor;
-
 	private double rawZoomLevel;
-
-    // ========== VFO Overlay Support ==========
-
-    /** VFO manager for managing virtual receivers */
-    private VFOManager vfoManager;
-
-    /** Cached VFO overlay image (ARGB with transparency) */
-    private BufferedImage vfoOverlayImage;
-
-    /** Flag indicating the VFO overlay needs to be redrawn */
-    private volatile boolean vfoOverlayDirty = true;
 
     /** Sample rate in Hz (for frequency calculations) */
     private double sampleRate = 10_000_000.0;
 
-    /** VFO currently being dragged */
-    private VFO dragVfo = null;
-
-    /** Drag mode: -1 = left edge, 0 = center, 1 = right edge */
-    private int dragMode = 0;
-
-    /** Starting frequency offset when drag began */
-    private double dragStartOffset = 0;
-
-    /** Starting bandwidth when drag began */
-    private int dragStartBandwidth = 0;
-
-    /** X position when drag began */
-    private int dragStartX = 0;
-
-    /** Tolerance in pixels for edge detection */
-    private static final int EDGE_TOLERANCE_PX = 8;
-
-    /** Height of VFO overlay in pixels */
-    private static final int VFO_OVERLAY_HEIGHT = 60;
-
-    /** Font for VFO labels */
-    private static final Font VFO_FONT = new Font("SansSerif", Font.PLAIN, 11);
-
-    /** Pre-allocated strokes for VFO rendering */
-    private static final BasicStroke VFO_STROKE_THIN = new BasicStroke(1.0f);
-    private static final BasicStroke VFO_STROKE_MEDIUM = new BasicStroke(2.0f);
-
-    /** Listener for VFO creation events from waterfall interaction */
-    private VFOCreationListener vfoCreationListener;
+    /** Optional overlay handler for drawing overlays on top of the waterfall */
+    private VFOOverlayHandler overlayHandler;
 
     public WaterfallPanel(int width, int height) {
     	this.addComponentListener(this);
-    	
+
         this.waterfallImage = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-
-        // Set the preferred size of the panel
         setPreferredSize(new Dimension(width, height));
-
-        // Enable double buffering
         setDoubleBuffered(false);
-        
+
         fftData = new float[height][4096];
         fftSizes = new int[fftData.length];
-        
-        this.updatePalette(new int[] { // classic
-    		0x000020,
-    		0x000030,
-    		0x000050,
-    		0x000091,
-    		0x1E90FF,
-    		0xFFFFFF,
-    		0xFFFF00,
-    		0xFE6D16,
-    		0xFE6D16,
-    		0xFF0000,
-    		0xFF0000,
-    		0xC60000,
-    		0x9F0000,
-    		0x750000,
-    		0x4A0000
+
+        this.updatePalette(new int[] {
+    		0x000020, 0x000030, 0x000050, 0x000091,
+    		0x1E90FF, 0xFFFFFF, 0xFFFF00, 0xFE6D16,
+    		0xFE6D16, 0xFF0000, 0xFF0000, 0xC60000,
+    		0x9F0000, 0x750000, 0x4A0000
         });
-        
+
         zoomWorker = new Thread(() -> {
         	while (!shuttingDown.get()) {
 	        	synchronized (zoomWorkAvailable) {
@@ -151,10 +98,9 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	        	}
 	        	while (zoomWorkAvailable.get()) {
     				zoomWorkAvailable.set(false);
-    				
     				resizingLock.readLock().lock();
     				try {
-    					doFullUpdateWork();    					
+    					doFullUpdateWork();
     				} finally {
     					resizingLock.readLock().unlock();
     				}
@@ -170,57 +116,38 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 	    	WritableRaster raster = waterfallImage.getRaster();
 	    	DataBuffer rasterBuf = raster.getDataBuffer();
 	    	int[] imageData = ((DataBufferInt) rasterBuf).getData();
-	
-	    	// raster.setPixels(0, 0, raster.getWidth(), raster.getHeight() - 1, raster.getPixels(0, 1, raster.getWidth(), raster.getHeight() - 1, (int[]) null));
-	    	
-	    	if (false) {
-	    		// scroll upwards: 
-	        	System.arraycopy(imageData, raster.getWidth(), imageData, 0, raster.getWidth() * (raster.getHeight() - 1));
-	    	} else {
-	    		// scroll downwards
-	        	System.arraycopy(imageData, 0, imageData, raster.getWidth(), raster.getWidth() * (raster.getHeight() - 1));
-	    	}
-	    	
+
+	    	// scroll downwards
+	    	System.arraycopy(imageData, 0, imageData, raster.getWidth(), raster.getWidth() * (raster.getHeight() - 1));
+
 	    	final int fftSize = (int) fftGen.getSize();
 	    	currentLine %= this.fftData.length;
-	    	
-	    	// saving memory at the cost of extra allocations when changing the FFT size often.
+
 	    	if (this.fftData[currentLine].length != fftSize) {
 	    		this.fftData[currentLine] = new float[fftSize];
 	    	}
-	    	
+
 	    	MemorySegment.copy(fftGen.fft_out, ValueLayout.JAVA_FLOAT, 0, this.fftData[currentLine], fftSize / 2, fftSize / 2);
 	    	MemorySegment.copy(fftGen.fft_out, ValueLayout.JAVA_FLOAT, fftSize * Float.BYTES / 2, this.fftData[currentLine], 0, fftSize / 2);
 	    	fftSizes[currentLine] = fftSize;
 	    	drawFftLine(imageData, currentLine, 0, 0, waterfallImage.getWidth());
-	    	
+
 	    	currentLine = (currentLine + 1) % this.fftData.length;
-	    	
 	    	repaint();
 		} finally {
 			resizingLock.readLock().unlock();
 		}
 	}
 
-    /**
-     * Draw an FFT line (or a portion of it) to the image buffer.
-     *
-     * @param imageData the image pixel buffer
-     * @param fftIdx index into the FFT data circular buffer
-     * @param yPos Y position (line) in the image
-     * @param startPx starting pixel X (inclusive)
-     * @param endPx ending pixel X (exclusive)
-     */
     private void drawFftLine(int imageData[], int fftIdx, int yPos, int startPx, int endPx) {
     	float dataRange = waterfallMax - waterfallMin;
-
     	int waterfallWidth = waterfallImage.getWidth();
     	int yIdx = waterfallImage.getWidth() * yPos;
     	if (waterfallWidth == 0 || startPx >= endPx)
     		return;
 
     	float[] fftLineBuf = this.fftData[fftIdx];
-    	int fftSize = fftSizes[fftIdx]; // fftLineBuf.length;
+    	int fftSize = fftSizes[fftIdx];
 
     	int drawDataSize, drawDataStart;
     	synchronized(waterfallSyncObj) {
@@ -229,7 +156,6 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     	}
 
     	final VectorSpecies<Float> species = FloatVector.SPECIES_PREFERRED;
-
     	double searchStep = ((double) drawDataSize / waterfallWidth);
     	double searchCursor = (double) drawDataStart + startPx * searchStep;
 
@@ -239,14 +165,11 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     		searchCursor += searchStep;
     		int searchEnd = Math.min(fftSize - 1, (int) Math.ceil(searchCursor));
 
-			// int simdEnd = species.loopBound(searchEnd); // this would need aligned searchStart
 			int simdDiff = searchEnd - searchStart;
 			int simdCount = simdDiff - simdDiff % species.length();
 
-			// FloatVector vr = FloatVector.broadcast(species, maxVal);
-			if (simdCount > 0 && simdDiff >= species.length()) { // don't vectorize if it's not worth it
+			if (simdCount > 0 && simdDiff >= species.length()) {
 				int simdEnd = searchStart + simdCount;
-
 				FloatVector vr = FloatVector.fromArray(species, fftLineBuf, searchStart);
 				searchStart += species.length();
 				for (; searchStart < simdEnd; searchStart += species.length()) {
@@ -265,28 +188,23 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
        		float ampl = maxVal;
 			float pixel = (Math.clamp(ampl, waterfallMin, waterfallMax) - waterfallMin) / dataRange;
-
 			int paletteIdx = Math.clamp((int) (pixel * palette.length), 0, palette.length - 1);
 			imageData[yIdx + px] = palette[paletteIdx];
     	}
     }
 
-    /**
-     * @param pixelDelta number of pixels to shift (positive = panning right, negative = panning left)
-     */
     private void doIncrementalUpdateWork(int pixelDelta) {
         if (pixelDelta == 0)
             return;
 
         WritableRaster raster = waterfallImage.getRaster();
         int[] imageData = ((DataBufferInt) raster.getDataBuffer()).getData();
-
         int width = raster.getWidth();
         int height = raster.getHeight();
 
         int shift = Math.abs(pixelDelta);
         if (shift >= (width * 0.9f)) {
-            doFullUpdateWork(); // if the waterfall was panned more than 90 % of its width
+            doFullUpdateWork();
             return;
         }
 
@@ -295,16 +213,14 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         int stripStart = pixelDelta > 0 ? width - shift : 0;
         int stripEnd = pixelDelta > 0 ? width : shift;
 
-        // shift existing pixels horizontally
         for (int y = 0; y < height; y++) {
             int rowStart = y * width;
             System.arraycopy(imageData, rowStart + srcOffset, imageData, rowStart + dstOffset, width - shift);
         }
 
-        // render only the newly visible strip for all FFT lines
         for (int i = this.fftData.length - 1; i > 0; i--) {
             if (zoomWorkAvailable.get())
-                return; // bail, the user has changed the waterfall settings again 
+                return;
 
             int fftIdx = (currentLine + i) % this.fftData.length;
             int yPos = height - 1 - i;
@@ -320,28 +236,19 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     		zoomWorkAvailable.notify();
 		}
     }
-    
+
     private void doFullUpdateWork() {
     	WritableRaster raster = waterfallImage.getRaster();
     	DataBuffer rasterBuf = raster.getDataBuffer();
     	int[] imageData = ((DataBufferInt) rasterBuf).getData();
-    	
-    	long t1 = System.nanoTime();
+
     	for (int i = this.fftData.length - 1; i > 0; i--) {
     		if (zoomWorkAvailable.get())
-    			return; // bail, the user has changed the waterfall settings again
-
-    		drawFftLine(imageData, (currentLine + i) % this.fftData.length, raster.getHeight() - 1 - i, 0, waterfallImage.getWidth());    		
+    			return;
+    		drawFftLine(imageData, (currentLine + i) % this.fftData.length, raster.getHeight() - 1 - i, 0, waterfallImage.getWidth());
     	}
-    	long took = System.nanoTime() - t1;
-    	// System.out.println("Full update took: " + (took / 1000000) + " ms");
-    	// repaint();
     }
 
-    /**
-     * @param offset
-     * @param incrementalPan if true, use fast incremental pan (shift pixels + in-paint edges)
-     */
     public void setViewOffset(double offset, boolean incrementalPan) {
         int pixelDelta = 0;
         int waterfallWidth = waterfallImage != null ? waterfallImage.getWidth() : 0;
@@ -354,19 +261,18 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             if (this.offsetFactor + this.zoomFactor > 1.0) {
                 this.offsetFactor = 1.0 - this.zoomFactor;
             }
-
             if (this.offsetFactor - this.zoomFactor < -1.0) {
                 this.offsetFactor = -1.0 + this.zoomFactor;
             }
-
             if (incrementalPan) {
                 double offsetDelta = this.offsetFactor - oldOffset;
-                // Convert offset delta to pixels: the full view spans 2 * zoomFactor -> waterfallWidth pixels.
                 pixelDelta = (int) Math.round(offsetDelta * waterfallWidth / (2.0 * this.zoomFactor));
             }
         }
 
-        invalidateVfoOverlay();
+        if (overlayHandler != null) {
+            overlayHandler.invalidateOverlay();
+        }
 
         if (incrementalPan && pixelDelta != 0 && Math.abs(pixelDelta) < (waterfallWidth * 0.9f)) {
             resizingLock.readLock().lock();
@@ -380,41 +286,36 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         }
         repaint();
     }
-    
+
     public double getViewOffset() {
     	synchronized(waterfallSyncObj) {
     		return this.offsetFactor;
     	}
     }
-    
+
     public void setZoomLevel(double zoomLevel) {
     	this.setZoomLevel(zoomLevel, 0.5);
     }
-    
+
     public void setZoomLevel(double zoomLevel, double targetPoint) {
     	synchronized(waterfallSyncObj) {
 	    	zoomLevel = Math.clamp(zoomLevel, 0.0, 1.0);
-	    	
             double left = this.offsetFactor - this.zoomFactor;
             double target = left + 2.0 * this.zoomFactor * targetPoint;
-
             double newZoom = Math.pow(zoomLevel, 3);
             double newViewOffset = target - 2.0 * newZoom * targetPoint + newZoom;
-            
 	    	this.rawZoomLevel = zoomLevel;
 	        this.zoomFactor = newZoom;
 	        this.setViewOffset(newViewOffset, false);
     	}
-    	
     	doFullUpdate();
     	repaint();
     }
-   
-    
+
     public double getRawZoomLevel() {
     	return this.rawZoomLevel;
     }
-    
+
     public double getRealZoomFactor() {
     	synchronized(waterfallSyncObj) {
     		return this.zoomFactor;
@@ -432,161 +333,26 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         doFullUpdate();
         repaint();
     }
-    
+
     public float getMinValue() {
     	return this.waterfallMin;
     }
-    
+
     public float getMaxValue() {
     	return this.waterfallMax;
-    }
-
-    /**
-     * Mark the VFO overlay as dirty, requiring a redraw on next paint.
-     * Call this when VFO state, zoom, pan, or center frequency changes.
-     */
-    private void invalidateVfoOverlay() {
-        vfoOverlayDirty = true;
-    }
-
-    /**
-     * Redraw the VFO overlay into the cached image.
-     */
-    private void redrawVfoOverlay() {
-        int w = getWidth();
-        int h = getHeight();
-        if (w <= 0 || h <= 0) return;
-
-        // Create or recreate the overlay image if size changed
-        if (vfoOverlayImage == null || vfoOverlayImage.getWidth() != w || vfoOverlayImage.getHeight() != h) {
-            vfoOverlayImage = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB_PRE);
-        }
-
-        // Clear the overlay (fully transparent)
-        Graphics2D g2d = vfoOverlayImage.createGraphics();
-        g2d.setComposite(java.awt.AlphaComposite.Clear);
-        g2d.fillRect(0, 0, w, h);
-        g2d.setComposite(java.awt.AlphaComposite.SrcOver);
-
-        // Draw VFOs with antialiasing
-        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        drawVFOs(g2d);
-        g2d.dispose();
-
-        vfoOverlayDirty = false;
     }
 
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
-
-        // Draw the buffered image
         g.drawImage(waterfallImage, 0, 0, null);
 
-        // Draw VFO overlays from cache
-        if (vfoManager != null) {
-            if (vfoOverlayDirty || vfoOverlayImage == null) {
-                redrawVfoOverlay();
-            }
-            if (vfoOverlayImage != null) {
-                g.drawImage(vfoOverlayImage, 0, 0, null);
-            }
+        // Draw overlay if handler is set
+        if (overlayHandler != null) {
+            overlayHandler.drawOverlay((Graphics2D) g, getWidth(), getHeight());
         }
     }
 
-    /**
-     * Draw all VFO overlays on the waterfall.
-     */
-    private void drawVFOs(Graphics2D g) {
-        if (vfoManager == null) return;
-
-        for (VFO vfo : vfoManager.getVFOs()) {
-            drawVFO(g, vfo);
-        }
-    }
-
-    /**
-     * Draw a single VFO overlay.
-     */
-    private void drawVFO(Graphics2D g, VFO vfo) {
-        // Calculate pixel positions for VFO edges
-        int leftPx = frequencyOffsetToPixel(vfo.getLeftEdge());
-        int rightPx = frequencyOffsetToPixel(vfo.getRightEdge());
-        int centerPx = frequencyOffsetToPixel(vfo.getFrequencyOffset());
-
-        // Clamp to visible area
-        if (rightPx < 0 || leftPx > getWidth()) {
-            return; // VFO is outside visible area
-        }
-
-        leftPx = Math.max(0, leftPx);
-        rightPx = Math.min(getWidth(), rightPx);
-
-        // Get VFO color
-        Color baseColor = vfo.getColor();
-        Color fillColor = new Color(baseColor.getRed(), baseColor.getGreen(),
-                baseColor.getBlue(), vfo.isSelected() ? 80 : 50);
-        Color borderColor = new Color(baseColor.getRed(), baseColor.getGreen(),
-                baseColor.getBlue(), vfo.isSelected() ? 255 : 180);
-
-        // Draw filled region
-        g.setColor(fillColor);
-        g.fillRect(leftPx, 0, rightPx - leftPx, VFO_OVERLAY_HEIGHT);
-
-        // Draw passband overlay on waterfall (semi-transparent)
-        Color waterfallFill = new Color(baseColor.getRed(), baseColor.getGreen(),
-                baseColor.getBlue(), 30);
-        g.setColor(waterfallFill);
-        g.fillRect(leftPx, VFO_OVERLAY_HEIGHT, rightPx - leftPx, getHeight() - VFO_OVERLAY_HEIGHT);
-
-        // Draw border
-        g.setColor(borderColor);
-        g.setStroke(vfo.isSelected() ? VFO_STROKE_MEDIUM : VFO_STROKE_THIN);
-        g.drawRect(leftPx, 0, rightPx - leftPx, VFO_OVERLAY_HEIGHT);
-
-        // Draw center line
-        if (centerPx >= 0 && centerPx <= getWidth()) {
-            g.setStroke(VFO_STROKE_THIN);
-            g.drawLine(centerPx, 0, centerPx, getHeight());
-        }
-
-        // Draw edge lines (for dragging)
-        g.setStroke(VFO_STROKE_MEDIUM);
-        if (leftPx >= 0) {
-            g.drawLine(leftPx, 0, leftPx, VFO_OVERLAY_HEIGHT);
-        }
-        if (rightPx <= getWidth()) {
-            g.drawLine(rightPx, 0, rightPx, VFO_OVERLAY_HEIGHT);
-        }
-
-        // Draw label (mode name and bandwidth)
-        g.setFont(VFO_FONT);
-        String label = vfo.getDemodulatorType().getDisplayName();
-        String bwStr = formatBandwidth(vfo.getBandwidth());
-
-        int labelX = leftPx + 4;
-        int labelY = 14;
-
-        // Background for label
-        g.setColor(new Color(0, 0, 0, 150));
-        g.fillRect(labelX - 2, labelY - 11, g.getFontMetrics().stringWidth(label) + 4, 14);
-        g.fillRect(labelX - 2, labelY + 3, g.getFontMetrics().stringWidth(bwStr) + 4, 14);
-
-        g.setColor(Color.WHITE);
-        g.drawString(label, labelX, labelY);
-        g.drawString(bwStr, labelX, labelY + 14);
-    }
-
-    /**
-     * Format bandwidth for display.
-     */
-    private static String formatBandwidth(int bandwidthHz) {
-        if (bandwidthHz >= 1000) {
-            return String.format("%.1f kHz", bandwidthHz / 1000.0);
-        }
-        return bandwidthHz + " Hz";
-    }
-    
     public void updatePalette(int[] colors) {
     	float[][] frac = new float[colors.length][3];
     	for (int i = 0; i < colors.length; i++) {
@@ -594,10 +360,8 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     		frac[i][1] = ((colors[i] >> 8) & 0xFF);
     		frac[i][2] = ((colors[i] >> 16) & 0xFF);
     	}
-    	
-    	// System.out.println(" ==== ");
+
     	for (int i = 0; i < palette.length; i++) {
-    		
     		int lowerId = (int) Math.floor(((float) i / palette.length) * colors.length);
     		int upperId = (int) Math.ceil(((float) i / palette.length) * colors.length);
     		lowerId = Math.clamp(lowerId, 0, colors.length - 1);
@@ -607,22 +371,18 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             float g = (frac[lowerId][1] * (1.0f - ratio)) + (frac[upperId][1] * ratio);
             float b = (frac[lowerId][2] * (1.0f - ratio)) + (frac[upperId][2] * ratio);
             palette[i] = ((int) b << 16) | ((int) g << 8) | ((int) r);
-            if (i % 10000 == 0) {
-            	// System.out.println(i + ": lowerId: " + lowerId + " upperId: " + upperId + " ratio: " + ratio + " / " + r + " / " + g + " / " + b);
-            }
     	}
     }
 
 	@Override
 	public void componentResized(ComponentEvent e) {
 		float[][] newData = Arrays.copyOf(this.fftData, this.getHeight());
-		for (int i = this.fftData.length; i < newData.length; i++) { // fill the new empty slots with float buffers
-			newData[i] = new float[fftSizes[currentLine]]; // the current line seems like a good starting point for the buffer size
+		for (int i = this.fftData.length; i < newData.length; i++) {
+			newData[i] = new float[fftSizes[currentLine]];
 		}
 
 		resizingLock.writeLock().lock();
 		try {
-			// TODO: We should shuffle the data in the buffers around according to currentLine, else there's initially a moving gap in the waterfall.
 			this.waterfallImage = new BufferedImage(this.getWidth(), this.getHeight(), this.waterfallImage.getType());
 			this.fftData = newData;
 			this.fftSizes = Arrays.copyOf(this.fftSizes, this.getHeight());
@@ -631,23 +391,21 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 			resizingLock.writeLock().unlock();
 		}
 
-		invalidateVfoOverlay();
+		if (overlayHandler != null) {
+		    overlayHandler.invalidateOverlay();
+		}
 		doFullUpdate();
 	}
 
 	@Override
-	public void componentMoved(ComponentEvent e) {		
-	}
+	public void componentMoved(ComponentEvent e) {}
 
 	@Override
-	public void componentShown(ComponentEvent e) {		
-	}
+	public void componentShown(ComponentEvent e) {}
 
 	@Override
-	public void componentHidden(ComponentEvent e) {
-		
-	}
-	
+	public void componentHidden(ComponentEvent e) {}
+
 	public void enableMouse() {
 		this.addMouseWheelListener(this);
 		this.addMouseMotionListener(this);
@@ -656,43 +414,13 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
 	@Override
 	public void mouseDragged(MouseEvent e) {
-        // Handle VFO dragging
-        if (dragVfo != null && SwingUtilities.isLeftMouseButton(e)) {
-            int deltaX = e.getX() - dragStartX;
-            double deltaFreq = pixelDeltaToFrequency(deltaX);
-
-            if (dragMode == 0) {
-                // Dragging center - retune
-                dragVfo.setFrequencyOffset(dragStartOffset + deltaFreq);
-            } else if (dragMode == -1) {
-                // Dragging left edge - adjust bandwidth
-                // For symmetric modes, adjust bandwidth by 2x the delta
-                // For SSB, adjust differently
-                if (dragVfo.getDemodulatorType().isSSB()) {
-                    if (dragVfo.getDemodulatorType() == DemodulatorType.LSB) {
-                        int newBw = (int) (dragStartBandwidth - deltaFreq);
-                        dragVfo.setBandwidth(newBw);
-                    }
-                } else {
-                    int newBw = (int) (dragStartBandwidth - 2 * deltaFreq);
-                    dragVfo.setBandwidth(newBw);
-                }
-            } else if (dragMode == 1) {
-                // Dragging right edge - adjust bandwidth
-                if (dragVfo.getDemodulatorType().isSSB()) {
-                    if (dragVfo.getDemodulatorType() == DemodulatorType.USB) {
-                        int newBw = (int) (dragStartBandwidth + deltaFreq);
-                        dragVfo.setBandwidth(newBw);
-                    }
-                } else {
-                    int newBw = (int) (dragStartBandwidth + 2 * deltaFreq);
-                    dragVfo.setBandwidth(newBw);
-                }
-            }
-            repaint();
+        // Delegate to overlay handler first
+        if (overlayHandler != null && overlayHandler.isDragging()) {
+            overlayHandler.handleMouseDragged(e);
             return;
         }
 
+        // Handle waterfall panning
 		if (!SwingUtilities.isMiddleMouseButton(e))
 			return;
 
@@ -704,104 +432,44 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             double viewShift = deltaX * (2.0 * this.zoomFactor) / e.getComponent().getWidth();
             newOffset = this.offsetFactor + viewShift;
 		}
-        // Use incremental pan for smooth dragging (shift pixels + in-paint edges)
         this.setViewOffset(newOffset, true);
 	}
 
 	@Override
 	public void mouseReleased(MouseEvent e) {
 	    lastX = -1;
-        dragVfo = null;
-        dragMode = 0;
-        setCursor(Cursor.getDefaultCursor());
+        if (overlayHandler != null) {
+            overlayHandler.handleMouseReleased(e);
+        }
 	}
 
 	@Override
 	public void mouseMoved(MouseEvent e) {
-        // Update cursor based on what's under the mouse
-        if (vfoManager != null && e.getY() < VFO_OVERLAY_HEIGHT) {
-            double freqOffset = pixelToFrequencyOffset(e.getX());
-            double tolerance = pixelDeltaToFrequency(EDGE_TOLERANCE_PX);
-
-            Object[] hit = vfoManager.findVFONearEdge(freqOffset, tolerance);
-            if (hit != null) {
-                int edge = (int) hit[1];
-                if (edge == 0) {
-                    setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
-                } else {
-                    setCursor(Cursor.getPredefinedCursor(Cursor.E_RESIZE_CURSOR));
-                }
-            } else {
-                setCursor(Cursor.getDefaultCursor());
-            }
-        } else {
-            setCursor(Cursor.getDefaultCursor());
+        if (overlayHandler != null) {
+            overlayHandler.handleMouseMoved(e);
         }
 	}
 
 	@Override
 	public void mouseClicked(MouseEvent e) {
-        // Double-click to create a new VFO (delegate to listener)
-        if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
-            double freqOffset = pixelToFrequencyOffset(e.getX());
-            if (vfoCreationListener != null) {
-                vfoCreationListener.onVFOCreationRequested(freqOffset);
-            }
-        }
-
-        // Single click to select a VFO
-        if (e.getClickCount() == 1 && SwingUtilities.isLeftMouseButton(e) && vfoManager != null) {
-            if (e.getY() < VFO_OVERLAY_HEIGHT) {
-                double freqOffset = pixelToFrequencyOffset(e.getX());
-                VFO vfo = vfoManager.findVFOAtFrequency(freqOffset);
-                if (vfo != null) {
-                    vfoManager.setSelectedVFO(vfo);
-                    repaint();
-                }
-            }
-        }
-
-        // Right-click to remove a VFO
-        if (SwingUtilities.isRightMouseButton(e) && vfoManager != null) {
-            if (e.getY() < VFO_OVERLAY_HEIGHT) {
-                double freqOffset = pixelToFrequencyOffset(e.getX());
-                VFO vfo = vfoManager.findVFOAtFrequency(freqOffset);
-                if (vfo != null) {
-                    vfoManager.removeVFO(vfo);
-                    repaint();
-                }
-            }
+        if (overlayHandler != null) {
+            overlayHandler.handleMouseClicked(e);
         }
 	}
 
 	@Override
 	public void mousePressed(MouseEvent e) {
 		lastX = e.getX();
-
-        // Check if we're starting a VFO drag
-        if (SwingUtilities.isLeftMouseButton(e) && vfoManager != null && e.getY() < VFO_OVERLAY_HEIGHT) {
-            double freqOffset = pixelToFrequencyOffset(e.getX());
-            double tolerance = pixelDeltaToFrequency(EDGE_TOLERANCE_PX);
-
-            Object[] hit = vfoManager.findVFONearEdge(freqOffset, tolerance);
-            if (hit != null) {
-                dragVfo = (VFO) hit[0];
-                dragMode = (int) hit[1];
-                dragStartX = e.getX();
-                dragStartOffset = dragVfo.getFrequencyOffset();
-                dragStartBandwidth = dragVfo.getBandwidth();
-                vfoManager.setSelectedVFO(dragVfo);
-            }
+        if (overlayHandler != null) {
+            overlayHandler.handleMousePressed(e);
         }
 	}
 
 	@Override
-	public void mouseEntered(MouseEvent e) {
-	}
+	public void mouseEntered(MouseEvent e) {}
 
 	@Override
-	public void mouseExited(MouseEvent e) {
-	}
+	public void mouseExited(MouseEvent e) {}
 
 	@Override
 	public void mouseWheelMoved(MouseWheelEvent e) {
@@ -810,12 +478,10 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             int zoomDirection = e.getWheelRotation() > 0 ? 1 : -1;
             double targetPoint = (double) e.getX() / e.getComponent().getWidth();
             synchronized (waterfallSyncObj) {
-            	// be a bit more aggressive with the zooming if we're using the mouse wheel
             	double newRawZoomLevel = this.rawZoomLevel + zoomDirection * (isWheelDown ? 0.1 : 0.05);
                 this.setZoomLevel(newRawZoomLevel, targetPoint);
 			}
         } else {
-            // pass the event on to the scroll pane
         	var parent = this.getParent();
         	if (parent != null)
         		parent.dispatchEvent(e);
@@ -829,16 +495,9 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
      */
     public double pixelToFrequencyOffset(int pixelX) {
         synchronized (waterfallSyncObj) {
-            // Calculate the normalized position (0-1) within the visible view
             double normalizedX = (double) pixelX / getWidth();
-
-            // Calculate the left edge of the view in normalized frequency space (-1 to 1)
             double viewLeft = offsetFactor - zoomFactor;
-
-            // Calculate the frequency position in normalized space
             double normalizedFreq = viewLeft + normalizedX * 2.0 * zoomFactor;
-
-            // Convert to actual frequency offset
             return normalizedFreq * (sampleRate / 2.0);
         }
     }
@@ -848,16 +507,9 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
      */
     public int frequencyOffsetToPixel(double frequencyOffset) {
         synchronized (waterfallSyncObj) {
-            // Convert to normalized frequency space (-1 to 1)
             double normalizedFreq = frequencyOffset / (sampleRate / 2.0);
-
-            // Calculate the left edge of the view
             double viewLeft = offsetFactor - zoomFactor;
-
-            // Calculate the normalized position within the view
             double normalizedX = (normalizedFreq - viewLeft) / (2.0 * zoomFactor);
-
-            // Convert to pixel position
             return (int) (normalizedX * getWidth());
         }
     }
@@ -872,60 +524,16 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         }
     }
 
-    // ========== VFO Manager Methods ==========
-
-    /**
-     * Set the VFO manager for this waterfall.
-     */
-    public void setVFOManager(VFOManager manager) {
-        this.vfoManager = manager;
-        if (manager != null) {
-            // Register for VFO changes to invalidate overlay and trigger repaints
-            manager.addListener(new VFOManager.VFOManagerListener() {
-                @Override
-                public void onVFOAdded(VFO vfo) {
-                    invalidateVfoOverlay();
-                    repaint();
-                }
-
-                @Override
-                public void onVFORemoved(VFO vfo) {
-                    invalidateVfoOverlay();
-                    repaint();
-                }
-
-                @Override
-                public void onVFOChanged(VFO vfo) {
-                    invalidateVfoOverlay();
-                    repaint();
-                }
-
-                @Override
-                public void onVFOSelectionChanged(VFO selectedVfo) {
-                    invalidateVfoOverlay();
-                    repaint();
-                }
-            });
-        }
-        invalidateVfoOverlay();
-    }
-
-    /**
-     * Get the VFO manager.
-     */
-    public VFOManager getVFOManager() {
-        return vfoManager;
-    }
+    // ========== Configuration Methods ==========
 
     /**
      * Set the sample rate in Hz.
      */
     public void setSampleRate(double sampleRate) {
         this.sampleRate = sampleRate;
-        if (vfoManager != null) {
-            vfoManager.setInputSampleRate(sampleRate);
+        if (overlayHandler != null) {
+            overlayHandler.invalidateOverlay();
         }
-        invalidateVfoOverlay();
     }
 
     /**
@@ -936,62 +544,34 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     }
 
     /**
-     * Set the VFO creation listener.
-     * This listener is called when the user double-clicks to create a new VFO.
+     * Set the overlay handler for drawing overlays (e.g., VFO markers) on top of the waterfall.
      */
-    public void setVFOCreationListener(VFOCreationListener listener) {
-        this.vfoCreationListener = listener;
+    public void setOverlayHandler(VFOOverlayHandler handler) {
+        this.overlayHandler = handler;
     }
 
     /**
-     * Listener interface for VFO creation events from waterfall interaction.
+     * Get the overlay handler.
      */
-    public interface VFOCreationListener {
-        /**
-         * Called when the user requests to create a VFO at a specific frequency offset.
-         * @param frequencyOffset the offset from center frequency in Hz
-         */
-        void onVFOCreationRequested(double frequencyOffset);
+    public VFOOverlayHandler getOverlayHandler() {
+        return overlayHandler;
     }
 
     // ========== Static Frequency Calculation Helpers ==========
 
     /**
      * Calculate the frequency offset from a pixel position given view parameters.
-     * This is a static helper for use when the WaterfallPanel instance is not available.
-     *
-     * @param pixelX the X pixel position
-     * @param panelWidth the total panel width in pixels
-     * @param sampleRate the sample rate in Hz
-     * @param offsetFactor the view offset factor (-1 to 1)
-     * @param zoomFactor the zoom factor (0 to 1, where smaller = more zoomed in)
-     * @return the frequency offset from center in Hz
      */
     public static double calculateFrequencyOffset(int pixelX, int panelWidth, double sampleRate,
                                                    double offsetFactor, double zoomFactor) {
-        // Calculate the normalized position (0-1) within the visible view
         double normalizedX = (double) pixelX / panelWidth;
-
-        // Calculate the left edge of the view in normalized frequency space (-1 to 1)
         double viewLeft = offsetFactor - zoomFactor;
-
-        // Calculate the frequency position in normalized space
         double normalizedFreq = viewLeft + normalizedX * 2.0 * zoomFactor;
-
-        // Convert to actual frequency offset
         return normalizedFreq * (sampleRate / 2.0);
     }
 
     /**
      * Calculate the absolute frequency from a pixel position.
-     *
-     * @param pixelX the X pixel position
-     * @param panelWidth the total panel width in pixels
-     * @param sampleRate the sample rate in Hz
-     * @param centerFrequency the center frequency in Hz
-     * @param offsetFactor the view offset factor (-1 to 1)
-     * @param zoomFactor the zoom factor (0 to 1)
-     * @return the absolute frequency in Hz
      */
     public static double calculateAbsoluteFrequency(int pixelX, int panelWidth, double sampleRate,
                                                      double centerFrequency, double offsetFactor,

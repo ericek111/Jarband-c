@@ -24,6 +24,7 @@ import eu.lixko.jarband.dsp.ComplexSampleBlock;
 import eu.lixko.jarband.dsp.VFO;
 import eu.lixko.jarband.dsp.VFOManager;
 import eu.lixko.jarband.gui.SettingsPanel;
+import eu.lixko.jarband.gui.VFOOverlayHandler;
 import eu.lixko.jarband.gui.VFOPanel;
 import eu.lixko.jarband.gui.WaterfallPanel;
 import eu.lixko.jarband.swing.RangeSlider;
@@ -63,17 +64,38 @@ public class SoapyRxFft extends JFrame {
         vfoPanel = new VFOPanel(vfoManager);
         vfoPanel.setCenterFrequency(centerFrequency);
 
-        // Connect VFO manager to waterfall
-        waterfall.setVFOManager(vfoManager);
+        // Set up waterfall with sample rate
         waterfall.setSampleRate(sampleRate);
 
-        // Connect waterfall VFO creation listener to VFO panel
-        waterfall.setVFOCreationListener(frequencyOffset -> {
+        // Create VFO overlay handler - connects waterfall display with VFO interaction
+        VFOOverlayHandler overlayHandler = new VFOOverlayHandler(
+            vfoManager,
+            new VFOOverlayHandler.FrequencyConverter() {
+                @Override
+                public double pixelToFrequencyOffset(int pixelX) {
+                    return waterfall.pixelToFrequencyOffset(pixelX);
+                }
+                @Override
+                public int frequencyOffsetToPixel(double frequencyOffset) {
+                    return waterfall.frequencyOffsetToPixel(frequencyOffset);
+                }
+                @Override
+                public double pixelDeltaToFrequency(int deltaPixels) {
+                    return waterfall.pixelDeltaToFrequency(deltaPixels);
+                }
+            },
+            waterfall
+        );
+
+        // Set up VFO creation listener
+        overlayHandler.setCreationListener(frequencyOffset -> {
             VFO newVfo = vfoManager.createVFO(frequencyOffset, vfoPanel.getDefaultDemodType());
             if (newVfo != null) {
                 vfoManager.setSelectedVFO(newVfo);
             }
         });
+
+        waterfall.setOverlayHandler(overlayHandler);
 
         add(waterfall, BorderLayout.CENTER);
         add(vfoPanel, BorderLayout.EAST);
