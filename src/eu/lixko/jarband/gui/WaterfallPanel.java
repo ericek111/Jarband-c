@@ -63,7 +63,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
 	private double rawZoomLevel;
 
-    // ========== VFO Support ==========
+    // ========== VFO Overlay Support ==========
 
     /** VFO manager for managing virtual receivers */
     private VFOManager vfoManager;
@@ -76,12 +76,6 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
     /** Sample rate in Hz (for frequency calculations) */
     private double sampleRate = 10_000_000.0;
-
-    /** Center frequency in Hz */
-    private double centerFrequency = 100_000_000.0;
-
-    /** Default demodulator type for new VFOs */
-    private DemodulatorType defaultDemodType = DemodulatorType.NFM;
 
     /** VFO currently being dragged */
     private VFO dragVfo = null;
@@ -110,6 +104,9 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     /** Pre-allocated strokes for VFO rendering */
     private static final BasicStroke VFO_STROKE_THIN = new BasicStroke(1.0f);
     private static final BasicStroke VFO_STROKE_MEDIUM = new BasicStroke(2.0f);
+
+    /** Listener for VFO creation events from waterfall interaction */
+    private VFOCreationListener vfoCreationListener;
 
     public WaterfallPanel(int width, int height) {
     	this.addComponentListener(this);
@@ -562,11 +559,10 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
             g.drawLine(rightPx, 0, rightPx, VFO_OVERLAY_HEIGHT);
         }
 
-        // Draw label
+        // Draw label (mode name and bandwidth)
         g.setFont(VFO_FONT);
         String label = vfo.getDemodulatorType().getDisplayName();
-        double freqMHz = (centerFrequency + vfo.getFrequencyOffset()) / 1_000_000.0;
-        String freqStr = String.format("%.4f MHz", freqMHz);
+        String bwStr = formatBandwidth(vfo.getBandwidth());
 
         int labelX = leftPx + 4;
         int labelY = 14;
@@ -574,11 +570,21 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         // Background for label
         g.setColor(new Color(0, 0, 0, 150));
         g.fillRect(labelX - 2, labelY - 11, g.getFontMetrics().stringWidth(label) + 4, 14);
-        g.fillRect(labelX - 2, labelY + 3, g.getFontMetrics().stringWidth(freqStr) + 4, 14);
+        g.fillRect(labelX - 2, labelY + 3, g.getFontMetrics().stringWidth(bwStr) + 4, 14);
 
         g.setColor(Color.WHITE);
         g.drawString(label, labelX, labelY);
-        g.drawString(freqStr, labelX, labelY + 14);
+        g.drawString(bwStr, labelX, labelY + 14);
+    }
+
+    /**
+     * Format bandwidth for display.
+     */
+    private static String formatBandwidth(int bandwidthHz) {
+        if (bandwidthHz >= 1000) {
+            return String.format("%.1f kHz", bandwidthHz / 1000.0);
+        }
+        return bandwidthHz + " Hz";
     }
     
     public void updatePalette(int[] colors) {
@@ -735,13 +741,11 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
 
 	@Override
 	public void mouseClicked(MouseEvent e) {
-        // Double-click to create a new VFO
-        if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e) && vfoManager != null) {
+        // Double-click to create a new VFO (delegate to listener)
+        if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
             double freqOffset = pixelToFrequencyOffset(e.getX());
-            VFO newVfo = vfoManager.createVFO(freqOffset, defaultDemodType);
-            if (newVfo != null) {
-                vfoManager.setSelectedVFO(newVfo);
-                repaint();
+            if (vfoCreationListener != null) {
+                vfoCreationListener.onVFOCreationRequested(freqOffset);
             }
         }
 
@@ -921,6 +925,7 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
         if (vfoManager != null) {
             vfoManager.setInputSampleRate(sampleRate);
         }
+        invalidateVfoOverlay();
     }
 
     /**
@@ -931,39 +936,66 @@ public class WaterfallPanel extends JPanel implements ComponentListener, MouseMo
     }
 
     /**
-     * Set the center frequency in Hz.
+     * Set the VFO creation listener.
+     * This listener is called when the user double-clicks to create a new VFO.
      */
-    public void setCenterFrequency(double frequency) {
-        this.centerFrequency = frequency;
-        invalidateVfoOverlay();
-        repaint();
+    public void setVFOCreationListener(VFOCreationListener listener) {
+        this.vfoCreationListener = listener;
     }
 
     /**
-     * Get the center frequency in Hz.
+     * Listener interface for VFO creation events from waterfall interaction.
      */
-    public double getCenterFrequency() {
-        return centerFrequency;
+    public interface VFOCreationListener {
+        /**
+         * Called when the user requests to create a VFO at a specific frequency offset.
+         * @param frequencyOffset the offset from center frequency in Hz
+         */
+        void onVFOCreationRequested(double frequencyOffset);
+    }
+
+    // ========== Static Frequency Calculation Helpers ==========
+
+    /**
+     * Calculate the frequency offset from a pixel position given view parameters.
+     * This is a static helper for use when the WaterfallPanel instance is not available.
+     *
+     * @param pixelX the X pixel position
+     * @param panelWidth the total panel width in pixels
+     * @param sampleRate the sample rate in Hz
+     * @param offsetFactor the view offset factor (-1 to 1)
+     * @param zoomFactor the zoom factor (0 to 1, where smaller = more zoomed in)
+     * @return the frequency offset from center in Hz
+     */
+    public static double calculateFrequencyOffset(int pixelX, int panelWidth, double sampleRate,
+                                                   double offsetFactor, double zoomFactor) {
+        // Calculate the normalized position (0-1) within the visible view
+        double normalizedX = (double) pixelX / panelWidth;
+
+        // Calculate the left edge of the view in normalized frequency space (-1 to 1)
+        double viewLeft = offsetFactor - zoomFactor;
+
+        // Calculate the frequency position in normalized space
+        double normalizedFreq = viewLeft + normalizedX * 2.0 * zoomFactor;
+
+        // Convert to actual frequency offset
+        return normalizedFreq * (sampleRate / 2.0);
     }
 
     /**
-     * Set the default demodulator type for new VFOs.
+     * Calculate the absolute frequency from a pixel position.
+     *
+     * @param pixelX the X pixel position
+     * @param panelWidth the total panel width in pixels
+     * @param sampleRate the sample rate in Hz
+     * @param centerFrequency the center frequency in Hz
+     * @param offsetFactor the view offset factor (-1 to 1)
+     * @param zoomFactor the zoom factor (0 to 1)
+     * @return the absolute frequency in Hz
      */
-    public void setDefaultDemodType(DemodulatorType type) {
-        this.defaultDemodType = type;
-    }
-
-    /**
-     * Get the default demodulator type.
-     */
-    public DemodulatorType getDefaultDemodType() {
-        return defaultDemodType;
-    }
-
-    /**
-     * Get the currently selected VFO.
-     */
-    public VFO getSelectedVFO() {
-        return vfoManager != null ? vfoManager.getSelectedVFO() : null;
+    public static double calculateAbsoluteFrequency(int pixelX, int panelWidth, double sampleRate,
+                                                     double centerFrequency, double offsetFactor,
+                                                     double zoomFactor) {
+        return centerFrequency + calculateFrequencyOffset(pixelX, panelWidth, sampleRate, offsetFactor, zoomFactor);
     }
 }
