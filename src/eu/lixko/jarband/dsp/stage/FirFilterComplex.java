@@ -41,10 +41,10 @@ public class FirFilterComplex extends AbstractDspStage implements ComplexToCompl
     }
 
     /**
-     * Create with default parameters (65 taps, 60 dB stopband).
+     * Create with default parameters (33 taps, 40 dB stopband).
      */
     public FirFilterComplex(Arena arena, double sampleRate, double cutoffHz) {
-        this(arena, sampleRate, cutoffHz, 65, 60.0f);
+        this(arena, sampleRate, cutoffHz, 33, 40.0f);
     }
 
     @Override

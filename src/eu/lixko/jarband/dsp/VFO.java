@@ -184,11 +184,11 @@ public class VFO implements AutoCloseable {
         // Create channel filter (low-pass before decimation)
         float filterCutoff = (float) ((bandwidth / 2.0) / inputSampleRate);
         filterCutoff = Math.min(filterCutoff, 0.45f);
-        channelFilter = LiquidDsp.firfilt_crcf_create_kaiser(65, filterCutoff, 60.0f, 0.0f);
+        channelFilter = LiquidDsp.firfilt_crcf_create_kaiser(33, filterCutoff, 40.0f, 0.0f);
 
-        // Create decimator
+        // Create decimator - 40 dB stopband is sufficient for audio
         if (decimationRatio > 1.0f) {
-            decimator = LiquidDsp.msresamp_crcf_create(1.0f / decimationRatio, 60.0f);
+            decimator = LiquidDsp.msresamp_crcf_create(1.0f / decimationRatio, 40.0f);
             numDecimatedSamples = arena.allocate(ValueLayout.JAVA_INT);
         }
 

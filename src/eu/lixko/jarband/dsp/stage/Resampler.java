@@ -40,10 +40,10 @@ public class Resampler extends AbstractDspStage implements RealToRealStage {
     }
 
     /**
-     * Create with default stop-band (60 dB).
+     * Create with default stop-band (40 dB).
      */
     public Resampler(Arena arena, double inputSampleRate, double outputSampleRate) {
-        this(arena, inputSampleRate, outputSampleRate, 60.0f);
+        this(arena, inputSampleRate, outputSampleRate, 40.0f);
     }
 
     @Override

@@ -51,6 +51,9 @@ public class AudioOutput implements AutoCloseable {
     private final AtomicInteger writePos = new AtomicInteger(0);
     private final AtomicInteger readPos = new AtomicInteger(0);
 
+    /** Lock for thread-safe writes from multiple concurrent DSP workers */
+    private final Object writeLock = new Object();
+
     /** Ring buffer size (must be power of 2 for efficient masking) */
     private int ringBufferSize;
     private int ringBufferMask;
@@ -172,7 +175,8 @@ public class AudioOutput implements AutoCloseable {
 
     /**
      * Write audio samples to the output with explicit length.
-     * Zero-allocation: converts and writes directly to ring buffer.
+     * Thread-safe: synchronized to protect the ring buffer from concurrent
+     * writes issued by multiple DSP worker threads.
      *
      * @param samples float samples (-1.0 to 1.0), mono or interleaved stereo
      * @param length number of valid samples in the buffer
@@ -190,32 +194,35 @@ public class AudioOutput implements AutoCloseable {
         }
 
         int bytesNeeded = alignedLength * 2; // 16-bit = 2 bytes per sample
-        int currentWrite = writePos.get();
-        int currentRead = readPos.get();
 
-        // Calculate available space in ring buffer
-        int available = ringBufferSize - ((currentWrite - currentRead) & ringBufferMask) - 1;
+        synchronized (writeLock) {
+            int currentWrite = writePos.get();
+            int currentRead = readPos.get();
 
-        if (bytesNeeded > available) {
-            // Buffer overflow - drop oldest samples by advancing read position
-            int bytesToDrop = bytesNeeded - available;
-            readPos.addAndGet(bytesToDrop);
+            // Calculate available space in ring buffer
+            int available = ringBufferSize - ((currentWrite - currentRead) & ringBufferMask) - 1;
+
+            if (bytesNeeded > available) {
+                // Buffer overflow - drop oldest samples by advancing read position
+                int bytesToDrop = bytesNeeded - available;
+                readPos.addAndGet(bytesToDrop);
+            }
+
+            // Convert and write directly to ring buffer
+            float effectiveVolume = muted ? 0.0f : volume;
+
+            for (int i = 0; i < alignedLength; i++) {
+                float sample = samples[i] * effectiveVolume;
+                sample = Math.clamp(sample, -1.0f, 1.0f);
+                short pcm = (short) (sample * 32767);
+
+                int pos = (currentWrite + i * 2) & ringBufferMask;
+                ringBuffer[pos] = (byte) (pcm & 0xFF);
+                ringBuffer[(pos + 1) & ringBufferMask] = (byte) ((pcm >> 8) & 0xFF);
+            }
+
+            writePos.set((currentWrite + bytesNeeded) & ringBufferMask);
         }
-
-        // Convert and write directly to ring buffer
-        float effectiveVolume = muted ? 0.0f : volume;
-
-        for (int i = 0; i < alignedLength; i++) {
-            float sample = samples[i] * effectiveVolume;
-            sample = Math.clamp(sample, -1.0f, 1.0f);
-            short pcm = (short) (sample * 32767);
-
-            int pos = (currentWrite + i * 2) & ringBufferMask;
-            ringBuffer[pos] = (byte) (pcm & 0xFF);
-            ringBuffer[(pos + 1) & ringBufferMask] = (byte) ((pcm >> 8) & 0xFF);
-        }
-
-        writePos.set((currentWrite + bytesNeeded) & ringBufferMask);
     }
 
     /**
