@@ -2,7 +2,6 @@ package eu.lixko.jarband.app;
 
 import java.awt.BorderLayout;
 import java.lang.foreign.MemorySegment;
-import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -37,10 +36,6 @@ public final class AirbandRecorder {
     private static final int VDL2_WATERFALL_FFT_SIZE = 32_768;
     private static final int CHANNELIZED_QUEUE_CAPACITY = 64;
     private static final int VDL2_QUEUE_CAPACITY = 512;
-    private static final boolean IQ_TCP_STREAM_ENABLED = true;
-    private static final double IQ_TCP_STREAM_CENTER_HZ = 136_990_000.0;
-    private static final int IQ_TCP_STREAM_SAMPLE_RATE_HZ = 1_050_000;
-    private static final InetSocketAddress IQ_TCP_STREAM_ADDRESS = new InetSocketAddress("127.0.0.1", 21401);
     private static final int IQ_TCP_STREAM_QUEUE_CAPACITY = 4;
 
     private AirbandRecorder() {}
@@ -111,25 +106,33 @@ public final class AirbandRecorder {
         CaptureStats captureStats = new CaptureStats();
         Vdl2Processor vdl2 = config.vdl2Enabled()
                 ? new Vdl2Processor(config.sampleRateHz(), config.centerFrequencyHz(),
-                        config.vdl2FrequenciesHz(), config.vdl2Output(), debug.vdl2IqSink())
+                        config.vdl2FrequenciesHz(), config.vdl2Output(), debug.vdl2IqSink(),
+                        config.vdl2Backend(), config.vdl2WindowCenterHz(),
+                        config.vdl2WindowSampleRateHz(), config.vdl2Oversample(),
+                        config.vdl2QuantizeS16(),
+                        config.vdl2IqStreamEnabled() ? config.vdl2IqStreamOutput() : null)
                 : null;
         Vdl2Worker vdl2Worker = vdl2 == null ? null : new Vdl2Worker(vdl2);
         if (vdl2 != null) {
-            System.out.printf("VDL2 demod enabled: %,d channels -> %s:%d%n",
+            System.out.printf("VDL2 demod enabled: %,d channels, backend %s, window %.6f MHz @ %.3f MSps, symbols -> %s:%d%n",
                     config.vdl2FrequenciesHz().size(),
+                    config.vdl2Backend(),
+                    config.vdl2WindowCenterHz() / 1_000_000.0,
+                    config.vdl2WindowSampleRateHz() / 1_000_000.0,
                     config.vdl2Output().getHostString(),
                     config.vdl2Output().getPort());
         }
-        IqTcpStreamWorker iqStreamWorker = IQ_TCP_STREAM_ENABLED
+        IqTcpStreamWorker iqStreamWorker = config.vdl2IqStreamEnabled() && vdl2 == null
                 ? new IqTcpStreamWorker(new IqTcpStreamer(config.sampleRateHz(), config.centerFrequencyHz(),
-                        IQ_TCP_STREAM_CENTER_HZ, IQ_TCP_STREAM_SAMPLE_RATE_HZ, IQ_TCP_STREAM_ADDRESS))
+                        config.vdl2WindowCenterHz(), config.vdl2WindowSampleRateHz(),
+                        config.vdl2IqStreamOutput()))
                 : null;
-        if (iqStreamWorker != null) {
+        if (config.vdl2IqStreamEnabled()) {
             System.out.printf("I/Q S16_LE stream enabled: center %.6f MHz, %.3f MSps -> %s:%d%n",
-                    IQ_TCP_STREAM_CENTER_HZ / 1_000_000.0,
-                    IQ_TCP_STREAM_SAMPLE_RATE_HZ / 1_000_000.0,
-                    IQ_TCP_STREAM_ADDRESS.getHostString(),
-                    IQ_TCP_STREAM_ADDRESS.getPort());
+                    config.vdl2WindowCenterHz() / 1_000_000.0,
+                    config.vdl2WindowSampleRateHz() / 1_000_000.0,
+                    config.vdl2IqStreamOutput().getHostString(),
+                    config.vdl2IqStreamOutput().getPort());
         }
         ChannelizerWorker channelizer = new ChannelizerWorker(
                 captureQueue, channelizedQueue, pfb, preroll, debug, captureStats, vdl2Worker, iqStreamWorker);

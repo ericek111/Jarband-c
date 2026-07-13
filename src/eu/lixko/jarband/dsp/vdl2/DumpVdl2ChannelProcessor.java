@@ -1,0 +1,494 @@
+package eu.lixko.jarband.dsp.vdl2;
+
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+
+public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
+    public static final int SYMBOL_RATE = 10_500;
+    public static final int SAMPLES_PER_SYMBOL = 10;
+    public static final int DEMOD_SAMPLE_RATE = SYMBOL_RATE * SAMPLES_PER_SYMBOL;
+
+    private static final int PREAMBLE_SYMBOLS = 16;
+    private static final int SYNC_BUFFER_LENGTH = PREAMBLE_SYMBOLS * SAMPLES_PER_SYMBOL;
+    private static final int SYNC_SKIP = 3;
+    private static final float SYNC_THRESHOLD = 4.0f;
+    private static final float PHASE_ERROR_MAX = 1000.0f;
+    private static final float MAG_LP = 0.9f;
+    private static final float NF_LP = 0.85f;
+    private static final int ARITY = 8;
+    private static final int BPS = 3;
+    private static final int PHASE_MASK = 0x00ff_ffff;
+    private static final float PI_OVER_4 = (float) (Math.PI / 4.0);
+    private static final float TWO_PI = (float) (2.0 * Math.PI);
+    private static final float INPUT_LPF_CUTOFF_HZ = 8_000.0f;
+    private static final float INPUT_LPF_RIPPLE_PERCENT = 0.5f;
+    private static final int INPUT_LPF_POLES = 2;
+    private static final float INT16_SCALE = 32767.0f;
+    private static final int[] GRAY_CODE = { 0, 1, 3, 2, 6, 7, 5, 4 };
+    private static final float[] PREAMBLE_PHASE = {
+            0.0f * PI_OVER_4, 3.0f * PI_OVER_4, -3.0f * PI_OVER_4, 1.0f * PI_OVER_4,
+            1.0f * PI_OVER_4, 2.0f * PI_OVER_4, 0.0f * PI_OVER_4, 4.0f * PI_OVER_4,
+            -3.0f * PI_OVER_4, 4.0f * PI_OVER_4, -2.0f * PI_OVER_4, 3.0f * PI_OVER_4,
+            1.0f * PI_OVER_4, -2.0f * PI_OVER_4, -3.0f * PI_OVER_4, 0.0f * PI_OVER_4
+    };
+    private static final float[] LR_X = linearRegressionX();
+    private static final float LR_DENOM = linearRegressionDenominator();
+    private static final float[] SIN_LUT = sinLut();
+    private static final float[] COS_LUT = cosLut();
+
+    private final int frequencyHz;
+    private final int centerFrequencyHz;
+    private final int sourceRateHz;
+    private final int oversample;
+    private final boolean quantizeS16;
+    private final boolean offsetTuning;
+    private final int downmixDelta;
+    private final Vdl2SymbolSink sink;
+    private final Chebyshev2Pole lowpassRe;
+    private final Chebyshev2Pole lowpassIm;
+    private final float[] syncBuffer = new float[SYNC_BUFFER_LENGTH];
+    private final float[] syncError = new float[PREAMBLE_SYMBOLS];
+    private final float[] phaseError = new float[3];
+    private final char[] headerSymbols = new char[9];
+
+    private State state;
+    private int downmixPhase;
+    private int decimationCounter;
+    private int syncBufferIndex;
+    private int symbolClock;
+    private int symbolsSinceSync;
+    private int noiseFloorCount;
+    private int framePowerCount;
+    private int headerSymbolCount;
+    private volatile boolean resetRequested;
+    private float previousPhase;
+    private float previousPhaseDelta;
+    private float phaseDelta;
+    private float ppmError;
+    private float magnitudeLp;
+    private float noiseFloorMagnitude = 2.0f;
+    private float framePower;
+    private long syncs;
+    private long symbols;
+    private float lastSyncError = Float.NaN;
+    private float bestSyncError = Float.POSITIVE_INFINITY;
+    private float lastFramePowerDbfs = Float.NaN;
+    private float lastNoiseFloorDbfs = Float.NaN;
+    private float lastSearchPowerDbfs = Float.NaN;
+    private String lastHeaderSymbols = "";
+    private long unixMillisBase = System.currentTimeMillis();
+    private long nanosBase = System.nanoTime();
+
+    public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
+                                    int oversample, boolean quantizeS16, Vdl2SymbolSink sink) {
+        if (sourceRateHz <= 0) {
+            throw new IllegalArgumentException("sourceRateHz must be positive");
+        }
+        if (oversample <= 0 || sourceRateHz % oversample != 0
+                || sourceRateHz / oversample != DEMOD_SAMPLE_RATE) {
+            throw new IllegalArgumentException("dumpvdl2 backend requires sourceRateHz / oversample = 105000");
+        }
+        this.frequencyHz = frequencyHz;
+        this.centerFrequencyHz = centerFrequencyHz;
+        this.sourceRateHz = sourceRateHz;
+        this.oversample = oversample;
+        this.quantizeS16 = quantizeS16;
+        this.offsetTuning = centerFrequencyHz != frequencyHz;
+        this.downmixDelta = (int) (((float) centerFrequencyHz - (float) frequencyHz)
+                / (float) sourceRateHz * 256.0f * 65536.0f);
+        this.sink = sink;
+        float[] coeffs = chebyshevLowpass(INPUT_LPF_CUTOFF_HZ / sourceRateHz,
+                INPUT_LPF_RIPPLE_PERCENT, INPUT_LPF_POLES);
+        this.lowpassRe = new Chebyshev2Pole(coeffs);
+        this.lowpassIm = new Chebyshev2Pole(coeffs);
+        resetDemod();
+    }
+
+    @Override
+    public int frequencyHz() {
+        return frequencyHz;
+    }
+
+    public int centerFrequencyHz() {
+        return centerFrequencyHz;
+    }
+
+    public int sourceRateHz() {
+        return sourceRateHz;
+    }
+
+    public int oversample() {
+        return oversample;
+    }
+
+    @Override
+    public void process(MemorySegment samples, int sampleCount, long blockStartNanos) {
+        for (int n = 0; n < sampleCount; n++) {
+            if (resetRequested) {
+                resetRequested = false;
+                resetDemod();
+            }
+            float re = samples.getAtIndex(ValueLayout.JAVA_FLOAT, n * 2L);
+            float im = samples.getAtIndex(ValueLayout.JAVA_FLOAT, n * 2L + 1L);
+            if (quantizeS16) {
+                re = quantizeLikeDumpvdl2Input(re);
+                im = quantizeLikeDumpvdl2Input(im);
+            }
+            if (offsetTuning) {
+                float sine = sinLut(downmixPhase);
+                float cosine = cosLut(downmixPhase);
+                float mixedRe = re * cosine - im * sine;
+                float mixedIm = im * cosine + re * sine;
+                re = mixedRe;
+                im = mixedIm;
+                downmixPhase = (downmixPhase + downmixDelta) & PHASE_MASK;
+            }
+            float lpRe = lowpassRe.accept(re);
+            float lpIm = lowpassIm.accept(im);
+            if (++decimationCounter == oversample) {
+                decimationCounter = 0;
+                long nanos = blockStartNanos + Math.round((n + 1) / (double) sourceRateHz * 1_000_000_000.0);
+                demod(lpRe, lpIm, unixMillisForNanos(nanos));
+            }
+        }
+    }
+
+    @Override
+    public Vdl2Demodulator.Stats statusAndReset() {
+        Vdl2Demodulator.Stats stats = new Vdl2Demodulator.Stats(syncs, symbols, lastFramePowerDbfs,
+                lastNoiseFloorDbfs, lastSearchPowerDbfs, ppmError, lastSyncError,
+                Float.isFinite(bestSyncError) ? bestSyncError : Float.NaN, lastHeaderSymbols);
+        syncs = 0;
+        symbols = 0;
+        bestSyncError = Float.POSITIVE_INFINITY;
+        return stats;
+    }
+
+    @Override
+    public void close() {
+    }
+
+    public void decoderIdle() {
+        resetRequested = true;
+    }
+
+    private void demod(float re, float im, long unixMillis) {
+        if (state == State.SEARCHING) {
+            syncBufferIndex = (syncBufferIndex + 1) % SYNC_BUFFER_LENGTH;
+            syncBuffer[syncBufferIndex] = (float) Math.atan2(im, re);
+            if (++symbolClock < SYNC_SKIP) {
+                return;
+            }
+            symbolClock = 0;
+            float magnitude = (float) Math.hypot(re, im);
+            magnitudeLp = magnitudeLp * MAG_LP + magnitude * (1.0f - MAG_LP);
+            lastSearchPowerDbfs = noiseDb(magnitudeLp);
+            lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
+            if (++noiseFloorCount == 1000) {
+                noiseFloorCount = 0;
+                noiseFloorMagnitude = NF_LP * noiseFloorMagnitude
+                        + (1.0f - NF_LP) * Math.min(magnitudeLp, noiseFloorMagnitude)
+                        + 0.0001f;
+            }
+            if (gotSync()) {
+                state = State.SYNCED;
+                symbolsSinceSync = 0;
+                syncs++;
+            }
+            return;
+        }
+
+        if (++symbolClock < SAMPLES_PER_SYMBOL) {
+            return;
+        }
+        symbolClock = 0;
+        float phase = (float) Math.atan2(im, re);
+        float dphi = phase - previousPhase - phaseDelta;
+        if (dphi < 0.0f) {
+            dphi += TWO_PI;
+        } else if (dphi > TWO_PI) {
+            dphi -= TWO_PI;
+        }
+        dphi /= PI_OVER_4;
+        int symbol = Math.floorMod(Math.round(dphi), ARITY);
+        float symbolPower = re * re + im * im;
+        framePower = (framePower * framePowerCount + symbolPower) / (framePowerCount + 1);
+        framePowerCount++;
+        previousPhase = phase;
+        symbols++;
+        lastFramePowerDbfs = powerDb(framePower);
+        lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
+        int symbolBits = GRAY_CODE[symbol];
+        if (headerSymbolCount < headerSymbols.length) {
+            headerSymbols[headerSymbolCount++] = (char) ('0' + symbolBits);
+            if (headerSymbolCount == headerSymbols.length) {
+                lastHeaderSymbols = new String(headerSymbols);
+            }
+        }
+        boolean burstStart = symbolsSinceSync == 0;
+        sink.accept(frequencyHz, unixMillis, symbolBits,
+                lastFramePowerDbfs, lastNoiseFloorDbfs, ppmError, burstStart);
+
+        if (++symbolsSinceSync > 8_192) {
+            resetDemod();
+        }
+    }
+
+    private boolean gotSync() {
+        float errorMean = 0.0f;
+        float unwrap = 0.0f;
+        float previousError = syncBuffer[(syncBufferIndex + SAMPLES_PER_SYMBOL) % SYNC_BUFFER_LENGTH]
+                - PREAMBLE_PHASE[0];
+        syncError[0] = previousError;
+        errorMean += previousError;
+        for (int i = 1; i < PREAMBLE_SYMBOLS; i++) {
+            float currentError = syncBuffer[(syncBufferIndex + (i + 1) * SAMPLES_PER_SYMBOL) % SYNC_BUFFER_LENGTH]
+                    - PREAMBLE_PHASE[i];
+            float diff = currentError - previousError;
+            previousError = currentError;
+            if (diff > Math.PI) {
+                unwrap -= TWO_PI;
+            } else if (diff < -Math.PI) {
+                unwrap += TWO_PI;
+            }
+            syncError[i] = currentError + unwrap;
+            errorMean += syncError[i];
+        }
+        errorMean /= PREAMBLE_SYMBOLS;
+
+        float frequencyError = 0.0f;
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            syncError[i] -= errorMean;
+            frequencyError += LR_X[i] * syncError[i];
+        }
+        frequencyError /= LR_DENOM;
+
+        phaseError[0] = 0.0f;
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            float corrected = syncError[i] - frequencyError * LR_X[i];
+            phaseError[0] += corrected * corrected;
+        }
+        lastSyncError = phaseError[0];
+        bestSyncError = Math.min(bestSyncError, phaseError[0]);
+
+        if (phaseError[1] < SYNC_THRESHOLD && phaseError[0] > phaseError[1]) {
+            float vertexX = parabolaVertex(symbolClock, SYNC_SKIP, phaseError[2], phaseError[1], phaseError[0]);
+            symbolClock = -Math.round(vertexX);
+            int syncPoint = syncBufferIndex - symbolClock;
+            if (syncPoint < 0) {
+                syncPoint += SYNC_BUFFER_LENGTH;
+            }
+            previousPhase = syncBuffer[syncPoint];
+            phaseDelta = previousPhaseDelta;
+            ppmError = SYMBOL_RATE * phaseDelta / (TWO_PI * frequencyHz) * 1.0e6f;
+            phaseError[1] = PHASE_ERROR_MAX;
+            phaseError[2] = PHASE_ERROR_MAX;
+            framePower = 0.0f;
+            framePowerCount = 0;
+            headerSymbolCount = 0;
+            return true;
+        }
+        phaseError[2] = phaseError[1];
+        phaseError[1] = phaseError[0];
+        previousPhaseDelta = frequencyError;
+        return false;
+    }
+
+    private void resetDemod() {
+        state = State.SEARCHING;
+        symbolClock = 0;
+        symbolsSinceSync = 0;
+        headerSymbolCount = 0;
+        phaseError[0] = 0.0f;
+        phaseError[1] = PHASE_ERROR_MAX;
+        phaseError[2] = PHASE_ERROR_MAX;
+        framePower = 0.0f;
+        framePowerCount = 0;
+    }
+
+    private long unixMillisForNanos(long nanos) {
+        long elapsedNanos = nanos - nanosBase;
+        return unixMillisBase + Math.round(elapsedNanos / 1_000_000.0);
+    }
+
+    private static float quantizeLikeDumpvdl2Input(float value) {
+        float clamped = Math.max(-1.0f, Math.min(1.0f, value));
+        short s16 = (short) Math.round(clamped * INT16_SCALE);
+        return s16 / 32768.0f;
+    }
+
+    private static float powerDb(float power) {
+        return 10.0f * (float) Math.log10(Math.max(power, 1.0e-20f));
+    }
+
+    private static float noiseDb(float magnitude) {
+        return 20.0f * (float) Math.log10(magnitude + 0.001f);
+    }
+
+    private static float parabolaVertex(float x, int d, float y1, float y2, float y3) {
+        float denom = d * 2.0f * d * -d;
+        float a = (x * (y2 - y1) + (x - d) * (y1 - y3) + (x - 2 * d) * (y3 - y2)) / denom;
+        float b = (x * x * (y1 - y2)
+                + (x - d) * (x - d) * (y3 - y1)
+                + (x - 2 * d) * (x - 2 * d) * (y2 - y3)) / denom;
+        return -b / (2.0f * a);
+    }
+
+    private static float sinLut(int phase) {
+        int index = phase >>> 16;
+        float fraction = (phase & 0xffff) / 65536.0f;
+        float v1 = SIN_LUT[index];
+        float v2 = SIN_LUT[index + 1];
+        return v1 + (v2 - v1) * fraction;
+    }
+
+    private static float cosLut(int phase) {
+        int index = phase >>> 16;
+        float fraction = (phase & 0xffff) / 65536.0f;
+        float v1 = COS_LUT[index];
+        float v2 = COS_LUT[index + 1];
+        return v1 + (v2 - v1) * fraction;
+    }
+
+    private static float[] sinLut() {
+        float[] lut = new float[257];
+        for (int i = 0; i < 256; i++) {
+            lut[i] = (float) Math.sin(TWO_PI * i / 256.0f);
+        }
+        lut[256] = lut[0];
+        return lut;
+    }
+
+    private static float[] cosLut() {
+        float[] lut = new float[257];
+        for (int i = 0; i < 256; i++) {
+            lut[i] = (float) Math.cos(TWO_PI * i / 256.0f);
+        }
+        lut[256] = lut[0];
+        return lut;
+    }
+
+    private static float[] linearRegressionX() {
+        float mean = (PREAMBLE_SYMBOLS - 1) / 2.0f;
+        float[] x = new float[PREAMBLE_SYMBOLS];
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            x[i] = i - mean;
+        }
+        return x;
+    }
+
+    private static float linearRegressionDenominator() {
+        float denom = 0.0f;
+        for (float x : LR_X) {
+            denom += x * x;
+        }
+        return denom;
+    }
+
+    private static float[] chebyshevLowpass(float cutoffFreq, float ripple, int poles) {
+        int size = poles + 3;
+        float[] a = new float[size];
+        float[] b = new float[size];
+        float[] ta = new float[size];
+        float[] tb = new float[size];
+        float[] aa = new float[3];
+        float[] bb = new float[3];
+        a[2] = 1.0f;
+        b[2] = 1.0f;
+        for (int p = 1; p <= poles / 2; p++) {
+            chebyshevPole(p, cutoffFreq, ripple, poles, aa, bb);
+            System.arraycopy(a, 0, ta, 0, size);
+            System.arraycopy(b, 0, tb, 0, size);
+            for (int i = 2; i < size; i++) {
+                a[i] = aa[0] * ta[i] + aa[1] * ta[i - 1] + aa[2] * ta[i - 2];
+                b[i] = tb[i] - bb[1] * tb[i - 1] - bb[2] * tb[i - 2];
+            }
+        }
+        b[2] = 0.0f;
+        for (int i = 0; i < size - 2; i++) {
+            a[i] = a[i + 2];
+            b[i] = -b[i + 2];
+        }
+        float sa = 0.0f;
+        float sb = 0.0f;
+        for (int i = 0; i < size - 2; i++) {
+            sa += a[i];
+            sb += b[i];
+        }
+        float gain = sa / (1.0f - sb);
+        for (int i = 0; i < size - 2; i++) {
+            a[i] /= gain;
+        }
+        return new float[] { a[0], a[1], a[2], b[1], b[2] };
+    }
+
+    private static void chebyshevPole(int p, float cutoffFreq, float ripple, int poles, float[] aa, float[] bb) {
+        float angle = (float) (Math.PI / (2 * poles) + (p - 1) * Math.PI / poles);
+        float ip = (float) Math.sin(angle);
+        float rp = -(float) Math.cos(angle);
+        if (ripple != 0.0f) {
+            float es = (float) Math.sqrt(Math.pow(100.0f / (100.0f - ripple), 2.0f) - 1.0f);
+            float vx = (1.0f / poles) * (float) Math.log((1.0f / es)
+                    + Math.sqrt(1.0f / (es * es) + 1.0f));
+            float kx = (1.0f / poles) * (float) Math.log((1.0f / es)
+                    + Math.sqrt(1.0f / (es * es) - 1.0f));
+            kx = ((float) Math.exp(kx) + (float) Math.exp(-kx)) / 2.0f;
+            rp *= (((float) Math.exp(vx) - (float) Math.exp(-vx)) / 2.0f) / kx;
+            ip *= (((float) Math.exp(vx) + (float) Math.exp(-vx)) / 2.0f) / kx;
+        }
+        float t = 2.0f * (float) Math.tan(0.5f);
+        float w = TWO_PI * cutoffFreq;
+        float m = rp * rp + ip * ip;
+        float d = 4.0f - 4.0f * rp * t + m * t * t;
+        float x0 = t * t / d;
+        float x1 = 2.0f * x0;
+        float x2 = x0;
+        float y1 = (8.0f - 2.0f * m * t * t) / d;
+        float y2 = (-4.0f - 4.0f * rp * t - m * t * t) / d;
+        float k = (float) Math.sin(0.5f - w / 2.0f) / (float) Math.sin(0.5f + w / 2.0f);
+        d = 1.0f + y1 * k - y2 * k * k;
+        aa[0] = (x0 - x1 * k + x2 * k * k) / d;
+        aa[1] = (-2.0f * x0 * k + x1 + x1 * k * k - 2.0f * x2 * k) / d;
+        aa[2] = (x0 * k * k - x1 * k + x2) / d;
+        bb[0] = 0.0f;
+        bb[1] = (2.0f * k + y1 + y1 * k * k - 2.0f * y2 * k) / d;
+        bb[2] = (-(k * k) - y1 * k + y2) / d;
+    }
+
+    private enum State {
+        SEARCHING,
+        SYNCED
+    }
+
+    private static final class Chebyshev2Pole {
+        private final float a0;
+        private final float a1;
+        private final float a2;
+        private final float b1;
+        private final float b2;
+        private float x0;
+        private float x1;
+        private float x2;
+        private float y0;
+        private float y1;
+        private float y2;
+
+        Chebyshev2Pole(float[] coeffs) {
+            this.a0 = coeffs[0];
+            this.a1 = coeffs[1];
+            this.a2 = coeffs[2];
+            this.b1 = coeffs[3];
+            this.b2 = coeffs[4];
+        }
+
+        float accept(float input) {
+            x2 = x1;
+            x1 = x0;
+            x0 = input;
+            y2 = y1;
+            y1 = y0;
+            y0 = a0 * x0 + a1 * x1 + a2 * x2 + b1 * y1 + b2 * y2;
+            return y0;
+        }
+    }
+}

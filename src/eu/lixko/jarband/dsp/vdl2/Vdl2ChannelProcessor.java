@@ -6,7 +6,7 @@ import java.lang.foreign.ValueLayout;
 
 import eu.lixko.jarband.fft.LiquidDsp;
 
-public final class Vdl2ChannelProcessor implements AutoCloseable {
+public final class Vdl2ChannelProcessor implements Vdl2ChannelBackend {
     private static final int CHANNEL_FILTER_TAPS = 127;
     private static final float CHANNEL_FILTER_CUTOFF_HZ = 7_000.0f;
     private static final float CHANNEL_FILTER_STOPBAND_DB = 80.0f;
@@ -53,7 +53,8 @@ public final class Vdl2ChannelProcessor implements AutoCloseable {
         return frequencyHz;
     }
 
-    Vdl2Demodulator.Stats statusAndReset() {
+    @Override
+    public Vdl2Demodulator.Stats statusAndReset() {
         return demodulator.statusAndReset();
     }
 

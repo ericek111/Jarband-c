@@ -2,6 +2,7 @@ package eu.lixko.jarband.dsp.vdl2;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -12,15 +13,19 @@ import java.util.Map;
 
 public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     private static final int MAX_SYMBOLS_PER_BATCH = 128;
+    private static final int BURST_START_FLUSH_SYMBOLS = 16;
     private static final int MAX_BATCH_MILLIS = 25;
     private static final int HEADER_BYTES = 30;
     private static final long RECONNECT_INTERVAL_NANOS = 2_000_000_000L;
     private static final int FLAG_BURST_START = 1;
+    private static final int FEEDBACK_DECODER_IDLE = 'I';
 
     private final InetSocketAddress address;
     private final Map<Integer, Batch> batches = new HashMap<>();
+    private final Map<Integer, Runnable> idleHandlers = new HashMap<>();
     private Socket socket;
     private OutputStream output;
+    private Thread feedbackThread;
     private long nextConnectAttemptNanos;
     private long batchesSent;
     private long symbolsSent;
@@ -28,6 +33,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     private long symbolsDropped;
     private long reconnects;
     private long connectionFailures;
+    private long decoderIdleFeedbacks;
     private boolean connectedLogged;
 
     public Vdl2SymbolSocket(InetSocketAddress address) {
@@ -58,6 +64,13 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         batch.noiseFloorDbfs = noiseFloorDbfs;
         batch.ppmError = ppmError;
         batch.symbols[batch.count++] = (byte) (symbolBits & 0x07);
+        if ((batch.flags & FLAG_BURST_START) != 0 && batch.count >= BURST_START_FLUSH_SYMBOLS) {
+            flush(frequencyHz, batch);
+        }
+    }
+
+    public synchronized void onDecoderIdle(int frequencyHz, Runnable handler) {
+        idleHandlers.put(frequencyHz, handler);
     }
 
     private void flush(int frequencyHz, Batch batch) {
@@ -93,13 +106,15 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
 
     synchronized Counters countersAndReset() {
         Counters counters = new Counters(batchesSent, symbolsSent, batchesDropped, symbolsDropped,
-                reconnects, connectionFailures, socket != null && socket.isConnected() && !socket.isClosed());
+                reconnects, connectionFailures, decoderIdleFeedbacks,
+                socket != null && socket.isConnected() && !socket.isClosed());
         batchesSent = 0;
         symbolsSent = 0;
         batchesDropped = 0;
         symbolsDropped = 0;
         reconnects = 0;
         connectionFailures = 0;
+        decoderIdleFeedbacks = 0;
         return counters;
     }
 
@@ -134,6 +149,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
             candidateOutput.write(1);
             this.socket = candidate;
             this.output = candidateOutput;
+            startFeedbackReader(candidate);
             reconnects++;
             if (!connectedLogged) {
                 System.out.printf("VDL2 symbol stream connected to %s:%d%n",
@@ -166,6 +182,46 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         output = null;
     }
 
+    private void startFeedbackReader(Socket socket) {
+        Thread reader = Thread.ofPlatform().name("jarband-vdl2-feedback").start(() -> {
+            byte[] message = new byte[5];
+            try {
+                InputStream input = socket.getInputStream();
+                while (!socket.isClosed() && readExact(input, message)) {
+                    if ((message[0] & 0xff) != FEEDBACK_DECODER_IDLE) {
+                        continue;
+                    }
+                    int frequencyHz = ((message[1] & 0xff) << 24)
+                            | ((message[2] & 0xff) << 16)
+                            | ((message[3] & 0xff) << 8)
+                            | (message[4] & 0xff);
+                    Runnable handler;
+                    synchronized (this) {
+                        decoderIdleFeedbacks++;
+                        handler = idleHandlers.get(frequencyHz);
+                    }
+                    if (handler != null) {
+                        handler.run();
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        });
+        feedbackThread = reader;
+    }
+
+    private static boolean readExact(InputStream input, byte[] buffer) throws IOException {
+        int done = 0;
+        while (done < buffer.length) {
+            int n = input.read(buffer, done, buffer.length - done);
+            if (n < 0) {
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
+
     private void drop(Batch batch) {
         batchesDropped++;
         symbolsDropped += batch.count;
@@ -185,6 +241,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     }
 
     record Counters(long batches, long symbols, long droppedBatches, long droppedSymbols,
-                    long reconnects, long connectionFailures, boolean connected) {
+                    long reconnects, long connectionFailures, long decoderIdleFeedbacks,
+                    boolean connected) {
     }
 }

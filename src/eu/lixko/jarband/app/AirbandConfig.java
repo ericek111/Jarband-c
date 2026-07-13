@@ -14,6 +14,8 @@ import org.tomlj.TomlArray;
 import org.tomlj.TomlParseResult;
 import org.tomlj.TomlTable;
 
+import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
+
 public record AirbandConfig(
         String soapyArgs,
         double sampleRateHz,
@@ -44,7 +46,14 @@ public record AirbandConfig(
         int webRecentChannelLimit,
         boolean vdl2Enabled,
         List<Integer> vdl2FrequenciesHz,
-        InetSocketAddress vdl2Output) {
+        InetSocketAddress vdl2Output,
+        Vdl2Processor.Backend vdl2Backend,
+        int vdl2WindowCenterHz,
+        int vdl2WindowSampleRateHz,
+        int vdl2Oversample,
+        boolean vdl2QuantizeS16,
+        boolean vdl2IqStreamEnabled,
+        InetSocketAddress vdl2IqStreamOutput) {
 
     public static final Path DEFAULT_PATH = Path.of("airband-recorder.toml");
 
@@ -75,7 +84,14 @@ public record AirbandConfig(
             false,
             List.of(136_675_000, 136_725_000, 136_775_000, 136_825_000,
                     136_875_000, 136_900_000, 136_975_000),
-            new InetSocketAddress("127.0.0.1", 45502));
+            new InetSocketAddress("127.0.0.1", 45502),
+            Vdl2Processor.Backend.DUMPVDL2,
+            Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ,
+            Vdl2Processor.DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
+            Vdl2Processor.DUMPVDL2_DEFAULT_OVERSAMPLE,
+            true,
+            true,
+            new InetSocketAddress("127.0.0.1", 21401));
 
     public static AirbandConfig load(Path path) throws IOException {
         if (!Files.exists(path)) {
@@ -94,6 +110,8 @@ public record AirbandConfig(
 
         String vdl2Host = string(toml, "vdl2.output_host", DEFAULTS.vdl2Output.getHostString());
         int vdl2Port = (int) number(toml, "vdl2.output_port", DEFAULTS.vdl2Output.getPort());
+        String vdl2IqHost = string(toml, "vdl2.iq_output_host", DEFAULTS.vdl2IqStreamOutput.getHostString());
+        int vdl2IqPort = (int) number(toml, "vdl2.iq_output_port", DEFAULTS.vdl2IqStreamOutput.getPort());
         return new AirbandConfig(
                 string(toml, "sdr.args", DEFAULTS.soapyArgs),
                 number(toml, "sdr.sample_rate_hz", DEFAULTS.sampleRateHz),
@@ -120,7 +138,14 @@ public record AirbandConfig(
                 (int) number(toml, "web.recent_channel_limit", DEFAULTS.webRecentChannelLimit),
                 bool(toml, "vdl2.enabled", DEFAULTS.vdl2Enabled),
                 intFrequencies(toml.getArray("vdl2.frequencies_hz"), DEFAULTS.vdl2FrequenciesHz),
-                new InetSocketAddress(vdl2Host, vdl2Port));
+                new InetSocketAddress(vdl2Host, vdl2Port),
+                backend(string(toml, "vdl2.demodulator", backendName(DEFAULTS.vdl2Backend))),
+                (int) number(toml, "vdl2.window_center_hz", DEFAULTS.vdl2WindowCenterHz),
+                (int) number(toml, "vdl2.window_sample_rate_hz", DEFAULTS.vdl2WindowSampleRateHz),
+                (int) number(toml, "vdl2.oversample", DEFAULTS.vdl2Oversample),
+                bool(toml, "vdl2.quantize_s16", DEFAULTS.vdl2QuantizeS16),
+                bool(toml, "vdl2.iq_stream_enabled", DEFAULTS.vdl2IqStreamEnabled),
+                new InetSocketAddress(vdl2IqHost, vdl2IqPort));
     }
 
     private static String string(TomlParseResult toml, String key, String fallback) {
@@ -136,6 +161,22 @@ public record AirbandConfig(
     private static boolean bool(TomlParseResult toml, String key, boolean fallback) {
         Boolean value = toml.getBoolean(key);
         return value != null ? value : fallback;
+    }
+
+    private static Vdl2Processor.Backend backend(String value) {
+        return switch (value) {
+            case "dumpvdl2" -> Vdl2Processor.Backend.DUMPVDL2;
+            case "current", "java-current" -> Vdl2Processor.Backend.CURRENT;
+            default -> throw new IllegalArgumentException(
+                    "vdl2.demodulator must be \"dumpvdl2\" or \"current\"");
+        };
+    }
+
+    private static String backendName(Vdl2Processor.Backend backend) {
+        return switch (backend) {
+            case DUMPVDL2 -> "dumpvdl2";
+            case CURRENT -> "current";
+        };
     }
 
     private static Map<String, Double> gains(TomlTable table, Map<String, Double> fallback) {
