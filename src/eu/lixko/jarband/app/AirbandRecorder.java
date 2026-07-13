@@ -109,16 +109,27 @@ public final class AirbandRecorder {
                         config.vdl2FrequenciesHz(), config.vdl2Output(), debug.vdl2IqSink(),
                         config.vdl2Backend(), config.vdl2WindowCenterHz(),
                         config.vdl2WindowSampleRateHz(), config.vdl2Oversample(),
-                        config.vdl2QuantizeS16(),
+                        config.vdl2QuantizeS16(), config.vdl2InputLpfCutoffHz(),
+                        config.vdl2SyncThreshold(), config.vdl2MaxPpm(),
+                        config.vdl2SymbolBurstStartFlushSymbols(),
+                        config.vdl2SymbolMaxBatchMillis(),
                         config.vdl2IqStreamEnabled() ? config.vdl2IqStreamOutput() : null)
                 : null;
         Vdl2Worker vdl2Worker = vdl2 == null ? null : new Vdl2Worker(vdl2);
         if (vdl2 != null) {
-            System.out.printf("VDL2 demod enabled: %,d channels, backend %s, window %.6f MHz @ %.3f MSps, symbols -> %s:%d%n",
+            System.out.printf("VDL2 demod enabled: %,d channels, backend %s, window %.6f MHz @ %.3f MSps, "
+                            + "quantize %s, LPF %.0f Hz, sync threshold %.2f, max ppm %.1f, first flush %,d sym, "
+                            + "batch %,d ms, symbols -> %s:%d%n",
                     config.vdl2FrequenciesHz().size(),
                     config.vdl2Backend(),
                     config.vdl2WindowCenterHz() / 1_000_000.0,
                     config.vdl2WindowSampleRateHz() / 1_000_000.0,
+                    config.vdl2QuantizeS16(),
+                    config.vdl2InputLpfCutoffHz(),
+                    config.vdl2SyncThreshold(),
+                    config.vdl2MaxPpm(),
+                    config.vdl2SymbolBurstStartFlushSymbols(),
+                    config.vdl2SymbolMaxBatchMillis(),
                     config.vdl2Output().getHostString(),
                     config.vdl2Output().getPort());
         }
@@ -544,14 +555,10 @@ public final class AirbandRecorder {
             if (failure != null) {
                 return;
             }
-            if (!queue.offer(block)) {
-                do {
-                    queue.poll();
-                    droppedBlocks++;
-                } while (!queue.offer(block));
-                if ((droppedBlocks & 0x3f) == 0) {
-                    System.out.printf("VDL2 dropped %,d stale blocks because demodulation is behind%n", droppedBlocks);
-                }
+            try {
+                queue.put(block);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
 

@@ -11,7 +11,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private static final int PREAMBLE_SYMBOLS = 16;
     private static final int SYNC_BUFFER_LENGTH = PREAMBLE_SYMBOLS * SAMPLES_PER_SYMBOL;
     private static final int SYNC_SKIP = 3;
-    private static final float SYNC_THRESHOLD = 4.0f;
+    public static final float DEFAULT_SYNC_THRESHOLD = 4.0f;
+    public static final float DEFAULT_INPUT_LPF_CUTOFF_HZ = 8_000.0f;
+    public static final float DEFAULT_MAX_PPM = 0.0f;
     private static final float PHASE_ERROR_MAX = 1000.0f;
     private static final float MAG_LP = 0.9f;
     private static final float NF_LP = 0.85f;
@@ -20,7 +22,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private static final int PHASE_MASK = 0x00ff_ffff;
     private static final float PI_OVER_4 = (float) (Math.PI / 4.0);
     private static final float TWO_PI = (float) (2.0 * Math.PI);
-    private static final float INPUT_LPF_CUTOFF_HZ = 8_000.0f;
     private static final float INPUT_LPF_RIPPLE_PERCENT = 0.5f;
     private static final int INPUT_LPF_POLES = 2;
     private static final float INT16_SCALE = 32767.0f;
@@ -41,6 +42,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final int sourceRateHz;
     private final int oversample;
     private final boolean quantizeS16;
+    private final float syncThreshold;
+    private final float maxPpm;
     private final boolean offsetTuning;
     private final int downmixDelta;
     private final Vdl2SymbolSink sink;
@@ -81,6 +84,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
                                     int oversample, boolean quantizeS16, Vdl2SymbolSink sink) {
+        this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, quantizeS16,
+                DEFAULT_INPUT_LPF_CUTOFF_HZ, DEFAULT_SYNC_THRESHOLD, DEFAULT_MAX_PPM, sink);
+    }
+
+    public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
+                                    int oversample, boolean quantizeS16, float inputLpfCutoffHz,
+                                    float syncThreshold, float maxPpm, Vdl2SymbolSink sink) {
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -88,16 +98,27 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 || sourceRateHz / oversample != DEMOD_SAMPLE_RATE) {
             throw new IllegalArgumentException("dumpvdl2 backend requires sourceRateHz / oversample = 105000");
         }
+        if (!(inputLpfCutoffHz > 0.0f) || inputLpfCutoffHz >= sourceRateHz / 2.0f) {
+            throw new IllegalArgumentException("inputLpfCutoffHz must be between 0 and Nyquist");
+        }
+        if (!(syncThreshold > 0.0f)) {
+            throw new IllegalArgumentException("syncThreshold must be positive");
+        }
+        if (maxPpm < 0.0f) {
+            throw new IllegalArgumentException("maxPpm must be non-negative");
+        }
         this.frequencyHz = frequencyHz;
         this.centerFrequencyHz = centerFrequencyHz;
         this.sourceRateHz = sourceRateHz;
         this.oversample = oversample;
         this.quantizeS16 = quantizeS16;
+        this.syncThreshold = syncThreshold;
+        this.maxPpm = maxPpm;
         this.offsetTuning = centerFrequencyHz != frequencyHz;
         this.downmixDelta = (int) (((float) centerFrequencyHz - (float) frequencyHz)
                 / (float) sourceRateHz * 256.0f * 65536.0f);
         this.sink = sink;
-        float[] coeffs = chebyshevLowpass(INPUT_LPF_CUTOFF_HZ / sourceRateHz,
+        float[] coeffs = chebyshevLowpass(inputLpfCutoffHz / sourceRateHz,
                 INPUT_LPF_RIPPLE_PERCENT, INPUT_LPF_POLES);
         this.lowpassRe = new Chebyshev2Pole(coeffs);
         this.lowpassIm = new Chebyshev2Pole(coeffs);
@@ -135,8 +156,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 im = quantizeLikeDumpvdl2Input(im);
             }
             if (offsetTuning) {
-                float sine = sinLut(downmixPhase);
-                float cosine = cosLut(downmixPhase);
+                int lutIndex = downmixPhase >>> 16;
+                float lutFraction = (downmixPhase & 0xffff) / 65536.0f;
+                float sine = SIN_LUT[lutIndex] + (SIN_LUT[lutIndex + 1] - SIN_LUT[lutIndex]) * lutFraction;
+                float cosine = COS_LUT[lutIndex] + (COS_LUT[lutIndex + 1] - COS_LUT[lutIndex]) * lutFraction;
                 float mixedRe = re * cosine - im * sine;
                 float mixedIm = im * cosine + re * sine;
                 re = mixedRe;
@@ -180,7 +203,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 return;
             }
             symbolClock = 0;
-            float magnitude = (float) Math.hypot(re, im);
+            float magnitude = (float) Math.sqrt(re * re + im * im);
             magnitudeLp = magnitudeLp * MAG_LP + magnitude * (1.0f - MAG_LP);
             lastSearchPowerDbfs = noiseDb(magnitudeLp);
             lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
@@ -210,7 +233,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             dphi -= TWO_PI;
         }
         dphi /= PI_OVER_4;
-        int symbol = Math.floorMod(Math.round(dphi), ARITY);
+        int symbol = Math.round(dphi) & (ARITY - 1);
         float symbolPower = re * re + im * im;
         framePower = (framePower * framePowerCount + symbolPower) / (framePowerCount + 1);
         framePowerCount++;
@@ -271,7 +294,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         lastSyncError = phaseError[0];
         bestSyncError = Math.min(bestSyncError, phaseError[0]);
 
-        if (phaseError[1] < SYNC_THRESHOLD && phaseError[0] > phaseError[1]) {
+        if (phaseError[1] < syncThreshold && phaseError[0] > phaseError[1]) {
             float vertexX = parabolaVertex(symbolClock, SYNC_SKIP, phaseError[2], phaseError[1], phaseError[0]);
             symbolClock = -Math.round(vertexX);
             int syncPoint = syncBufferIndex - symbolClock;
@@ -286,7 +309,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             framePower = 0.0f;
             framePowerCount = 0;
             headerSymbolCount = 0;
-            return true;
+            return maxPpm == 0.0f || Math.abs(ppmError) <= maxPpm;
         }
         phaseError[2] = phaseError[1];
         phaseError[1] = phaseError[0];
@@ -332,22 +355,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 + (x - d) * (x - d) * (y3 - y1)
                 + (x - 2 * d) * (x - 2 * d) * (y2 - y3)) / denom;
         return -b / (2.0f * a);
-    }
-
-    private static float sinLut(int phase) {
-        int index = phase >>> 16;
-        float fraction = (phase & 0xffff) / 65536.0f;
-        float v1 = SIN_LUT[index];
-        float v2 = SIN_LUT[index + 1];
-        return v1 + (v2 - v1) * fraction;
-    }
-
-    private static float cosLut(int phase) {
-        int index = phase >>> 16;
-        float fraction = (phase & 0xffff) / 65536.0f;
-        float v1 = COS_LUT[index];
-        float v2 = COS_LUT[index + 1];
-        return v1 + (v2 - v1) * fraction;
     }
 
     private static float[] sinLut() {

@@ -39,20 +39,27 @@ public final class Vdl2Processor implements AutoCloseable {
                          InetSocketAddress output, IqSink iqSink) throws IOException {
         this(inputSampleRateHz, centerFrequencyHz, frequenciesHz, output, iqSink,
                 Backend.CURRENT, DUMPVDL2_DEFAULT_CENTER_HZ, DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
-                DUMPVDL2_DEFAULT_OVERSAMPLE, true, null);
+                DUMPVDL2_DEFAULT_OVERSAMPLE, true,
+                DumpVdl2ChannelProcessor.DEFAULT_INPUT_LPF_CUTOFF_HZ,
+                DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
+                DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
+                Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
+                Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS, null);
     }
 
     public Vdl2Processor(double inputSampleRateHz, double centerFrequencyHz, List<Integer> frequenciesHz,
                          InetSocketAddress output, IqSink iqSink, Backend backend,
                          int dumpvdl2CenterHz, int dumpvdl2SampleRateHz, int dumpvdl2Oversample,
-                         boolean dumpvdl2QuantizeS16, InetSocketAddress rawIqOutput) throws IOException {
+                         boolean dumpvdl2QuantizeS16, float dumpvdl2InputLpfCutoffHz,
+                         float dumpvdl2SyncThreshold, float dumpvdl2MaxPpm, int symbolBurstStartFlushSymbols,
+                         int symbolMaxBatchMillis, InetSocketAddress rawIqOutput) throws IOException {
         this.windowPlan = backend == Backend.DUMPVDL2
                 ? WindowPlan.fixed(centerFrequencyHz, inputSampleRateHz, frequenciesHz,
                         dumpvdl2CenterHz, dumpvdl2SampleRateHz, dumpvdl2Oversample)
                 : WindowPlan.select(centerFrequencyHz, inputSampleRateHz, frequenciesHz);
         this.wideband = new Vdl2WidebandResampler(inputSampleRateHz, windowPlan.outputRateHz(),
                 centerFrequencyHz, windowPlan.centerHz());
-        this.sink = new Vdl2SymbolSocket(output);
+        this.sink = new Vdl2SymbolSocket(output, symbolBurstStartFlushSymbols, symbolMaxBatchMillis);
         this.channels = new ArrayList<>(frequenciesHz.size());
         this.iqSink = iqSink;
         this.rawIqSink = rawIqOutput == null ? null : new RawIqTcpSink(rawIqOutput);
@@ -60,8 +67,12 @@ public final class Vdl2Processor implements AutoCloseable {
             if (backend == Backend.DUMPVDL2) {
                 DumpVdl2ChannelProcessor channel = new DumpVdl2ChannelProcessor(frequencyHz,
                         (int) Math.round(windowPlan.centerHz()), windowPlan.outputRateHz(),
-                        dumpvdl2Oversample, dumpvdl2QuantizeS16, sink);
-                sink.onDecoderIdle(frequencyHz, channel::decoderIdle);
+                        dumpvdl2Oversample, dumpvdl2QuantizeS16, dumpvdl2InputLpfCutoffHz,
+                        dumpvdl2SyncThreshold, dumpvdl2MaxPpm, sink);
+                sink.onDecoderIdle(frequencyHz, () -> {
+                    sink.discardBuffered(frequencyHz);
+                    channel.decoderIdle();
+                });
                 channels.add(channel);
             } else {
                 channels.add(new Vdl2ChannelProcessor(frequencyHz, windowPlan.centerHz(),

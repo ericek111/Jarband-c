@@ -14,7 +14,9 @@ import org.tomlj.TomlArray;
 import org.tomlj.TomlParseResult;
 import org.tomlj.TomlTable;
 
+import eu.lixko.jarband.dsp.vdl2.DumpVdl2ChannelProcessor;
 import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
+import eu.lixko.jarband.dsp.vdl2.Vdl2SymbolSocket;
 
 public record AirbandConfig(
         String soapyArgs,
@@ -52,6 +54,11 @@ public record AirbandConfig(
         int vdl2WindowSampleRateHz,
         int vdl2Oversample,
         boolean vdl2QuantizeS16,
+        float vdl2InputLpfCutoffHz,
+        float vdl2SyncThreshold,
+        float vdl2MaxPpm,
+        int vdl2SymbolBurstStartFlushSymbols,
+        int vdl2SymbolMaxBatchMillis,
         boolean vdl2IqStreamEnabled,
         InetSocketAddress vdl2IqStreamOutput) {
 
@@ -89,7 +96,12 @@ public record AirbandConfig(
             Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ,
             Vdl2Processor.DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
             Vdl2Processor.DUMPVDL2_DEFAULT_OVERSAMPLE,
-            true,
+            false,
+            DumpVdl2ChannelProcessor.DEFAULT_INPUT_LPF_CUTOFF_HZ,
+            DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
+            DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
+            Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
+            Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS,
             true,
             new InetSocketAddress("127.0.0.1", 21401));
 
@@ -144,6 +156,12 @@ public record AirbandConfig(
                 (int) number(toml, "vdl2.window_sample_rate_hz", DEFAULTS.vdl2WindowSampleRateHz),
                 (int) number(toml, "vdl2.oversample", DEFAULTS.vdl2Oversample),
                 bool(toml, "vdl2.quantize_s16", DEFAULTS.vdl2QuantizeS16),
+                (float) number(toml, "vdl2.input_lpf_cutoff_hz", DEFAULTS.vdl2InputLpfCutoffHz),
+                (float) number(toml, "vdl2.sync_threshold", DEFAULTS.vdl2SyncThreshold),
+                (float) number(toml, "vdl2.max_ppm", DEFAULTS.vdl2MaxPpm),
+                (int) number(toml, "vdl2.symbol_burst_start_flush_symbols",
+                        DEFAULTS.vdl2SymbolBurstStartFlushSymbols),
+                (int) number(toml, "vdl2.symbol_max_batch_millis", DEFAULTS.vdl2SymbolMaxBatchMillis),
                 bool(toml, "vdl2.iq_stream_enabled", DEFAULTS.vdl2IqStreamEnabled),
                 new InetSocketAddress(vdl2IqHost, vdl2IqPort));
     }
