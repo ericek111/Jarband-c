@@ -43,6 +43,9 @@ public final class Vdl2Processor implements AutoCloseable {
                 DumpVdl2ChannelProcessor.DEFAULT_INPUT_LPF_CUTOFF_HZ,
                 DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
                 DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
+                DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_GAIN,
+                DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM,
+                DumpVdl2ChannelProcessor.DEFAULT_DECISION_TIMING_SEARCH,
                 Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
                 Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS, null);
     }
@@ -51,7 +54,9 @@ public final class Vdl2Processor implements AutoCloseable {
                          InetSocketAddress output, IqSink iqSink, Backend backend,
                          int dumpvdl2CenterHz, int dumpvdl2SampleRateHz, int dumpvdl2Oversample,
                          boolean dumpvdl2QuantizeS16, float dumpvdl2InputLpfCutoffHz,
-                         float dumpvdl2SyncThreshold, float dumpvdl2MaxPpm, int symbolBurstStartFlushSymbols,
+                         float dumpvdl2SyncThreshold, float dumpvdl2MaxPpm,
+                         float dumpvdl2CarrierTrackingGain, float dumpvdl2CarrierTrackingMaxPpm,
+                         boolean dumpvdl2DecisionTimingSearch, int symbolBurstStartFlushSymbols,
                          int symbolMaxBatchMillis, InetSocketAddress rawIqOutput) throws IOException {
         this.windowPlan = backend == Backend.DUMPVDL2
                 ? WindowPlan.fixed(centerFrequencyHz, inputSampleRateHz, frequenciesHz,
@@ -68,7 +73,9 @@ public final class Vdl2Processor implements AutoCloseable {
                 DumpVdl2ChannelProcessor channel = new DumpVdl2ChannelProcessor(frequencyHz,
                         (int) Math.round(windowPlan.centerHz()), windowPlan.outputRateHz(),
                         dumpvdl2Oversample, dumpvdl2QuantizeS16, dumpvdl2InputLpfCutoffHz,
-                        dumpvdl2SyncThreshold, dumpvdl2MaxPpm, sink);
+                        dumpvdl2SyncThreshold, dumpvdl2MaxPpm,
+                        dumpvdl2CarrierTrackingGain, dumpvdl2CarrierTrackingMaxPpm,
+                        dumpvdl2DecisionTimingSearch, sink);
                 sink.onDecoderIdle(frequencyHz, () -> {
                     sink.discardBuffered(frequencyHz);
                     channel.decoderIdle();

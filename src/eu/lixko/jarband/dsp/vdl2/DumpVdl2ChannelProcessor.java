@@ -14,6 +14,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public static final float DEFAULT_SYNC_THRESHOLD = 4.0f;
     public static final float DEFAULT_INPUT_LPF_CUTOFF_HZ = 8_000.0f;
     public static final float DEFAULT_MAX_PPM = 0.0f;
+    public static final float DEFAULT_CARRIER_TRACKING_GAIN = 0.015f;
+    public static final float DEFAULT_CARRIER_TRACKING_MAX_PPM = 3.0f;
+    public static final boolean DEFAULT_DECISION_TIMING_SEARCH = true;
+    private static final float TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS = 0.04f;
     private static final float PHASE_ERROR_MAX = 1000.0f;
     private static final float MAG_LP = 0.9f;
     private static final float NF_LP = 0.85f;
@@ -44,6 +48,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final boolean quantizeS16;
     private final float syncThreshold;
     private final float maxPpm;
+    private final float carrierTrackingGain;
+    private final float carrierTrackingMaxRadians;
+    private final boolean decisionTimingSearch;
     private final boolean offsetTuning;
     private final int downmixDelta;
     private final Vdl2SymbolSink sink;
@@ -67,6 +74,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private float previousPhase;
     private float previousPhaseDelta;
     private float phaseDelta;
+    private float preamblePhaseDelta;
+    private float samplePhaseM2;
+    private float samplePhaseM1;
+    private float samplePhase;
+    private float samplePowerM2;
+    private float samplePowerM1;
+    private float samplePower;
     private float ppmError;
     private float magnitudeLp;
     private float noiseFloorMagnitude = 2.0f;
@@ -85,12 +99,16 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
                                     int oversample, boolean quantizeS16, Vdl2SymbolSink sink) {
         this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, quantizeS16,
-                DEFAULT_INPUT_LPF_CUTOFF_HZ, DEFAULT_SYNC_THRESHOLD, DEFAULT_MAX_PPM, sink);
+                DEFAULT_INPUT_LPF_CUTOFF_HZ, DEFAULT_SYNC_THRESHOLD, DEFAULT_MAX_PPM,
+                DEFAULT_CARRIER_TRACKING_GAIN, DEFAULT_CARRIER_TRACKING_MAX_PPM,
+                DEFAULT_DECISION_TIMING_SEARCH, sink);
     }
 
     public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
                                     int oversample, boolean quantizeS16, float inputLpfCutoffHz,
-                                    float syncThreshold, float maxPpm, Vdl2SymbolSink sink) {
+                                    float syncThreshold, float maxPpm, float carrierTrackingGain,
+                                    float carrierTrackingMaxPpm, boolean decisionTimingSearch,
+                                    Vdl2SymbolSink sink) {
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -107,6 +125,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         if (maxPpm < 0.0f) {
             throw new IllegalArgumentException("maxPpm must be non-negative");
         }
+        if (carrierTrackingGain < 0.0f || carrierTrackingGain >= 1.0f) {
+            throw new IllegalArgumentException("carrierTrackingGain must be in [0, 1)");
+        }
+        if (carrierTrackingMaxPpm < 0.0f) {
+            throw new IllegalArgumentException("carrierTrackingMaxPpm must be non-negative");
+        }
         this.frequencyHz = frequencyHz;
         this.centerFrequencyHz = centerFrequencyHz;
         this.sourceRateHz = sourceRateHz;
@@ -114,6 +138,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         this.quantizeS16 = quantizeS16;
         this.syncThreshold = syncThreshold;
         this.maxPpm = maxPpm;
+        this.carrierTrackingGain = carrierTrackingGain;
+        this.carrierTrackingMaxRadians = ppmToRadiansPerSymbol(carrierTrackingMaxPpm, frequencyHz);
+        this.decisionTimingSearch = decisionTimingSearch;
         this.offsetTuning = centerFrequencyHz != frequencyHz;
         this.downmixDelta = (int) (((float) centerFrequencyHz - (float) frequencyHz)
                 / (float) sourceRateHz * 256.0f * 65536.0f);
@@ -221,27 +248,29 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             return;
         }
 
-        if (++symbolClock < SAMPLES_PER_SYMBOL) {
+        float phase = (float) Math.atan2(im, re);
+        float symbolPower = re * re + im * im;
+        samplePhaseM2 = samplePhaseM1;
+        samplePhaseM1 = samplePhase;
+        samplePhase = phase;
+        samplePowerM2 = samplePowerM1;
+        samplePowerM1 = samplePower;
+        samplePower = symbolPower;
+
+        int decisionInterval = decisionTimingSearch ? SAMPLES_PER_SYMBOL + 1 : SAMPLES_PER_SYMBOL;
+        if (++symbolClock < decisionInterval) {
             return;
         }
-        symbolClock = 0;
-        float phase = (float) Math.atan2(im, re);
-        float dphi = phase - previousPhase - phaseDelta;
-        if (dphi < 0.0f) {
-            dphi += TWO_PI;
-        } else if (dphi > TWO_PI) {
-            dphi -= TWO_PI;
-        }
-        dphi /= PI_OVER_4;
-        int symbol = Math.round(dphi) & (ARITY - 1);
-        float symbolPower = re * re + im * im;
-        framePower = (framePower * framePowerCount + symbolPower) / (framePowerCount + 1);
+        SlicedSymbol sliced = decisionTimingSearch ? bestTimedSymbol() : sliceSymbol(samplePhase, samplePower);
+        symbolClock = decisionTimingSearch ? 1 : 0;
+        trackCarrier(sliced.residualSymbols);
+        framePower = (framePower * framePowerCount + sliced.power) / (framePowerCount + 1);
         framePowerCount++;
-        previousPhase = phase;
+        previousPhase = sliced.phase;
         symbols++;
         lastFramePowerDbfs = powerDb(framePower);
         lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
-        int symbolBits = GRAY_CODE[symbol];
+        int symbolBits = GRAY_CODE[sliced.symbol];
         if (headerSymbolCount < headerSymbols.length) {
             headerSymbols[headerSymbolCount++] = (char) ('0' + symbolBits);
             if (headerSymbolCount == headerSymbols.length) {
@@ -303,6 +332,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             }
             previousPhase = syncBuffer[syncPoint];
             phaseDelta = previousPhaseDelta;
+            preamblePhaseDelta = phaseDelta;
             ppmError = SYMBOL_RATE * phaseDelta / (TWO_PI * frequencyHz) * 1.0e6f;
             phaseError[1] = PHASE_ERROR_MAX;
             phaseError[2] = PHASE_ERROR_MAX;
@@ -329,6 +359,49 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         framePowerCount = 0;
     }
 
+    private void trackCarrier(float residualSymbols) {
+        if (carrierTrackingGain == 0.0f || carrierTrackingMaxRadians == 0.0f) {
+            return;
+        }
+        float correction = residualSymbols * PI_OVER_4 * carrierTrackingGain;
+        float tracked = phaseDelta + correction;
+        float low = preamblePhaseDelta - carrierTrackingMaxRadians;
+        float high = preamblePhaseDelta + carrierTrackingMaxRadians;
+        phaseDelta = Math.max(low, Math.min(high, tracked));
+    }
+
+    private SlicedSymbol bestTimedSymbol() {
+        SlicedSymbol early = sliceSymbol(samplePhaseM2, samplePowerM2);
+        SlicedSymbol center = sliceSymbol(samplePhaseM1, samplePowerM1);
+        SlicedSymbol late = sliceSymbol(samplePhase, samplePower);
+        SlicedSymbol best = center;
+        float switchThreshold = center.quality - TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS;
+        if (early.quality < switchThreshold) {
+            best = early;
+        }
+        if (late.quality < Math.min(best.quality, switchThreshold)) {
+            best = late;
+        }
+        return best;
+    }
+
+    private SlicedSymbol sliceSymbol(float phase, float power) {
+        float dphi = wrapPositivePhase(phase - previousPhase - phaseDelta);
+        float dphiSymbols = dphi / PI_OVER_4;
+        int rawSymbol = Math.round(dphiSymbols);
+        return new SlicedSymbol(rawSymbol & (ARITY - 1), phase, power,
+                dphiSymbols - rawSymbol, Math.abs(dphiSymbols - rawSymbol));
+    }
+
+    private static float wrapPositivePhase(float phase) {
+        if (phase < 0.0f) {
+            phase += TWO_PI;
+        } else if (phase > TWO_PI) {
+            phase -= TWO_PI;
+        }
+        return phase;
+    }
+
     private long unixMillisForNanos(long nanos) {
         long elapsedNanos = nanos - nanosBase;
         return unixMillisBase + Math.round(elapsedNanos / 1_000_000.0);
@@ -346,6 +419,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     private static float noiseDb(float magnitude) {
         return 20.0f * (float) Math.log10(magnitude + 0.001f);
+    }
+
+    private static float ppmToRadiansPerSymbol(float ppm, int frequencyHz) {
+        return TWO_PI * frequencyHz * ppm / (SYMBOL_RATE * 1.0e6f);
     }
 
     private static float parabolaVertex(float x, int d, float y1, float y2, float y3) {
@@ -465,6 +542,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private enum State {
         SEARCHING,
         SYNCED
+    }
+
+    private record SlicedSymbol(int symbol, float phase, float power, float residualSymbols, float quality) {
     }
 
     private static final class Chebyshev2Pole {
