@@ -14,9 +14,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public static final float DEFAULT_SYNC_THRESHOLD = 4.0f;
     public static final float DEFAULT_INPUT_LPF_CUTOFF_HZ = 8_000.0f;
     public static final float DEFAULT_MAX_PPM = 0.0f;
-    public static final float DEFAULT_CARRIER_TRACKING_GAIN = 0.015f;
+    public static final float DEFAULT_CARRIER_TRACKING_GAIN = 0.0f;
     public static final float DEFAULT_CARRIER_TRACKING_MAX_PPM = 3.0f;
-    public static final boolean DEFAULT_DECISION_TIMING_SEARCH = true;
+    public static final boolean DEFAULT_DECISION_TIMING_SEARCH = false;
     private static final float TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS = 0.04f;
     private static final float PHASE_ERROR_MAX = 1000.0f;
     private static final float MAG_LP = 0.9f;
