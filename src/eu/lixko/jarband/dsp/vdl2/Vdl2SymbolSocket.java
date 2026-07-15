@@ -12,7 +12,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
-    private static final int MAX_SYMBOLS_PER_BATCH = 128;
+    private static final int SYMBOL_BUFFER_CAPACITY = 512;
+    public static final int DEFAULT_MAX_SYMBOLS_PER_BATCH = 1;
     public static final int DEFAULT_BURST_START_FLUSH_SYMBOLS = 9;
     public static final int DEFAULT_MAX_BATCH_MILLIS = 25;
     private static final int HEADER_BYTES = 30;
@@ -21,6 +22,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     private static final int FEEDBACK_DECODER_IDLE = 'I';
 
     private final InetSocketAddress address;
+    private final int maxSymbolsPerBatch;
     private final int burstStartFlushSymbols;
     private final int maxBatchMillis;
     private final Map<Integer, Batch> batches = new HashMap<>();
@@ -39,17 +41,23 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     private boolean connectedLogged;
 
     public Vdl2SymbolSocket(InetSocketAddress address) {
-        this(address, DEFAULT_BURST_START_FLUSH_SYMBOLS, DEFAULT_MAX_BATCH_MILLIS);
+        this(address, DEFAULT_MAX_SYMBOLS_PER_BATCH,
+                DEFAULT_BURST_START_FLUSH_SYMBOLS, DEFAULT_MAX_BATCH_MILLIS);
     }
 
-    public Vdl2SymbolSocket(InetSocketAddress address, int burstStartFlushSymbols, int maxBatchMillis) {
-        if (burstStartFlushSymbols <= 0 || burstStartFlushSymbols > MAX_SYMBOLS_PER_BATCH) {
-            throw new IllegalArgumentException("burstStartFlushSymbols must be 1.." + MAX_SYMBOLS_PER_BATCH);
+    public Vdl2SymbolSocket(InetSocketAddress address, int maxSymbolsPerBatch,
+                            int burstStartFlushSymbols, int maxBatchMillis) {
+        if (maxSymbolsPerBatch <= 0 || maxSymbolsPerBatch > SYMBOL_BUFFER_CAPACITY) {
+            throw new IllegalArgumentException("maxSymbolsPerBatch must be 1.." + SYMBOL_BUFFER_CAPACITY);
+        }
+        if (burstStartFlushSymbols <= 0 || burstStartFlushSymbols > SYMBOL_BUFFER_CAPACITY) {
+            throw new IllegalArgumentException("burstStartFlushSymbols must be 1.." + SYMBOL_BUFFER_CAPACITY);
         }
         if (maxBatchMillis <= 0) {
             throw new IllegalArgumentException("maxBatchMillis must be positive");
         }
         this.address = address;
+        this.maxSymbolsPerBatch = maxSymbolsPerBatch;
         this.burstStartFlushSymbols = burstStartFlushSymbols;
         this.maxBatchMillis = maxBatchMillis;
         tryConnect(System.nanoTime());
@@ -62,8 +70,10 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         if (burstStart && batch.count > 0) {
             flush(frequencyHz, batch);
         }
-        if (batch.count > 0
-                && (batch.count == MAX_SYMBOLS_PER_BATCH
+        boolean waitingForBurstHeader = (batch.flags & FLAG_BURST_START) != 0
+                && batch.count < burstStartFlushSymbols;
+        if (batch.count > 0 && !waitingForBurstHeader
+                && (batch.count == maxSymbolsPerBatch
                 || unixMillis - batch.firstUnixMillis >= maxBatchMillis)) {
             flush(frequencyHz, batch);
         }
@@ -251,7 +261,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     }
 
     private static final class Batch {
-        final byte[] symbols = new byte[MAX_SYMBOLS_PER_BATCH];
+        final byte[] symbols = new byte[SYMBOL_BUFFER_CAPACITY];
         final byte[] headerBytes = new byte[HEADER_BYTES];
         final ByteBuffer header = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN);
         long firstUnixMillis;

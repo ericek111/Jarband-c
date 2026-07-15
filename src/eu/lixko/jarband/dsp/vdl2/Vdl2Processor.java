@@ -46,6 +46,7 @@ public final class Vdl2Processor implements AutoCloseable {
                 DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_GAIN,
                 DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM,
                 DumpVdl2ChannelProcessor.DEFAULT_DECISION_TIMING_SEARCH,
+                Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH,
                 Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
                 Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS, null);
     }
@@ -56,15 +57,17 @@ public final class Vdl2Processor implements AutoCloseable {
                          boolean dumpvdl2QuantizeS16, float dumpvdl2InputLpfCutoffHz,
                          float dumpvdl2SyncThreshold, float dumpvdl2MaxPpm,
                          float dumpvdl2CarrierTrackingGain, float dumpvdl2CarrierTrackingMaxPpm,
-                         boolean dumpvdl2DecisionTimingSearch, int symbolBurstStartFlushSymbols,
-                         int symbolMaxBatchMillis, InetSocketAddress rawIqOutput) throws IOException {
+                         boolean dumpvdl2DecisionTimingSearch, int symbolMaxBatchSymbols,
+                         int symbolBurstStartFlushSymbols, int symbolMaxBatchMillis,
+                         InetSocketAddress rawIqOutput) throws IOException {
         this.windowPlan = backend == Backend.DUMPVDL2
                 ? WindowPlan.fixed(centerFrequencyHz, inputSampleRateHz, frequenciesHz,
                         dumpvdl2CenterHz, dumpvdl2SampleRateHz, dumpvdl2Oversample)
                 : WindowPlan.select(centerFrequencyHz, inputSampleRateHz, frequenciesHz);
         this.wideband = new Vdl2WidebandResampler(inputSampleRateHz, windowPlan.outputRateHz(),
                 centerFrequencyHz, windowPlan.centerHz());
-        this.sink = new Vdl2SymbolSocket(output, symbolBurstStartFlushSymbols, symbolMaxBatchMillis);
+        this.sink = new Vdl2SymbolSocket(output, symbolMaxBatchSymbols,
+                symbolBurstStartFlushSymbols, symbolMaxBatchMillis);
         this.channels = new ArrayList<>(frequenciesHz.size());
         this.iqSink = iqSink;
         this.rawIqSink = rawIqOutput == null ? null : new RawIqTcpSink(rawIqOutput);
@@ -76,10 +79,6 @@ public final class Vdl2Processor implements AutoCloseable {
                         dumpvdl2SyncThreshold, dumpvdl2MaxPpm,
                         dumpvdl2CarrierTrackingGain, dumpvdl2CarrierTrackingMaxPpm,
                         dumpvdl2DecisionTimingSearch, sink);
-                sink.onDecoderIdle(frequencyHz, () -> {
-                    sink.discardBuffered(frequencyHz);
-                    channel.decoderIdle();
-                });
                 channels.add(channel);
             } else {
                 channels.add(new Vdl2ChannelProcessor(frequencyHz, windowPlan.centerHz(),

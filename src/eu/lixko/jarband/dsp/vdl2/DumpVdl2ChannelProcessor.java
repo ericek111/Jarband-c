@@ -56,6 +56,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final Vdl2SymbolSink sink;
     private final Chebyshev2Pole lowpassRe;
     private final Chebyshev2Pole lowpassIm;
+    private final Vdl2BurstLengthTracker burstTracker = new Vdl2BurstLengthTracker();
     private final float[] syncBuffer = new float[SYNC_BUFFER_LENGTH];
     private final float[] syncError = new float[PREAMBLE_SYMBOLS];
     private final float[] phaseError = new float[3];
@@ -281,6 +282,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         sink.accept(frequencyHz, unixMillis, symbolBits,
                 lastFramePowerDbfs, lastNoiseFloorDbfs, ppmError, burstStart);
 
+        if (burstTracker.acceptSymbol(symbolBits)) {
+            resetDemod();
+            return;
+        }
         if (++symbolsSinceSync > 8_192) {
             resetDemod();
         }
@@ -339,6 +344,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             framePower = 0.0f;
             framePowerCount = 0;
             headerSymbolCount = 0;
+            burstTracker.reset();
             return maxPpm == 0.0f || Math.abs(ppmError) <= maxPpm;
         }
         phaseError[2] = phaseError[1];
@@ -357,6 +363,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         phaseError[2] = PHASE_ERROR_MAX;
         framePower = 0.0f;
         framePowerCount = 0;
+        burstTracker.reset();
     }
 
     private void trackCarrier(float residualSymbols) {

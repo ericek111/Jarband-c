@@ -112,7 +112,8 @@ public final class AirbandRecorder {
                         config.vdl2QuantizeS16(), config.vdl2InputLpfCutoffHz(),
                         config.vdl2SyncThreshold(), config.vdl2MaxPpm(),
                         config.vdl2CarrierTrackingGain(), config.vdl2CarrierTrackingMaxPpm(),
-                        config.vdl2DecisionTimingSearch(), config.vdl2SymbolBurstStartFlushSymbols(),
+                        config.vdl2DecisionTimingSearch(), config.vdl2SymbolMaxBatchSymbols(),
+                        config.vdl2SymbolBurstStartFlushSymbols(),
                         config.vdl2SymbolMaxBatchMillis(),
                         config.vdl2IqStreamEnabled() ? config.vdl2IqStreamOutput() : null)
                 : null;
@@ -121,7 +122,7 @@ public final class AirbandRecorder {
             System.out.printf("VDL2 demod enabled: %,d channels, backend %s, window %.6f MHz @ %.3f MSps, "
                             + "quantize %s, LPF %.0f Hz, sync threshold %.2f, max ppm %.1f, "
                             + "carrier track gain %.3f/%.1f ppm, timing search %s, first flush %,d sym, "
-                            + "batch %,d ms, symbols -> %s:%d%n",
+                            + "batch %,d sym/%,d ms, symbols -> %s:%d%n",
                     config.vdl2FrequenciesHz().size(),
                     config.vdl2Backend(),
                     config.vdl2WindowCenterHz() / 1_000_000.0,
@@ -134,6 +135,7 @@ public final class AirbandRecorder {
                     config.vdl2CarrierTrackingMaxPpm(),
                     config.vdl2DecisionTimingSearch(),
                     config.vdl2SymbolBurstStartFlushSymbols(),
+                    config.vdl2SymbolMaxBatchSymbols(),
                     config.vdl2SymbolMaxBatchMillis(),
                     config.vdl2Output().getHostString(),
                     config.vdl2Output().getPort());
