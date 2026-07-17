@@ -321,7 +321,15 @@ export class AudioEngine {
     const startTime = playbackMode?.realtime
       ? playbackMode.originAudioTime + (scheduleMillis - playbackMode.originMillis) / (1000 * speed)
       : this.liveStartTime(streamKey, scheduleMillis, playedDurationSeconds);
-    const scheduledTime = Math.max(this.context.currentTime, startTime);
+    // A speed change rebases playbackMode while audio scheduled with the old
+    // clock may still be playing. Keep each stream monotonic so newly stretched
+    // chunks begin after that audio instead of overlapping it. Without this
+    // floor, repeated slider input can stack several chunks at once and then
+    // appear to skip forward when the overlapping sources finish.
+    const streamEndTime = playbackMode?.realtime
+      ? this.clocks.get(streamKey)?.nextAudioTime ?? 0
+      : 0;
+    const scheduledTime = Math.max(this.context.currentTime, startTime, streamEndTime);
     const nodes = this.connectSource(source, channelName, scheduledTime, playedDurationSeconds, playbackMode !== null);
     this.trackSource(streamKey, source, nodes);
     if (playbackMode?.realtime) {
