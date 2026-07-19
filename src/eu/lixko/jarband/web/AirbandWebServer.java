@@ -11,9 +11,10 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Stream;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import java.util.zip.ZipFile;
 
 import io.undertow.Handlers;
 import io.undertow.Undertow;
@@ -41,6 +42,7 @@ public final class AirbandWebServer implements AutoCloseable {
     private final int recentChannelLimit;
     private final int opusSampleRateHz;
     private final int opusFrameMillis;
+    private final Path runtimeJar = runtimeJarPath();
 
     public AirbandWebServer(String host, int port, int recentChannelLimit, Path outputDir,
                             LiveAudioHub hub, int opusSampleRateHz, int opusFrameMillis) {
@@ -192,15 +194,45 @@ public final class AirbandWebServer implements AutoCloseable {
         exchange.getResponseHeaders().put(Headers.LOCATION, location);
     }
 
-    private static void writeResource(HttpServerExchange exchange, String name, String contentType) throws IOException {
-        try (InputStream in = AirbandWebServer.class.getClassLoader().getResourceAsStream(name)) {
-            if (in == null) {
-                exchange.setStatusCode(StatusCodes.NOT_FOUND);
-                return;
+    private void writeResource(HttpServerExchange exchange, String name, String contentType) throws IOException {
+        byte[] bytes = readResource(name);
+        if (bytes == null) {
+            exchange.setStatusCode(StatusCodes.NOT_FOUND);
+            return;
+        }
+        exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, contentType);
+        exchange.getResponseSender().send(ByteBuffer.wrap(bytes));
+    }
+
+    private byte[] readResource(String name) throws IOException {
+        if (runtimeJar != null) {
+            try (ZipFile jar = new ZipFile(runtimeJar.toFile())) {
+                var entry = jar.getEntry(name);
+                if (entry != null) {
+                    try (InputStream in = jar.getInputStream(entry)) {
+                        return in.readAllBytes();
+                    }
+                }
+            } catch (IOException ignored) {
+                // SFTP may briefly expose an incomplete JAR. Use the original
+                // classpath resource until the next request retries the new one.
             }
-            byte[] bytes = in.readAllBytes();
-            exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, contentType);
-            exchange.getResponseSender().send(ByteBuffer.wrap(bytes));
+        }
+        try (InputStream in = AirbandWebServer.class.getClassLoader().getResourceAsStream(name)) {
+            return in == null ? null : in.readAllBytes();
+        }
+    }
+
+    private static Path runtimeJarPath() {
+        try {
+            Path location = Path.of(AirbandWebServer.class.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI()).toAbsolutePath().normalize();
+            return Files.isRegularFile(location) && location.getFileName().toString().endsWith(".jar")
+                    ? location
+                    : null;
+        } catch (Exception ignored) {
+            // Development runs load resources from target/classes instead.
+            return null;
         }
     }
 
