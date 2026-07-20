@@ -42,6 +42,8 @@ export class AudioEngine {
   private pcmBuffers = new Map<string, PcmBuffer>();
   private clocks = new Map<string, Clock>();
   private channelRoutes = new Map<string, AudioRoute>();
+  private channelGains = new Map<string, GainNode>();
+  private mutedChannels = new Set<string>();
   private sources = new Map<string, Set<AudioBufferSourceNode>>();
   private agcByChannel = new Map<string, AgcState>();
   private volume = 1;
@@ -109,6 +111,18 @@ export class AudioEngine {
       this.channelRoutes.delete(channelName);
     } else {
       this.channelRoutes.set(channelName, route);
+    }
+  }
+
+  setChannelMuted(channelName: string, muted: boolean) {
+    if (muted) {
+      this.mutedChannels.add(channelName);
+    } else {
+      this.mutedChannels.delete(channelName);
+    }
+    const gain = this.channelGains.get(channelName);
+    if (gain && this.context) {
+      gain.gain.setValueAtTime(muted ? 0 : 1, this.context.currentTime);
     }
   }
 
@@ -404,7 +418,7 @@ export class AudioEngine {
   private connectRoute(tail: AudioNode, channelName: string, nodes: AudioNode[]) {
     if (!this.context) return;
     const route = this.channelRoutes.get(channelName) ?? 'both';
-    const destination = this.masterGain ?? this.context.destination;
+    const destination = this.channelGainFor(channelName);
     if (route !== 'both' && typeof this.context.createStereoPanner === 'function') {
       const panner = this.context.createStereoPanner();
       panner.pan.value = route === 'left' ? -1 : 1;
@@ -414,6 +428,17 @@ export class AudioEngine {
       return;
     }
     tail.connect(destination);
+  }
+
+  private channelGainFor(channelName: string) {
+    let gain = this.channelGains.get(channelName);
+    if (!gain) {
+      gain = this.context!.createGain();
+      gain.gain.value = this.mutedChannels.has(channelName) ? 0 : 1;
+      gain.connect(this.masterGain ?? this.context!.destination);
+      this.channelGains.set(channelName, gain);
+    }
+    return gain;
   }
 
   private applyAgc(samples: Float32Array<ArrayBuffer>, sampleRate: number, channelName: string) {

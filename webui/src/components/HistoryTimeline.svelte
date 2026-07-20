@@ -242,13 +242,8 @@
 
   function historyRangeLabel() {
     if (!effectiveFromMillis || !effectiveToMillis) return '';
-    const fromDate = utcDate(effectiveFromMillis);
-    const toDate = utcDate(effectiveToMillis);
     const count = utterances.length === 1 ? '1 recording' : `${utterances.length} recordings`;
-    if (fromDate === toDate) {
-      return `${fromDate} ${utcTime(effectiveFromMillis)} - ${utcTime(effectiveToMillis)} · ${count}`;
-    }
-    return `${fromDate} ${utcTime(effectiveFromMillis)} - ${toDate} ${utcTime(effectiveToMillis)} · ${count}`;
+    return `${utcDateMinute(effectiveFromMillis)} - ${utcDateMinute(effectiveToMillis)} · ${count}`;
   }
 
   function cacheLabel() {
@@ -277,6 +272,17 @@
   function utcDate(millis: number) {
     if (!Number.isFinite(millis)) return '';
     return new Date(millis).toISOString().slice(0, 10);
+  }
+
+  function utcDateTime(millis: number) {
+    if (!Number.isFinite(millis) || millis <= 0) return '';
+    const iso = new Date(millis).toISOString();
+    return `${iso.slice(0, 19)}.${iso.charAt(20)}Z`;
+  }
+
+  function utcDateMinute(millis: number) {
+    if (!Number.isFinite(millis)) return '';
+    return `${new Date(millis).toISOString().slice(0, 16).replace('T', ' ')}Z`;
   }
 
   function duration(utterance: Utterance) {
@@ -494,7 +500,10 @@
 
 <div class="timeline-shell">
   <div class="timeline-topline">
-    <span>{historyRangeLabel()}</span>
+    <span class="timeline-topline-main">
+      <span class="playhead-time">{utcDateTime(playheadMillis)}</span>
+      <span class="history-range">{historyRangeLabel()}</span>
+    </span>
     <span class="timeline-topline-right">
       <span>{cacheLabel()}</span>
     </span>
@@ -580,7 +589,18 @@
     font-size: 12px;
   }
 
-  .timeline-topline > span:first-child {
+  .timeline-topline-main {
+    display: inline-flex;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .playhead-time {
+    color: #7cf0a8;
+    white-space: nowrap;
+  }
+
+  .history-range {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

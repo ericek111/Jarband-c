@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { SvelteMap } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import ChannelTile from './components/ChannelTile.svelte';
   import HistoryTimeline from './components/HistoryTimeline.svelte';
   import { AudioEngine, type AudioRoute } from './lib/audio';
@@ -76,11 +76,12 @@
   let selected = new Set<string>();
   let live = new Set<string>();
   const historyAudioRoutes = new SvelteMap<string, AudioRoute>();
+  const mutedHistoryChannels = new SvelteSet<string>();
   let filter = '';
   let recentHistory: Utterance[] = [];
   let historyHasOlder = false;
   let skipSilence = true;
-  let agcEnabled = false;
+  let agcEnabled = true;
   let showHistoryList = false;
   let historyDateValue = '';
   let historyHourSlot = 0;
@@ -93,7 +94,7 @@
   let realtimePlayback = false;
   let playbackSpeed = 1;
   let playbackVolume = 1;
-  let wideView = false;
+  let wideView = true;
   let playbackClockOriginMillis = 0;
   let playbackClockStartedAt = 0;
   let timelineLoadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -132,6 +133,7 @@
   onMount(() => {
     playbackVolume = storedPlaybackVolume(playbackVolume);
     audio.setVolume(playbackVolume);
+    audio.setAgcEnabled(agcEnabled);
     audio.onScheduled(handleFrameScheduled);
     audio.onIdle(handleStreamIdle);
     socket = connectSocket(handleMessage, handlePacket, handleRecordingBytes, next => {
@@ -306,8 +308,20 @@
   }
 
   function setChannelAudioRoute(name: string, route: AudioRoute) {
+    if (channelAudioRoute(name) === route) {
+      const muted = !mutedHistoryChannels.has(name);
+      if (muted) {
+        mutedHistoryChannels.add(name);
+      } else {
+        mutedHistoryChannels.delete(name);
+      }
+      audio.setChannelMuted(name, muted);
+      return;
+    }
+    mutedHistoryChannels.delete(name);
     historyAudioRoutes.set(name, route);
     audio.setChannelRoute(name, route);
+    audio.setChannelMuted(name, false);
   }
 
   function toggleLive(name: string) {
@@ -1247,7 +1261,10 @@
             <div class="route-buttons" aria-label={`Audio route for ${name}`}>
               {#each routeOptions as option}
                 <button type="button" class:active={channelAudioRoute(name) === option.route}
-                  aria-label={`${option.description} for ${name}`}
+                  class:muted={channelAudioRoute(name) === option.route && mutedHistoryChannels.has(name)}
+                  aria-label={channelAudioRoute(name) === option.route
+                    ? `${mutedHistoryChannels.has(name) ? 'Unmute' : 'Mute'} ${name}`
+                    : `${option.description} for ${name}`}
                   onclick={() => setChannelAudioRoute(name, option.route)}>
                   {option.label}
                 </button>

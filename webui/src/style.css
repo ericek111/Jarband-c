@@ -525,3 +525,10 @@ button.live {
   border-color: #2fbe75;
   color: #effff5;
 }
+
+.route-buttons button.active.muted {
+  background: #4a2529;
+  border-color: #b75961;
+  color: #f5c7cb;
+  text-decoration: line-through;
+}
