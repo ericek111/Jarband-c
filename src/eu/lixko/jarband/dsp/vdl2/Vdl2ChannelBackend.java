@@ -7,7 +7,7 @@ interface Vdl2ChannelBackend extends AutoCloseable {
 
     void process(MemorySegment samples, int sampleCount, long blockStartNanos);
 
-    Vdl2Demodulator.Stats statusAndReset();
+    Vdl2DemodStats statusAndReset();
 
     @Override
     void close();

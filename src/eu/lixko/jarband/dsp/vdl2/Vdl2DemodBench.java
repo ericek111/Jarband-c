@@ -68,10 +68,9 @@ public final class Vdl2DemodBench {
         boolean foff = argStr(args, "foff", "0").equals("1");
 
         List<RxConfig> configs = new ArrayList<>();
-        configs.add(new RxConfig("baseline (MF off)", Vdl2MatchedFilter.Config.off()));
-        configs.add(new RxConfig("default LPF 8.4k/31", Vdl2MatchedFilter.Config.defaults()));
-        configs.add(new RxConfig("opt-in RRC a0.6/8",
-                new Vdl2MatchedFilter.Config(Vdl2MatchedFilter.Mode.RRC, 8400f, 31, 0.6f, 8)));
+        configs.add(new RxConfig("filter disabled", new Vdl2MatchedFilter.Config(9500f, 0)));
+        configs.add(new RxConfig("production default", Vdl2MatchedFilter.Config.defaults()));
+        configs.add(new RxConfig("cutoff 8400/31", new Vdl2MatchedFilter.Config(8400f, 31)));
 
         float[] esn0s = { 6f, 8f, 10f, 12f, 14f, 16f, 18f, 20f };
 
@@ -121,12 +120,9 @@ public final class Vdl2DemodBench {
 
                 RecordingSink sink = new RecordingSink();
                 DumpVdl2ChannelProcessor proc = new DumpVdl2ChannelProcessor(
-                        FREQ, FREQ, CHANNEL_RATE, OVERSAMPLE, false,
-                        DumpVdl2ChannelProcessor.DEFAULT_INPUT_LPF_CUTOFF_HZ,
+                        FREQ, FREQ, CHANNEL_RATE, OVERSAMPLE,
                         DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
-                        DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM, 0.0f,
-                        DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM, false,
-                        filter, sink);
+                        DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM, filter, sink);
                 proc.process(seg, nComplex, 0L);
 
                 int f = sink.firstBurst;

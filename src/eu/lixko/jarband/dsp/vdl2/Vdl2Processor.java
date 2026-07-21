@@ -19,11 +19,6 @@ public final class Vdl2Processor implements AutoCloseable {
     public static final int DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ = 1_050_000;
     public static final int DUMPVDL2_DEFAULT_OVERSAMPLE = 10;
 
-    public enum Backend {
-        CURRENT,
-        DUMPVDL2
-    }
-
     public interface IqSink {
         void accept(MemorySegment samples, int sampleCount);
     }
@@ -38,14 +33,10 @@ public final class Vdl2Processor implements AutoCloseable {
     public Vdl2Processor(double inputSampleRateHz, double centerFrequencyHz, List<Integer> frequenciesHz,
                          InetSocketAddress output, IqSink iqSink) throws IOException {
         this(inputSampleRateHz, centerFrequencyHz, frequenciesHz, output, iqSink,
-                Backend.CURRENT, DUMPVDL2_DEFAULT_CENTER_HZ, DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
-                DUMPVDL2_DEFAULT_OVERSAMPLE, true,
-                DumpVdl2ChannelProcessor.DEFAULT_INPUT_LPF_CUTOFF_HZ,
+                DUMPVDL2_DEFAULT_CENTER_HZ, DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
+                DUMPVDL2_DEFAULT_OVERSAMPLE,
                 DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
                 DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
-                DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_GAIN,
-                DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM,
-                DumpVdl2ChannelProcessor.DEFAULT_DECISION_TIMING_SEARCH,
                 DumpVdl2ChannelProcessor.DEFAULT_MATCHED_FILTER,
                 Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH,
                 Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
@@ -53,19 +44,14 @@ public final class Vdl2Processor implements AutoCloseable {
     }
 
     public Vdl2Processor(double inputSampleRateHz, double centerFrequencyHz, List<Integer> frequenciesHz,
-                         InetSocketAddress output, IqSink iqSink, Backend backend,
+                         InetSocketAddress output, IqSink iqSink,
                          int dumpvdl2CenterHz, int dumpvdl2SampleRateHz, int dumpvdl2Oversample,
-                         boolean dumpvdl2QuantizeS16, float dumpvdl2InputLpfCutoffHz,
                          float dumpvdl2SyncThreshold, float dumpvdl2MaxPpm,
-                         float dumpvdl2CarrierTrackingGain, float dumpvdl2CarrierTrackingMaxPpm,
-                         boolean dumpvdl2DecisionTimingSearch,
                          Vdl2MatchedFilter.Config dumpvdl2MatchedFilter, int symbolMaxBatchSymbols,
                          int symbolBurstStartFlushSymbols, int symbolMaxBatchMillis,
                          InetSocketAddress rawIqOutput) throws IOException {
-        this.windowPlan = backend == Backend.DUMPVDL2
-                ? WindowPlan.fixed(centerFrequencyHz, inputSampleRateHz, frequenciesHz,
-                        dumpvdl2CenterHz, dumpvdl2SampleRateHz, dumpvdl2Oversample)
-                : WindowPlan.select(centerFrequencyHz, inputSampleRateHz, frequenciesHz);
+        this.windowPlan = WindowPlan.fixed(centerFrequencyHz, inputSampleRateHz, frequenciesHz,
+                dumpvdl2CenterHz, dumpvdl2SampleRateHz, dumpvdl2Oversample);
         this.wideband = new Vdl2WidebandResampler(inputSampleRateHz, windowPlan.outputRateHz(),
                 centerFrequencyHz, windowPlan.centerHz());
         this.sink = new Vdl2SymbolSocket(output, symbolMaxBatchSymbols,
@@ -74,25 +60,13 @@ public final class Vdl2Processor implements AutoCloseable {
         this.iqSink = iqSink;
         this.rawIqSink = rawIqOutput == null ? null : new RawIqTcpSink(rawIqOutput);
         for (int frequencyHz : frequenciesHz) {
-            if (backend == Backend.DUMPVDL2) {
-                DumpVdl2ChannelProcessor channel = new DumpVdl2ChannelProcessor(frequencyHz,
-                        (int) Math.round(windowPlan.centerHz()), windowPlan.outputRateHz(),
-                        dumpvdl2Oversample, dumpvdl2QuantizeS16, dumpvdl2InputLpfCutoffHz,
-                        dumpvdl2SyncThreshold, dumpvdl2MaxPpm,
-                        dumpvdl2CarrierTrackingGain, dumpvdl2CarrierTrackingMaxPpm,
-                        dumpvdl2DecisionTimingSearch, dumpvdl2MatchedFilter, sink);
-                channels.add(channel);
-            } else {
-                channels.add(new Vdl2ChannelProcessor(frequencyHz, windowPlan.centerHz(),
-                        windowPlan.outputRateHz(), sink));
-            }
+            channels.add(new DumpVdl2ChannelProcessor(frequencyHz,
+                    (int) Math.round(windowPlan.centerHz()), windowPlan.outputRateHz(),
+                    dumpvdl2Oversample, dumpvdl2SyncThreshold, dumpvdl2MaxPpm,
+                    dumpvdl2MatchedFilter, sink));
         }
-        System.out.printf(Locale.ROOT, "VDL2 demod backend: %s%n",
-                backend == Backend.DUMPVDL2 ? "dumpvdl2-style" : "current-java");
-        if (backend == Backend.DUMPVDL2) {
-            System.out.printf(Locale.ROOT, "VDL2 receive matched filter: %s%n",
-                    dumpvdl2MatchedFilter.describe());
-        }
+        System.out.printf(Locale.ROOT, "VDL2 receive channel filter: %s%n",
+                dumpvdl2MatchedFilter.describe());
         System.out.print(windowPlan.describe());
     }
 
@@ -131,7 +105,7 @@ public final class Vdl2Processor implements AutoCloseable {
         long totalDemodSymbols = 0;
         float bestSyncError = Float.POSITIVE_INFINITY;
         for (Vdl2ChannelBackend channel : channels) {
-            Vdl2Demodulator.Stats stats = channel.statusAndReset();
+            Vdl2DemodStats stats = channel.statusAndReset();
             totalSyncs += stats.syncs();
             totalDemodSymbols += stats.symbols();
             if (Float.isFinite(stats.bestSyncError())) {
@@ -329,63 +303,6 @@ public final class Vdl2Processor implements AutoCloseable {
                               int outputRateHz, int channelDecimationFactor,
                               int configuredChannels, int coveredChannels,
                               List<Integer> cutOffFrequenciesHz) {
-        static WindowPlan select(double sdrCenterHz, double sdrSampleRateHz, List<Integer> frequenciesHz) {
-            double sdrLow = sdrCenterHz - sdrSampleRateHz / 2.0;
-            double sdrHigh = sdrCenterHz + sdrSampleRateHz / 2.0;
-            int channelDecimationFactor = channelDecimationFactor(sdrSampleRateHz, frequenciesHz);
-            int outputRateHz = channelDecimationFactor * Vdl2Demodulator.SAMPLE_RATE;
-            double halfOutput = outputRateHz / 2.0;
-            double allowedLow = sdrLow + halfOutput;
-            double allowedHigh = sdrHigh - halfOutput;
-            if (allowedLow > allowedHigh) {
-                allowedLow = allowedHigh = sdrCenterHz;
-            }
-
-            List<Double> candidates = new ArrayList<>();
-            candidates.add((allowedLow + allowedHigh) / 2.0);
-            if (!frequenciesHz.isEmpty()) {
-                double min = frequenciesHz.stream().mapToDouble(Integer::doubleValue).min().orElse(sdrCenterHz);
-                double max = frequenciesHz.stream().mapToDouble(Integer::doubleValue).max().orElse(sdrCenterHz);
-                candidates.add(clamp((min + max) / 2.0, allowedLow, allowedHigh));
-            }
-            for (int frequencyHz : frequenciesHz) {
-                candidates.add(clamp(frequencyHz, allowedLow, allowedHigh));
-                candidates.add(clamp(frequencyHz - halfOutput, allowedLow, allowedHigh));
-                candidates.add(clamp(frequencyHz + halfOutput, allowedLow, allowedHigh));
-            }
-
-            double bestCenter = candidates.getFirst();
-            int bestCount = -1;
-            double bestMaxOffset = Double.POSITIVE_INFINITY;
-            for (double candidate : candidates) {
-                int count = 0;
-                double maxOffset = 0.0;
-                for (int frequencyHz : frequenciesHz) {
-                    if (fits(frequencyHz, candidate, sdrLow, sdrHigh, halfOutput)) {
-                        count++;
-                        maxOffset = Math.max(maxOffset, Math.abs(frequencyHz - candidate));
-                    }
-                }
-                if (count > bestCount || (count == bestCount && maxOffset < bestMaxOffset)) {
-                    bestCenter = candidate;
-                    bestCount = count;
-                    bestMaxOffset = maxOffset;
-                }
-            }
-
-            double outputLow = bestCenter - halfOutput;
-            double outputHigh = bestCenter + halfOutput;
-            List<Integer> cutOff = new ArrayList<>();
-            for (int frequencyHz : frequenciesHz) {
-                if (!fitsWithGuard(frequencyHz, bestCenter, sdrLow, sdrHigh, halfOutput)) {
-                    cutOff.add(frequencyHz);
-                }
-            }
-            return new WindowPlan(bestCenter, sdrLow, sdrHigh, outputLow, outputHigh,
-                    outputRateHz, channelDecimationFactor,
-                    frequenciesHz.size(), bestCount, List.copyOf(cutOff));
-        }
-
         static WindowPlan fixed(double sdrCenterHz, double sdrSampleRateHz, List<Integer> frequenciesHz,
                                 int outputCenterHz, int outputRateHz, int oversample) {
             if (oversample <= 0 || outputRateHz % oversample != 0
@@ -410,34 +327,11 @@ public final class Vdl2Processor implements AutoCloseable {
                     outputRateHz, oversample, frequenciesHz.size(), covered, List.copyOf(cutOff));
         }
 
-        private static int channelDecimationFactor(double sdrSampleRateHz, List<Integer> frequenciesHz) {
-            double requiredSpan = Vdl2Demodulator.SAMPLE_RATE * 2.0;
-            if (!frequenciesHz.isEmpty()) {
-                double min = frequenciesHz.stream().mapToDouble(Integer::doubleValue).min().orElse(0.0);
-                double max = frequenciesHz.stream().mapToDouble(Integer::doubleValue).max().orElse(0.0);
-                requiredSpan = Math.max(requiredSpan, max - min + 2.0 * VDL2_CHANNEL_GUARD_HZ);
-            }
-            int factor = Math.max(2, (int) Math.ceil(requiredSpan / Vdl2Demodulator.SAMPLE_RATE));
-            int maxFactor = Math.max(2, (int) Math.floor(sdrSampleRateHz / Vdl2Demodulator.SAMPLE_RATE));
-            return Math.min(factor, maxFactor);
-        }
-
-        private static boolean fits(int frequencyHz, double centerHz, double sdrLowHz,
-                                    double sdrHighHz, double halfOutputHz) {
-            return frequencyHz >= sdrLowHz
-                    && frequencyHz <= sdrHighHz
-                    && Math.abs(frequencyHz - centerHz) <= halfOutputHz;
-        }
-
         private static boolean fitsWithGuard(int frequencyHz, double centerHz, double sdrLowHz,
                                              double sdrHighHz, double halfOutputHz) {
             return frequencyHz - VDL2_CHANNEL_GUARD_HZ >= sdrLowHz
                     && frequencyHz + VDL2_CHANNEL_GUARD_HZ <= sdrHighHz
                     && Math.abs(frequencyHz - centerHz) + VDL2_CHANNEL_GUARD_HZ <= halfOutputHz;
-        }
-
-        private static double clamp(double value, double low, double high) {
-            return Math.max(low, Math.min(high, value));
         }
 
         String describe() {

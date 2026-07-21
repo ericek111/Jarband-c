@@ -50,17 +50,11 @@ public record AirbandConfig(
         boolean vdl2Enabled,
         List<Integer> vdl2FrequenciesHz,
         InetSocketAddress vdl2Output,
-        Vdl2Processor.Backend vdl2Backend,
         int vdl2WindowCenterHz,
         int vdl2WindowSampleRateHz,
         int vdl2Oversample,
-        boolean vdl2QuantizeS16,
-        float vdl2InputLpfCutoffHz,
         float vdl2SyncThreshold,
         float vdl2MaxPpm,
-        float vdl2CarrierTrackingGain,
-        float vdl2CarrierTrackingMaxPpm,
-        boolean vdl2DecisionTimingSearch,
         Vdl2MatchedFilter.Config vdl2MatchedFilter,
         int vdl2SymbolMaxBatchSymbols,
         int vdl2SymbolBurstStartFlushSymbols,
@@ -98,17 +92,11 @@ public record AirbandConfig(
             List.of(136_675_000, 136_725_000, 136_775_000, 136_825_000,
                     136_875_000, 136_900_000, 136_975_000),
             new InetSocketAddress("127.0.0.1", 45502),
-            Vdl2Processor.Backend.DUMPVDL2,
             Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ,
             Vdl2Processor.DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
             Vdl2Processor.DUMPVDL2_DEFAULT_OVERSAMPLE,
-            false,
-            DumpVdl2ChannelProcessor.DEFAULT_INPUT_LPF_CUTOFF_HZ,
             DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
             DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
-            DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_GAIN,
-            DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM,
-            DumpVdl2ChannelProcessor.DEFAULT_DECISION_TIMING_SEARCH,
             DumpVdl2ChannelProcessor.DEFAULT_MATCHED_FILTER,
             Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH,
             Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
@@ -162,17 +150,11 @@ public record AirbandConfig(
                 bool(toml, "vdl2.enabled", DEFAULTS.vdl2Enabled),
                 intFrequencies(toml.getArray("vdl2.frequencies_hz"), DEFAULTS.vdl2FrequenciesHz),
                 new InetSocketAddress(vdl2Host, vdl2Port),
-                backend(string(toml, "vdl2.demodulator", backendName(DEFAULTS.vdl2Backend))),
                 (int) number(toml, "vdl2.window_center_hz", DEFAULTS.vdl2WindowCenterHz),
                 (int) number(toml, "vdl2.window_sample_rate_hz", DEFAULTS.vdl2WindowSampleRateHz),
                 (int) number(toml, "vdl2.oversample", DEFAULTS.vdl2Oversample),
-                bool(toml, "vdl2.quantize_s16", DEFAULTS.vdl2QuantizeS16),
-                (float) number(toml, "vdl2.input_lpf_cutoff_hz", DEFAULTS.vdl2InputLpfCutoffHz),
                 (float) number(toml, "vdl2.sync_threshold", DEFAULTS.vdl2SyncThreshold),
                 (float) number(toml, "vdl2.max_ppm", DEFAULTS.vdl2MaxPpm),
-                (float) number(toml, "vdl2.carrier_tracking_gain", DEFAULTS.vdl2CarrierTrackingGain),
-                (float) number(toml, "vdl2.carrier_tracking_max_ppm", DEFAULTS.vdl2CarrierTrackingMaxPpm),
-                bool(toml, "vdl2.decision_timing_search", DEFAULTS.vdl2DecisionTimingSearch),
                 matchedFilter(toml, DEFAULTS.vdl2MatchedFilter),
                 (int) number(toml, "vdl2.symbol_max_batch_symbols", DEFAULTS.vdl2SymbolMaxBatchSymbols),
                 (int) number(toml, "vdl2.symbol_burst_start_flush_symbols",
@@ -199,31 +181,9 @@ public record AirbandConfig(
 
     private static Vdl2MatchedFilter.Config matchedFilter(TomlParseResult toml,
                                                           Vdl2MatchedFilter.Config fallback) {
-        Vdl2MatchedFilter.Mode mode = toml.getString("vdl2.matched_filter") != null
-                ? Vdl2MatchedFilter.parseMode(toml.getString("vdl2.matched_filter"))
-                : fallback.mode();
         return new Vdl2MatchedFilter.Config(
-                mode,
-                (float) number(toml, "vdl2.matched_filter_cutoff_hz", fallback.lpfCutoffHz()),
-                (int) number(toml, "vdl2.matched_filter_taps", fallback.lpfTaps()),
-                (float) number(toml, "vdl2.matched_filter_rrc_alpha", fallback.rrcAlpha()),
-                (int) number(toml, "vdl2.matched_filter_rrc_span_symbols", fallback.rrcSpanSymbols()));
-    }
-
-    private static Vdl2Processor.Backend backend(String value) {
-        return switch (value) {
-            case "dumpvdl2" -> Vdl2Processor.Backend.DUMPVDL2;
-            case "current", "java-current" -> Vdl2Processor.Backend.CURRENT;
-            default -> throw new IllegalArgumentException(
-                    "vdl2.demodulator must be \"dumpvdl2\" or \"current\"");
-        };
-    }
-
-    private static String backendName(Vdl2Processor.Backend backend) {
-        return switch (backend) {
-            case DUMPVDL2 -> "dumpvdl2";
-            case CURRENT -> "current";
-        };
+                (float) number(toml, "vdl2.channel_filter_cutoff_hz", fallback.cutoffHz()),
+                (int) number(toml, "vdl2.channel_filter_taps", fallback.taps()));
     }
 
     private static Map<String, Double> gains(TomlTable table, Map<String, Double> fallback) {

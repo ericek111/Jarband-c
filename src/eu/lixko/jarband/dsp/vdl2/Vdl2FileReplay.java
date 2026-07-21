@@ -33,8 +33,7 @@ public final class Vdl2FileReplay {
     private static final int BLOCK_SAMPLES = 65_280;   // matches SoapyCaptureReader
     private static final float S16_SCALE = 1.0f / 32768.0f;
 
-    record Cfg(String name, Vdl2MatchedFilter.Config filter, float carrierGain, boolean timingSearch,
-               int decimTaps, float syncThreshold, int syncStride) {}
+    record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold) {}
 
     public static void main(String[] args) throws Exception {
         String file = argStr(args, "file", null);
@@ -74,10 +73,8 @@ public final class Vdl2FileReplay {
             List<DumpVdl2ChannelProcessor> set = new ArrayList<>();
             for (int f : freqs) {
                 set.add(new DumpVdl2ChannelProcessor(f, windowCenter, windowRate, oversample,
-                        false, 8_000.0f, c.syncThreshold(), 0.0f, c.carrierGain(), 3.0f, c.timingSearch(),
-                        c.filter(), c.decimTaps(),
-                        DumpVdl2ChannelProcessor.DEFAULT_DECIMATION_FIR_STOPBAND_DB,
-                        c.syncStride(), sink));
+                        c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
+                        c.filter(), sink));
             }
             sets.add(set);
         }
@@ -164,22 +161,15 @@ public final class Vdl2FileReplay {
 
     static List<Cfg> configs() {
         List<Cfg> c = new ArrayList<>();
-        Vdl2MatchedFilter.Config best = lpf(9500f, 47);
-        Vdl2MatchedFilter.Config off = Vdl2MatchedFilter.Config.off();
-        c.add(new Cfg("A dumpvdl2 baseline", off, 0.0f, false, 0, 4.0f, 3));
-        c.add(new Cfg("B best thr4 stride3", best, 0.0f, true, 63, 4.0f, 3));
-        c.add(new Cfg("C thr 3.5", best, 0.0f, true, 63, 3.5f, 3));
-        c.add(new Cfg("D thr 3.0", best, 0.0f, true, 63, 3.0f, 3));
-        c.add(new Cfg("E thr 2.5", best, 0.0f, true, 63, 2.5f, 3));
-        c.add(new Cfg("F thr 2.0", best, 0.0f, true, 63, 2.0f, 3));
-        c.add(new Cfg("G thr 3.0 stride 4", best, 0.0f, true, 63, 3.0f, 4));
-        c.add(new Cfg("H thr 4.0 stride 5", best, 0.0f, true, 63, 4.0f, 5));
+        c.add(new Cfg("A production default", Vdl2MatchedFilter.Config.defaults(), 4.0f));
+        c.add(new Cfg("B cutoff 9000", new Vdl2MatchedFilter.Config(9000f, 47), 4.0f));
+        c.add(new Cfg("C cutoff 10000", new Vdl2MatchedFilter.Config(10000f, 47), 4.0f));
+        c.add(new Cfg("D taps 63", new Vdl2MatchedFilter.Config(9500f, 63), 4.0f));
+        c.add(new Cfg("E taps 31", new Vdl2MatchedFilter.Config(9500f, 31), 4.0f));
+        c.add(new Cfg("F thr 3.0", Vdl2MatchedFilter.Config.defaults(), 3.0f));
+        c.add(new Cfg("G thr 6.0", Vdl2MatchedFilter.Config.defaults(), 6.0f));
+        c.add(new Cfg("H filter disabled", new Vdl2MatchedFilter.Config(9500f, 0), 4.0f));
         return c;
-    }
-
-    static Vdl2MatchedFilter.Config lpf(float cutoffHz, int taps) {
-        return new Vdl2MatchedFilter.Config(Vdl2MatchedFilter.Mode.LPF, cutoffHz, taps,
-                Vdl2MatchedFilter.DEFAULT_RRC_ALPHA, Vdl2MatchedFilter.DEFAULT_RRC_SPAN_SYMBOLS);
     }
 
     static int readFully(FileChannel ch, ByteBuffer buf) throws IOException {
