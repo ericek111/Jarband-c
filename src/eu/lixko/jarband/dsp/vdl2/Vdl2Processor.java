@@ -46,6 +46,7 @@ public final class Vdl2Processor implements AutoCloseable {
                 DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_GAIN,
                 DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM,
                 DumpVdl2ChannelProcessor.DEFAULT_DECISION_TIMING_SEARCH,
+                DumpVdl2ChannelProcessor.DEFAULT_MATCHED_FILTER,
                 Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH,
                 Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
                 Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS, null);
@@ -57,7 +58,8 @@ public final class Vdl2Processor implements AutoCloseable {
                          boolean dumpvdl2QuantizeS16, float dumpvdl2InputLpfCutoffHz,
                          float dumpvdl2SyncThreshold, float dumpvdl2MaxPpm,
                          float dumpvdl2CarrierTrackingGain, float dumpvdl2CarrierTrackingMaxPpm,
-                         boolean dumpvdl2DecisionTimingSearch, int symbolMaxBatchSymbols,
+                         boolean dumpvdl2DecisionTimingSearch,
+                         Vdl2MatchedFilter.Config dumpvdl2MatchedFilter, int symbolMaxBatchSymbols,
                          int symbolBurstStartFlushSymbols, int symbolMaxBatchMillis,
                          InetSocketAddress rawIqOutput) throws IOException {
         this.windowPlan = backend == Backend.DUMPVDL2
@@ -78,7 +80,7 @@ public final class Vdl2Processor implements AutoCloseable {
                         dumpvdl2Oversample, dumpvdl2QuantizeS16, dumpvdl2InputLpfCutoffHz,
                         dumpvdl2SyncThreshold, dumpvdl2MaxPpm,
                         dumpvdl2CarrierTrackingGain, dumpvdl2CarrierTrackingMaxPpm,
-                        dumpvdl2DecisionTimingSearch, sink);
+                        dumpvdl2DecisionTimingSearch, dumpvdl2MatchedFilter, sink);
                 channels.add(channel);
             } else {
                 channels.add(new Vdl2ChannelProcessor(frequencyHz, windowPlan.centerHz(),
@@ -87,6 +89,10 @@ public final class Vdl2Processor implements AutoCloseable {
         }
         System.out.printf(Locale.ROOT, "VDL2 demod backend: %s%n",
                 backend == Backend.DUMPVDL2 ? "dumpvdl2-style" : "current-java");
+        if (backend == Backend.DUMPVDL2) {
+            System.out.printf(Locale.ROOT, "VDL2 receive matched filter: %s%n",
+                    dumpvdl2MatchedFilter.describe());
+        }
         System.out.print(windowPlan.describe());
     }
 

@@ -16,7 +16,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public static final float DEFAULT_MAX_PPM = 0.0f;
     public static final float DEFAULT_CARRIER_TRACKING_GAIN = 0.0f;
     public static final float DEFAULT_CARRIER_TRACKING_MAX_PPM = 3.0f;
-    public static final boolean DEFAULT_DECISION_TIMING_SEARCH = false;
+    // Early/centre/late per-symbol timing pick. Unlike a decision-directed feedback loop this
+    // is a per-symbol best-of-three by slice quality, so it does not walk off on noisy symbols.
+    // Measured worth ~+1% decoded frames on a fixed capture; costs two extra slices per symbol.
+    public static final boolean DEFAULT_DECISION_TIMING_SEARCH = true;
+    public static final Vdl2MatchedFilter.Config DEFAULT_MATCHED_FILTER = Vdl2MatchedFilter.Config.defaults();
     private static final float TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS = 0.04f;
     private static final float PHASE_ERROR_MAX = 1000.0f;
     private static final float MAG_LP = 0.9f;
@@ -56,6 +60,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final Vdl2SymbolSink sink;
     private final Chebyshev2Pole lowpassRe;
     private final Chebyshev2Pole lowpassIm;
+    private final ComplexFir matchedFilter; // null when disabled (exact dumpvdl2 behaviour)
     private final Vdl2BurstLengthTracker burstTracker = new Vdl2BurstLengthTracker();
     private final float[] syncBuffer = new float[SYNC_BUFFER_LENGTH];
     private final float[] syncError = new float[PREAMBLE_SYMBOLS];
@@ -102,14 +107,14 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, quantizeS16,
                 DEFAULT_INPUT_LPF_CUTOFF_HZ, DEFAULT_SYNC_THRESHOLD, DEFAULT_MAX_PPM,
                 DEFAULT_CARRIER_TRACKING_GAIN, DEFAULT_CARRIER_TRACKING_MAX_PPM,
-                DEFAULT_DECISION_TIMING_SEARCH, sink);
+                DEFAULT_DECISION_TIMING_SEARCH, DEFAULT_MATCHED_FILTER, sink);
     }
 
     public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
                                     int oversample, boolean quantizeS16, float inputLpfCutoffHz,
                                     float syncThreshold, float maxPpm, float carrierTrackingGain,
                                     float carrierTrackingMaxPpm, boolean decisionTimingSearch,
-                                    Vdl2SymbolSink sink) {
+                                    Vdl2MatchedFilter.Config matchedFilterConfig, Vdl2SymbolSink sink) {
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -150,6 +155,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 INPUT_LPF_RIPPLE_PERCENT, INPUT_LPF_POLES);
         this.lowpassRe = new Chebyshev2Pole(coeffs);
         this.lowpassIm = new Chebyshev2Pole(coeffs);
+        Vdl2MatchedFilter.Config mfConfig = matchedFilterConfig == null
+                ? DEFAULT_MATCHED_FILTER : matchedFilterConfig;
+        float[] mfTaps = Vdl2MatchedFilter.design(mfConfig, DEMOD_SAMPLE_RATE, SAMPLES_PER_SYMBOL);
+        this.matchedFilter = mfTaps.length > 0 ? new ComplexFir(mfTaps) : null;
         resetDemod();
     }
 
@@ -199,7 +208,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             if (++decimationCounter == oversample) {
                 decimationCounter = 0;
                 long nanos = blockStartNanos + Math.round((n + 1) / (double) sourceRateHz * 1_000_000_000.0);
-                demod(lpRe, lpIm, unixMillisForNanos(nanos));
+                float demodRe = lpRe;
+                float demodIm = lpIm;
+                if (matchedFilter != null) {
+                    demodRe = matchedFilter.accept(lpRe, lpIm);
+                    demodIm = matchedFilter.imag();
+                }
+                demod(demodRe, demodIm, unixMillisForNanos(nanos));
             }
         }
     }
@@ -583,6 +598,50 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             y1 = y0;
             y0 = a0 * x0 + a1 * x1 + a2 * x2 + b1 * y1 + b2 * y2;
             return y0;
+        }
+    }
+
+    // Symmetric linear-phase complex FIR (same real taps applied to I and Q) running at the
+    // 105 kHz demod rate. accept() pushes a sample and returns the filtered real part; imag()
+    // returns the imaginary part computed by the same call.
+    private static final class ComplexFir {
+        private final float[] taps;
+        private final float[] histRe;
+        private final float[] histIm;
+        private final int length;
+        private int pos;
+        private float outImag;
+
+        ComplexFir(float[] taps) {
+            this.taps = taps.clone();
+            this.length = taps.length;
+            this.histRe = new float[length];
+            this.histIm = new float[length];
+        }
+
+        float accept(float re, float im) {
+            histRe[pos] = re;
+            histIm[pos] = im;
+            float accRe = 0.0f;
+            float accIm = 0.0f;
+            int idx = pos;
+            for (int k = 0; k < length; k++) {
+                float c = taps[k];
+                accRe += c * histRe[idx];
+                accIm += c * histIm[idx];
+                if (--idx < 0) {
+                    idx = length - 1;
+                }
+            }
+            if (++pos == length) {
+                pos = 0;
+            }
+            outImag = accIm;
+            return accRe;
+        }
+
+        float imag() {
+            return outImag;
         }
     }
 }

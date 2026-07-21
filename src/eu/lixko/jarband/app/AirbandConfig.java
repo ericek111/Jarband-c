@@ -15,6 +15,7 @@ import org.tomlj.TomlParseResult;
 import org.tomlj.TomlTable;
 
 import eu.lixko.jarband.dsp.vdl2.DumpVdl2ChannelProcessor;
+import eu.lixko.jarband.dsp.vdl2.Vdl2MatchedFilter;
 import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
 import eu.lixko.jarband.dsp.vdl2.Vdl2SymbolSocket;
 
@@ -60,6 +61,7 @@ public record AirbandConfig(
         float vdl2CarrierTrackingGain,
         float vdl2CarrierTrackingMaxPpm,
         boolean vdl2DecisionTimingSearch,
+        Vdl2MatchedFilter.Config vdl2MatchedFilter,
         int vdl2SymbolMaxBatchSymbols,
         int vdl2SymbolBurstStartFlushSymbols,
         int vdl2SymbolMaxBatchMillis,
@@ -107,6 +109,7 @@ public record AirbandConfig(
             DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_GAIN,
             DumpVdl2ChannelProcessor.DEFAULT_CARRIER_TRACKING_MAX_PPM,
             DumpVdl2ChannelProcessor.DEFAULT_DECISION_TIMING_SEARCH,
+            DumpVdl2ChannelProcessor.DEFAULT_MATCHED_FILTER,
             Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH,
             Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
             Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS,
@@ -170,6 +173,7 @@ public record AirbandConfig(
                 (float) number(toml, "vdl2.carrier_tracking_gain", DEFAULTS.vdl2CarrierTrackingGain),
                 (float) number(toml, "vdl2.carrier_tracking_max_ppm", DEFAULTS.vdl2CarrierTrackingMaxPpm),
                 bool(toml, "vdl2.decision_timing_search", DEFAULTS.vdl2DecisionTimingSearch),
+                matchedFilter(toml, DEFAULTS.vdl2MatchedFilter),
                 (int) number(toml, "vdl2.symbol_max_batch_symbols", DEFAULTS.vdl2SymbolMaxBatchSymbols),
                 (int) number(toml, "vdl2.symbol_burst_start_flush_symbols",
                         DEFAULTS.vdl2SymbolBurstStartFlushSymbols),
@@ -191,6 +195,19 @@ public record AirbandConfig(
     private static boolean bool(TomlParseResult toml, String key, boolean fallback) {
         Boolean value = toml.getBoolean(key);
         return value != null ? value : fallback;
+    }
+
+    private static Vdl2MatchedFilter.Config matchedFilter(TomlParseResult toml,
+                                                          Vdl2MatchedFilter.Config fallback) {
+        Vdl2MatchedFilter.Mode mode = toml.getString("vdl2.matched_filter") != null
+                ? Vdl2MatchedFilter.parseMode(toml.getString("vdl2.matched_filter"))
+                : fallback.mode();
+        return new Vdl2MatchedFilter.Config(
+                mode,
+                (float) number(toml, "vdl2.matched_filter_cutoff_hz", fallback.lpfCutoffHz()),
+                (int) number(toml, "vdl2.matched_filter_taps", fallback.lpfTaps()),
+                (float) number(toml, "vdl2.matched_filter_rrc_alpha", fallback.rrcAlpha()),
+                (int) number(toml, "vdl2.matched_filter_rrc_span_symbols", fallback.rrcSpanSymbols()));
     }
 
     private static Vdl2Processor.Backend backend(String value) {

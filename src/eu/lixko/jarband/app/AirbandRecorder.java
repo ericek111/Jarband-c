@@ -112,7 +112,8 @@ public final class AirbandRecorder {
                         config.vdl2QuantizeS16(), config.vdl2InputLpfCutoffHz(),
                         config.vdl2SyncThreshold(), config.vdl2MaxPpm(),
                         config.vdl2CarrierTrackingGain(), config.vdl2CarrierTrackingMaxPpm(),
-                        config.vdl2DecisionTimingSearch(), config.vdl2SymbolMaxBatchSymbols(),
+                        config.vdl2DecisionTimingSearch(), config.vdl2MatchedFilter(),
+                        config.vdl2SymbolMaxBatchSymbols(),
                         config.vdl2SymbolBurstStartFlushSymbols(),
                         config.vdl2SymbolMaxBatchMillis(),
                         config.vdl2IqStreamEnabled() ? config.vdl2IqStreamOutput() : null)
