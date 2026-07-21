@@ -33,7 +33,8 @@ public final class Vdl2FileReplay {
     private static final int BLOCK_SAMPLES = 65_280;   // matches SoapyCaptureReader
     private static final float S16_SCALE = 1.0f / 32768.0f;
 
-    record Cfg(String name, Vdl2MatchedFilter.Config filter, float carrierGain, boolean timingSearch) {}
+    record Cfg(String name, Vdl2MatchedFilter.Config filter, float carrierGain, boolean timingSearch,
+               int decimTaps, float syncThreshold, int syncStride) {}
 
     public static void main(String[] args) throws Exception {
         String file = argStr(args, "file", null);
@@ -73,8 +74,10 @@ public final class Vdl2FileReplay {
             List<DumpVdl2ChannelProcessor> set = new ArrayList<>();
             for (int f : freqs) {
                 set.add(new DumpVdl2ChannelProcessor(f, windowCenter, windowRate, oversample,
-                        false, 8_000.0f, 4.0f, 0.0f, c.carrierGain(), 3.0f, c.timingSearch(),
-                        c.filter(), sink));
+                        false, 8_000.0f, c.syncThreshold(), 0.0f, c.carrierGain(), 3.0f, c.timingSearch(),
+                        c.filter(), c.decimTaps(),
+                        DumpVdl2ChannelProcessor.DEFAULT_DECIMATION_FIR_STOPBAND_DB,
+                        c.syncStride(), sink));
             }
             sets.add(set);
         }
@@ -161,14 +164,16 @@ public final class Vdl2FileReplay {
 
     static List<Cfg> configs() {
         List<Cfg> c = new ArrayList<>();
-        c.add(new Cfg("A off (dumpvdl2-equivalent)", Vdl2MatchedFilter.Config.off(), 0.0f, false));
-        c.add(new Cfg("B lpf 9500/47", lpf(9500f, 47), 0.0f, false));
-        c.add(new Cfg("C lpf 9500/47 +timing", lpf(9500f, 47), 0.0f, true));
-        c.add(new Cfg("D lpf 10000/63 +timing", lpf(10000f, 63), 0.0f, true));
-        c.add(new Cfg("E lpf 9500/63 +timing", lpf(9500f, 63), 0.0f, true));
-        c.add(new Cfg("F lpf 9000/47 +timing", lpf(9000f, 47), 0.0f, true));
-        c.add(new Cfg("G lpf 9500/31 +timing", lpf(9500f, 31), 0.0f, true));
-        c.add(new Cfg("H lpf 10500/47 +timing", lpf(10500f, 47), 0.0f, true));
+        Vdl2MatchedFilter.Config best = lpf(9500f, 47);
+        Vdl2MatchedFilter.Config off = Vdl2MatchedFilter.Config.off();
+        c.add(new Cfg("A dumpvdl2 baseline", off, 0.0f, false, 0, 4.0f, 3));
+        c.add(new Cfg("B best thr4 stride3", best, 0.0f, true, 63, 4.0f, 3));
+        c.add(new Cfg("C thr 3.5", best, 0.0f, true, 63, 3.5f, 3));
+        c.add(new Cfg("D thr 3.0", best, 0.0f, true, 63, 3.0f, 3));
+        c.add(new Cfg("E thr 2.5", best, 0.0f, true, 63, 2.5f, 3));
+        c.add(new Cfg("F thr 2.0", best, 0.0f, true, 63, 2.0f, 3));
+        c.add(new Cfg("G thr 3.0 stride 4", best, 0.0f, true, 63, 3.0f, 4));
+        c.add(new Cfg("H thr 4.0 stride 5", best, 0.0f, true, 63, 4.0f, 5));
         return c;
     }
 

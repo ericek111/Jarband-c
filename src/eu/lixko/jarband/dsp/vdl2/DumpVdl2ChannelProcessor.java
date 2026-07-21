@@ -10,7 +10,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     private static final int PREAMBLE_SYMBOLS = 16;
     private static final int SYNC_BUFFER_LENGTH = PREAMBLE_SYMBOLS * SAMPLES_PER_SYMBOL;
-    private static final int SYNC_SKIP = 3;
+    /** dumpvdl2 attempts preamble sync every 3rd sample purely to save CPU; 1 searches every sample. */
+    public static final int DEFAULT_SYNC_SEARCH_STRIDE = 3;
     public static final float DEFAULT_SYNC_THRESHOLD = 4.0f;
     public static final float DEFAULT_INPUT_LPF_CUTOFF_HZ = 8_000.0f;
     public static final float DEFAULT_MAX_PPM = 0.0f;
@@ -21,6 +22,18 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     // Measured worth ~+1% decoded frames on a fixed capture; costs two extra slices per symbol.
     public static final boolean DEFAULT_DECISION_TIMING_SEARCH = true;
     public static final Vdl2MatchedFilter.Config DEFAULT_MATCHED_FILTER = Vdl2MatchedFilter.Config.defaults();
+    /**
+     * Taps for the linear-phase polyphase FIR that replaces dumpvdl2's 2-pole Chebyshev as the
+     * anti-alias filter ahead of the /oversample decimation. 0 selects the legacy 2-pole.
+     *
+     * <p>The 2-pole only reaches ~44 dB at 100 kHz, and 100 kHz folds to -5 kHz under /10
+     * decimation -- i.e. straight into the passband. VDL2 channels are commonly spaced 100 kHz
+     * apart, so a strong neighbour aliases on top of a weak wanted signal. A decimating FIR is
+     * evaluated only at the output rate, so ~63 taps costs about the same as the 2-pole running
+     * on every input sample, while giving ~80 dB alias rejection and linear phase.
+     */
+    public static final int DEFAULT_DECIMATION_FIR_TAPS = 63;
+    public static final float DEFAULT_DECIMATION_FIR_STOPBAND_DB = 80.0f;
     private static final float TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS = 0.04f;
     private static final float PHASE_ERROR_MAX = 1000.0f;
     private static final float MAG_LP = 0.9f;
@@ -55,12 +68,14 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final float carrierTrackingGain;
     private final float carrierTrackingMaxRadians;
     private final boolean decisionTimingSearch;
+    private final int syncSearchStride;
     private final boolean offsetTuning;
     private final int downmixDelta;
     private final Vdl2SymbolSink sink;
     private final Chebyshev2Pole lowpassRe;
     private final Chebyshev2Pole lowpassIm;
     private final ComplexFir matchedFilter; // null when disabled (exact dumpvdl2 behaviour)
+    private final ComplexFirDecimator decimator; // null => legacy 2-pole Chebyshev + pick-Nth
     private final Vdl2BurstLengthTracker burstTracker = new Vdl2BurstLengthTracker();
     private final float[] syncBuffer = new float[SYNC_BUFFER_LENGTH];
     private final float[] syncError = new float[PREAMBLE_SYMBOLS];
@@ -115,6 +130,35 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                                     float syncThreshold, float maxPpm, float carrierTrackingGain,
                                     float carrierTrackingMaxPpm, boolean decisionTimingSearch,
                                     Vdl2MatchedFilter.Config matchedFilterConfig, Vdl2SymbolSink sink) {
+        this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, quantizeS16, inputLpfCutoffHz,
+                syncThreshold, maxPpm, carrierTrackingGain, carrierTrackingMaxPpm, decisionTimingSearch,
+                matchedFilterConfig, DEFAULT_DECIMATION_FIR_TAPS, DEFAULT_DECIMATION_FIR_STOPBAND_DB, sink);
+    }
+
+    public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
+                                    int oversample, boolean quantizeS16, float inputLpfCutoffHz,
+                                    float syncThreshold, float maxPpm, float carrierTrackingGain,
+                                    float carrierTrackingMaxPpm, boolean decisionTimingSearch,
+                                    Vdl2MatchedFilter.Config matchedFilterConfig,
+                                    int decimationFirTaps, float decimationFirStopbandDb,
+                                    Vdl2SymbolSink sink) {
+        this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, quantizeS16, inputLpfCutoffHz,
+                syncThreshold, maxPpm, carrierTrackingGain, carrierTrackingMaxPpm, decisionTimingSearch,
+                matchedFilterConfig, decimationFirTaps, decimationFirStopbandDb,
+                DEFAULT_SYNC_SEARCH_STRIDE, sink);
+    }
+
+    public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
+                                    int oversample, boolean quantizeS16, float inputLpfCutoffHz,
+                                    float syncThreshold, float maxPpm, float carrierTrackingGain,
+                                    float carrierTrackingMaxPpm, boolean decisionTimingSearch,
+                                    Vdl2MatchedFilter.Config matchedFilterConfig,
+                                    int decimationFirTaps, float decimationFirStopbandDb,
+                                    int syncSearchStride, Vdl2SymbolSink sink) {
+        if (syncSearchStride < 1) {
+            throw new IllegalArgumentException("syncSearchStride must be >= 1");
+        }
+        this.syncSearchStride = syncSearchStride;
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -159,6 +203,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 ? DEFAULT_MATCHED_FILTER : matchedFilterConfig;
         float[] mfTaps = Vdl2MatchedFilter.design(mfConfig, DEMOD_SAMPLE_RATE, SAMPLES_PER_SYMBOL);
         this.matchedFilter = mfTaps.length > 0 ? new ComplexFir(mfTaps) : null;
+        // Cutoff at half the decimated rate: the transition band then straddles 52.5 kHz, leaving
+        // the final passband flat while the first alias image (105 kHz +/- passband) is in stopband.
+        this.decimator = decimationFirTaps > 0
+                ? new ComplexFirDecimator(designKaiserLowpass(
+                        (float) DEMOD_SAMPLE_RATE / 2.0f / sourceRateHz,
+                        decimationFirTaps, decimationFirStopbandDb))
+                : null;
         resetDemod();
     }
 
@@ -203,11 +254,23 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 im = mixedIm;
                 downmixPhase = (downmixPhase + downmixDelta) & PHASE_MASK;
             }
-            float lpRe = lowpassRe.accept(re);
-            float lpIm = lowpassIm.accept(im);
+            float lpRe;
+            float lpIm;
+            if (decimator != null) {
+                decimator.push(re, im);
+                lpRe = 0.0f;   // only meaningful at decimation instants, computed below
+                lpIm = 0.0f;
+            } else {
+                lpRe = lowpassRe.accept(re);
+                lpIm = lowpassIm.accept(im);
+            }
             if (++decimationCounter == oversample) {
                 decimationCounter = 0;
                 long nanos = blockStartNanos + Math.round((n + 1) / (double) sourceRateHz * 1_000_000_000.0);
+                if (decimator != null) {
+                    lpRe = decimator.compute();
+                    lpIm = decimator.imag();
+                }
                 float demodRe = lpRe;
                 float demodIm = lpIm;
                 if (matchedFilter != null) {
@@ -242,7 +305,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         if (state == State.SEARCHING) {
             syncBufferIndex = (syncBufferIndex + 1) % SYNC_BUFFER_LENGTH;
             syncBuffer[syncBufferIndex] = (float) Math.atan2(im, re);
-            if (++symbolClock < SYNC_SKIP) {
+            if (++symbolClock < syncSearchStride) {
                 return;
             }
             symbolClock = 0;
@@ -344,7 +407,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         bestSyncError = Math.min(bestSyncError, phaseError[0]);
 
         if (phaseError[1] < syncThreshold && phaseError[0] > phaseError[1]) {
-            float vertexX = parabolaVertex(symbolClock, SYNC_SKIP, phaseError[2], phaseError[1], phaseError[0]);
+            float vertexX = parabolaVertex(symbolClock, syncSearchStride, phaseError[2], phaseError[1], phaseError[0]);
             symbolClock = -Math.round(vertexX);
             int syncPoint = syncBufferIndex - symbolClock;
             if (syncPoint < 0) {
@@ -491,6 +554,53 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         return denom;
     }
 
+    // Kaiser-windowed linear-phase lowpass, unit DC gain. normalizedCutoff is fc/fs.
+    private static float[] designKaiserLowpass(float normalizedCutoff, int taps, float stopbandDb) {
+        float[] h = new float[taps];
+        int m = taps - 1;
+        double beta = kaiserBeta(stopbandDb);
+        double i0beta = besselI0(beta);
+        double fc = normalizedCutoff;
+        double sum = 0.0;
+        for (int i = 0; i < taps; i++) {
+            double x = i - m / 2.0;
+            double sinc = (Math.abs(x) < 1e-9) ? 2.0 * fc : Math.sin(2.0 * Math.PI * fc * x) / (Math.PI * x);
+            double r = 2.0 * i / m - 1.0;
+            double window = besselI0(beta * Math.sqrt(Math.max(0.0, 1.0 - r * r))) / i0beta;
+            h[i] = (float) (sinc * window);
+            sum += h[i];
+        }
+        if (Math.abs(sum) > 1e-12) {
+            for (int i = 0; i < taps; i++) {
+                h[i] /= (float) sum;
+            }
+        }
+        return h;
+    }
+
+    private static double kaiserBeta(double stopbandDb) {
+        if (stopbandDb > 50.0) {
+            return 0.1102 * (stopbandDb - 8.7);
+        }
+        if (stopbandDb >= 21.0) {
+            return 0.5842 * Math.pow(stopbandDb - 21.0, 0.4) + 0.07886 * (stopbandDb - 21.0);
+        }
+        return 0.0;
+    }
+
+    private static double besselI0(double x) {
+        double sum = 1.0;
+        double term = 1.0;
+        for (int k = 1; k < 40; k++) {
+            term *= (x / (2.0 * k)) * (x / (2.0 * k));
+            sum += term;
+            if (term < 1e-14 * sum) {
+                break;
+            }
+        }
+        return sum;
+    }
+
     private static float[] chebyshevLowpass(float cutoffFreq, float ripple, int poles) {
         int size = poles + 3;
         float[] a = new float[size];
@@ -635,6 +745,55 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             }
             if (++pos == length) {
                 pos = 0;
+            }
+            outImag = accIm;
+            return accRe;
+        }
+
+        float imag() {
+            return outImag;
+        }
+    }
+
+    // Linear-phase complex FIR evaluated only at decimation instants (polyphase decimator):
+    // push() is O(1) per input sample, compute() is O(taps) once per output sample.
+    private static final class ComplexFirDecimator {
+        private final float[] taps;
+        private final float[] histRe;
+        private final float[] histIm;
+        private final int length;
+        private int pos;
+        private float outImag;
+
+        ComplexFirDecimator(float[] taps) {
+            this.taps = taps.clone();
+            this.length = taps.length;
+            this.histRe = new float[length];
+            this.histIm = new float[length];
+        }
+
+        void push(float re, float im) {
+            histRe[pos] = re;
+            histIm[pos] = im;
+            if (++pos == length) {
+                pos = 0;
+            }
+        }
+
+        float compute() {
+            int idx = pos - 1;
+            if (idx < 0) {
+                idx = length - 1;
+            }
+            float accRe = 0.0f;
+            float accIm = 0.0f;
+            for (int k = 0; k < length; k++) {
+                float c = taps[k];
+                accRe += c * histRe[idx];
+                accIm += c * histIm[idx];
+                if (--idx < 0) {
+                    idx = length - 1;
+                }
             }
             outImag = accIm;
             return accRe;
