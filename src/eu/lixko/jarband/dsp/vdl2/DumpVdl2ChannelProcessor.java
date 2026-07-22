@@ -17,6 +17,17 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public static final float DEFAULT_MAX_PPM = 0.0f;
     public static final Vdl2MatchedFilter.Config DEFAULT_MATCHED_FILTER = Vdl2MatchedFilter.Config.defaults();
     /**
+     * Forgetting factor of the decision-feedback phase reference (DFDD). 0 reproduces plain
+     * differential detection, where each symbol's reference is the single preceding sample.
+     *
+     * <p>The optimum is broad, and it shifts upward as the rest of the detector improves: anything
+     * that makes the reference survive longer makes more memory affordable. Re-measure it if the
+     * front end changes. Past the optimum, error propagation takes over sharply.
+     *
+     * @see #updateReference
+     */
+    public static final float DEFAULT_DFDD_ALPHA = 0.75f;
+    /**
      * Taps for the linear-phase polyphase FIR that replaces dumpvdl2's 2-pole Chebyshev as the
      * anti-alias filter ahead of the /oversample decimation. 0 selects the legacy 2-pole.
      *
@@ -28,7 +39,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      */
     private static final int DECIMATION_FIR_TAPS = 63;
     private static final float DECIMATION_FIR_STOPBAND_DB = 80.0f;
-    private static final float TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS = 0.04f;
     private static final float PHASE_ERROR_MAX = 1000.0f;
     private static final float MAG_LP = 0.9f;
     private static final float NF_LP = 0.85f;
@@ -44,6 +54,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             -3.0f * PI_OVER_4, 4.0f * PI_OVER_4, -2.0f * PI_OVER_4, 3.0f * PI_OVER_4,
             1.0f * PI_OVER_4, -2.0f * PI_OVER_4, -3.0f * PI_OVER_4, 0.0f * PI_OVER_4
     };
+    private static final float[] PREAMBLE_COS = preambleCos();
+    private static final float[] PREAMBLE_SIN = preambleSin();
     private static final float[] LR_X = linearRegressionX();
     private static final float LR_DENOM = linearRegressionDenominator();
     private static final float[] SIN_LUT = sinLut();
@@ -55,6 +67,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final int oversample;
     private final float syncThreshold;
     private final float maxPpm;
+    private final float dfddAlpha;
+    private final float[] preambleY = new float[PREAMBLE_SYMBOLS * 2];
     private final boolean offsetTuning;
     private final int downmixDelta;
     private final Vdl2SymbolSink sink;
@@ -62,6 +76,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final ComplexFirDecimator decimator;
     private final Vdl2BurstLengthTracker burstTracker = new Vdl2BurstLengthTracker();
     private final float[] syncBuffer = new float[SYNC_BUFFER_LENGTH];
+    // Complex history alongside the phase history: the DFDD reference has to be seeded with a
+    // real phasor (magnitude included), and a unit-magnitude seed would swamp the first symbols.
+    private final float[] syncBufferRe = new float[SYNC_BUFFER_LENGTH];
+    private final float[] syncBufferIm = new float[SYNC_BUFFER_LENGTH];
+    private final float[] dfddRotRe = new float[ARITY];
+    private final float[] dfddRotIm = new float[ARITY];
     private final float[] syncError = new float[PREAMBLE_SYMBOLS];
     private final float[] phaseError = new float[3];
     private final char[] headerSymbols = new char[9];
@@ -76,15 +96,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private int framePowerCount;
     private int headerSymbolCount;
     private volatile boolean resetRequested;
-    private float previousPhase;
-    private float previousPhaseDelta;
     private float phaseDelta;
-    private float samplePhaseM2;
-    private float samplePhaseM1;
-    private float samplePhase;
-    private float samplePowerM2;
-    private float samplePowerM1;
-    private float samplePower;
+    private float referenceRe;
+    private float referenceIm;
+    private float previousRe;
+    private float previousIm;
+    private float previousPower;
     private float ppmError;
     private float magnitudeLp;
     private float noiseFloorMagnitude = 2.0f;
@@ -109,6 +126,14 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
                                     int oversample, float syncThreshold, float maxPpm,
                                     Vdl2MatchedFilter.Config matchedFilterConfig, Vdl2SymbolSink sink) {
+        this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, syncThreshold, maxPpm,
+                matchedFilterConfig, DEFAULT_DFDD_ALPHA, sink);
+    }
+
+    public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
+                                    int oversample, float syncThreshold, float maxPpm,
+                                    Vdl2MatchedFilter.Config matchedFilterConfig, float dfddAlpha,
+                                    Vdl2SymbolSink sink) {
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -122,6 +147,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         if (maxPpm < 0.0f) {
             throw new IllegalArgumentException("maxPpm must be non-negative");
         }
+        if (!(dfddAlpha >= 0.0f) || dfddAlpha >= 1.0f) {
+            throw new IllegalArgumentException("dfddAlpha must be in [0, 1)");
+        }
+        this.dfddAlpha = dfddAlpha;
+
         this.frequencyHz = frequencyHz;
         this.centerFrequencyHz = centerFrequencyHz;
         this.sourceRateHz = sourceRateHz;
@@ -222,6 +252,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         if (state == State.SEARCHING) {
             syncBufferIndex = (syncBufferIndex + 1) % SYNC_BUFFER_LENGTH;
             syncBuffer[syncBufferIndex] = (float) Math.atan2(im, re);
+            syncBufferRe[syncBufferIndex] = re;
+            syncBufferIm[syncBufferIndex] = im;
             if (++symbolClock < SYNC_SEARCH_STRIDE) {
                 return;
             }
@@ -244,27 +276,28 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             return;
         }
 
-        float phase = (float) Math.atan2(im, re);
-        float symbolPower = re * re + im * im;
-        samplePhaseM2 = samplePhaseM1;
-        samplePhaseM1 = samplePhase;
-        samplePhase = phase;
-        samplePowerM2 = samplePowerM1;
-        samplePowerM1 = samplePower;
-        samplePower = symbolPower;
+        // No atan2 here: the phase is only ever needed relative to the reference, and that comes
+        // from the complex product at decision time -- once per symbol, not once per sample. The
+        // one-sample delay keeps the decision on the sample the sync timing picked.
+        float delayedRe = previousRe;
+        float delayedIm = previousIm;
+        float delayedPower = previousPower;
+        previousRe = re;
+        previousIm = im;
+        previousPower = re * re + im * im;
 
         if (++symbolClock < SAMPLES_PER_SYMBOL + 1) {
             return;
         }
-        SlicedSymbol sliced = bestTimedSymbol();
         symbolClock = 1;
-        framePower = (framePower * framePowerCount + sliced.power) / (framePowerCount + 1);
+        int symbol = sliceSymbol(delayedRe, delayedIm);
+        framePower = (framePower * framePowerCount + delayedPower) / (framePowerCount + 1);
         framePowerCount++;
-        previousPhase = sliced.phase;
+        updateReference(symbol, delayedRe, delayedIm);
         symbols++;
         lastFramePowerDbfs = powerDb(framePower);
         lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
-        int symbolBits = GRAY_CODE[sliced.symbol];
+        int symbolBits = GRAY_CODE[symbol];
         if (headerSymbolCount < headerSymbols.length) {
             headerSymbols[headerSymbolCount++] = (char) ('0' + symbolBits);
             if (headerSymbolCount == headerSymbols.length) {
@@ -328,8 +361,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             if (syncPoint < 0) {
                 syncPoint += SYNC_BUFFER_LENGTH;
             }
-            previousPhase = syncBuffer[syncPoint];
-            phaseDelta = previousPhaseDelta;
+            acquireFromPreamble(syncPoint);
             ppmError = SYMBOL_RATE * phaseDelta / (TWO_PI * frequencyHz) * 1.0e6f;
             phaseError[1] = PHASE_ERROR_MAX;
             phaseError[2] = PHASE_ERROR_MAX;
@@ -341,7 +373,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         }
         phaseError[2] = phaseError[1];
         phaseError[1] = phaseError[0];
-        previousPhaseDelta = frequencyError;
         return false;
     }
 
@@ -358,36 +389,139 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         burstTracker.reset();
     }
 
-    private SlicedSymbol bestTimedSymbol() {
-        SlicedSymbol early = sliceSymbol(samplePhaseM2, samplePowerM2);
-        SlicedSymbol center = sliceSymbol(samplePhaseM1, samplePowerM1);
-        SlicedSymbol late = sliceSymbol(samplePhase, samplePower);
-        SlicedSymbol best = center;
-        float switchThreshold = center.quality - TIMING_SEARCH_SWITCH_MARGIN_SYMBOLS;
-        if (early.quality < switchThreshold) {
-            best = early;
-        }
-        if (late.quality < Math.min(best.quality, switchThreshold)) {
-            best = late;
-        }
-        return best;
+    private int sliceSymbol(float re, float im) {
+        // arg(z * conj(reference)) -- the differential phase, in one atan2 rather than two.
+        float productRe = re * referenceRe + im * referenceIm;
+        float productIm = im * referenceRe - re * referenceIm;
+        float dphi = (float) Math.atan2(productIm, productRe) - phaseDelta;
+        // No wrap into [0, 2pi) first: the mask below already reduces modulo 8, and rounding is
+        // invariant under the whole-symbol shift a wrap would apply.
+        return Math.round(dphi / PI_OVER_4) & (ARITY - 1);
     }
 
-    private SlicedSymbol sliceSymbol(float phase, float power) {
-        float dphi = wrapPositivePhase(phase - previousPhase - phaseDelta);
-        float dphiSymbols = dphi / PI_OVER_4;
-        int rawSymbol = Math.round(dphiSymbols);
-        return new SlicedSymbol(rawSymbol & (ARITY - 1), phase, power,
-                dphiSymbols - rawSymbol, Math.abs(dphiSymbols - rawSymbol));
+    /**
+     * Derives what a burst needs from its sixteen known preamble symbols: the residual carrier
+     * offset, the rotation table stepping the phase reference forward, and that reference's initial
+     * value. All three read off one derotated copy of the preamble, hence one method.
+     *
+     * <p>Derotating by the known phases leaves a tone at the carrier offset, which falls out with
+     * no phase unwrapping anywhere: sum the lag-1 products and take the argument, then refine by
+     * comparing the two halves across their eight-symbol lever arm. The detector's own estimate
+     * (unwrap the phase errors, least-squares a slope) is cheap enough for every sync trial but
+     * fragile and unweighted; this runs once per burst and can afford to be done properly.
+     *
+     * <p>The reference is seeded by advancing every preamble symbol into the last one's frame and
+     * summing -- a coherent 16-fold combination rather than one sample, which matters because the
+     * symbols right after sync are the frame header. It is left unnormalised because
+     * {@link #updateReference} combines by addition, so magnitude is weight. The seed needs an
+     * offset estimate this good: the oldest symbol is advanced by fifteen times the estimate, so a
+     * poor one decoheres the sum instead of sharpening it.
+     */
+    private void acquireFromPreamble(int syncPoint) {
+        int index = Math.floorMod(syncPoint - (PREAMBLE_SYMBOLS - 1) * SAMPLES_PER_SYMBOL,
+                SYNC_BUFFER_LENGTH);
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            float re = syncBufferRe[index];
+            float im = syncBufferIm[index];
+            float cosine = PREAMBLE_COS[i];
+            float sine = PREAMBLE_SIN[i];
+            preambleY[i * 2] = re * cosine + im * sine;
+            preambleY[i * 2 + 1] = im * cosine - re * sine;
+            index += SAMPLES_PER_SYMBOL;
+            if (index >= SYNC_BUFFER_LENGTH) {
+                index -= SYNC_BUFFER_LENGTH;
+            }
+        }
+
+        float lagRe = 0.0f;
+        float lagIm = 0.0f;
+        for (int i = 1; i < PREAMBLE_SYMBOLS; i++) {
+            float re = preambleY[i * 2];
+            float im = preambleY[i * 2 + 1];
+            float previousRe = preambleY[(i - 1) * 2];
+            float previousIm = preambleY[(i - 1) * 2 + 1];
+            lagRe += re * previousRe + im * previousIm;
+            lagIm += im * previousRe - re * previousIm;
+        }
+        float omega = (float) Math.atan2(lagIm, lagRe);
+
+        int half = PREAMBLE_SYMBOLS / 2;
+        float firstRe = 0.0f;
+        float firstIm = 0.0f;
+        float secondRe = 0.0f;
+        float secondIm = 0.0f;
+        float stepRe = (float) Math.cos(omega);
+        float stepIm = (float) Math.sin(omega);
+        float rotRe = 1.0f;
+        float rotIm = 0.0f;
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            float re = preambleY[i * 2] * rotRe - preambleY[i * 2 + 1] * rotIm;
+            float im = preambleY[i * 2 + 1] * rotRe + preambleY[i * 2] * rotIm;
+            if (i < half) {
+                firstRe += re;
+                firstIm += im;
+            } else {
+                secondRe += re;
+                secondIm += im;
+            }
+            float nextRe = rotRe * stepRe + rotIm * stepIm;
+            rotIm = rotIm * stepRe - rotRe * stepIm;
+            rotRe = nextRe;
+        }
+        float deltaRe = secondRe * firstRe + secondIm * firstIm;
+        float deltaIm = secondIm * firstRe - secondRe * firstIm;
+        phaseDelta = omega + (float) Math.atan2(deltaIm, deltaRe) / half;
+
+        for (int k = 0; k < ARITY; k++) {
+            double angle = k * PI_OVER_4 + phaseDelta;
+            dfddRotRe[k] = (float) Math.cos(angle);
+            dfddRotIm[k] = (float) Math.sin(angle);
+        }
+
+        // Walk backwards from the last preamble symbol, advancing each older sample into its frame
+        // by one more carrier-offset step, and sum. dfddRot[0] is exactly that step.
+        stepRe = dfddRotRe[0];
+        stepIm = dfddRotIm[0];
+        rotRe = 1.0f;
+        rotIm = 0.0f;
+        float seedRe = 0.0f;
+        float seedIm = 0.0f;
+        for (int i = PREAMBLE_SYMBOLS - 1; i >= 0; i--) {
+            float re = preambleY[i * 2];
+            float im = preambleY[i * 2 + 1];
+            seedRe += re * rotRe - im * rotIm;
+            seedIm += im * rotRe + re * rotIm;
+            float nextRe = rotRe * stepRe - rotIm * stepIm;
+            rotIm = rotIm * stepRe + rotRe * stepIm;
+            rotRe = nextRe;
+        }
+        // The sum is in the preamble-derotated frame; put it back into absolute phase.
+        float lastCos = PREAMBLE_COS[PREAMBLE_SYMBOLS - 1];
+        float lastSin = PREAMBLE_SIN[PREAMBLE_SYMBOLS - 1];
+        referenceRe = seedRe * lastCos - seedIm * lastSin;
+        referenceIm = seedIm * lastCos + seedRe * lastSin;
     }
 
-    private static float wrapPositivePhase(float phase) {
-        if (phase < 0.0f) {
-            phase += TWO_PI;
-        } else if (phase > TWO_PI) {
-            phase -= TWO_PI;
-        }
-        return phase;
+    /**
+     * Advances the phase reference past the symbol just decided.
+     *
+     * <p>At alpha 0 the reference is just the sample used -- ordinary differential detection, where
+     * that sample's noise lands on the decision in full, costing ~3 dB against coherent. Above 0
+     * the previous reference is rotated forward by the decided increment plus the carrier offset
+     * and mixed in, making it an exponentially weighted average whose noise falls towards the
+     * coherent bound. The price is error propagation, which bounds alpha well below 1.
+     *
+     * <p>Deliberately not a carrier loop: nothing here feeds back into {@link #phaseDelta}. A
+     * decision-directed frequency loop was measured on this signal and lost decodes, because a
+     * wrong decision steers it and the error then persists for the rest of the burst.
+     */
+    private void updateReference(int symbol, float re, float im) {
+        float rotRe = dfddRotRe[symbol];
+        float rotIm = dfddRotIm[symbol];
+        float rotatedRe = referenceRe * rotRe - referenceIm * rotIm;
+        float rotatedIm = referenceIm * rotRe + referenceRe * rotIm;
+        referenceRe = re + dfddAlpha * rotatedRe;
+        referenceIm = im + dfddAlpha * rotatedIm;
     }
 
     private long unixMillisForNanos(long nanos) {
@@ -428,6 +562,22 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         }
         lut[256] = lut[0];
         return lut;
+    }
+
+    private static float[] preambleCos() {
+        float[] c = new float[PREAMBLE_SYMBOLS];
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            c[i] = (float) Math.cos(PREAMBLE_PHASE[i]);
+        }
+        return c;
+    }
+
+    private static float[] preambleSin() {
+        float[] s = new float[PREAMBLE_SYMBOLS];
+        for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
+            s[i] = (float) Math.sin(PREAMBLE_PHASE[i]);
+        }
+        return s;
     }
 
     private static float[] linearRegressionX() {
@@ -497,9 +647,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private enum State {
         SEARCHING,
         SYNCED
-    }
-
-    private record SlicedSymbol(int symbol, float phase, float power, float residualSymbols, float quality) {
     }
 
     /**

@@ -12,18 +12,26 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import eu.lixko.jarband.capture.NativeSampleBlock;
 
 /**
- * Replays a raw CS16 I/Q capture through the VDL2 chain so demodulator settings can be
- * A/B-tested deterministically on identical samples (live signal varies far too much to
- * resolve sub-1% decode-rate differences).
+ * Replays a raw CS16 I/Q capture through the VDL2 chain so demodulator settings can be A/B-tested
+ * deterministically on identical samples -- live signal varies far too much to resolve sub-1%
+ * decode-rate differences.
  *
- * <p>The wideband resample runs <em>once</em> and its 1.05 MHz output is fanned out to
- * several independent channel-processor sets, one per configuration under test. Each set
- * streams its symbols to its own {@link Vdl2SymbolSocket} / dumpvdl2 instance, so the
- * decoded-frame counts can be compared directly.
+ * <p>The capture is read once and fanned over a grid of {@link Window} x {@link Cfg}: each window
+ * owns a wideband resampler, each cell an independent set of channel processors streaming to its
+ * own {@link Vdl2SymbolSocket} / dumpvdl2. Every cell sees the same samples, so decoded-frame
+ * counts are comparable across the whole grid.
+ *
+ * <p>Each batch runs two parallel phases, resample per window then demodulate per cell.
+ * Granularity stops at the cell: its seven channels share one symbol socket, so running them
+ * concurrently would interleave the stream and cost the reproducibility this harness exists for.
+ * Sweeps can be as wide as the machine has cores at no extra wall time.
  *
  * <p>Usage:
  * {@code java ... Vdl2FileReplay file=capture.cs16 rate=8000000 center=133500005 [seconds=60] [baseport=45510]}
@@ -31,9 +39,20 @@ import eu.lixko.jarband.capture.NativeSampleBlock;
 public final class Vdl2FileReplay {
 
     private static final int BLOCK_SAMPLES = 65_280;   // matches SoapyCaptureReader
+    // Input samples per dispatch. The fan-out costs two barriers per batch, so batches are made
+    // large enough that the barriers vanish next to the work: ~4.6k batches over a 10 minute
+    // capture rather than the ~73k a single reader block would give.
+    private static final int BATCH_BLOCKS = 16;
     private static final float S16_SCALE = 1.0f / 32768.0f;
 
-    record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold) {}
+    /** One wideband geometry. {@code rateHz / oversample} must be the 105 kHz demod rate. */
+    record Window(String name, int rateHz, int oversample) {}
+
+    record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold, float dfddAlpha) {}
+
+    /** One grid cell: a set of channel processors on one window, feeding one decoder. */
+    private record Cell(String name, List<DumpVdl2ChannelProcessor> channels, Vdl2SymbolSocket sink,
+                        int windowIndex) {}
 
     public static void main(String[] args) throws Exception {
         String file = argStr(args, "file", null);
@@ -43,9 +62,8 @@ public final class Vdl2FileReplay {
         }
         double inputRate = Double.parseDouble(argStr(args, "rate", "8000000"));
         double inputCenter = Double.parseDouble(argStr(args, "center", "133500005"));
-        int windowCenter = Integer.parseInt(argStr(args, "windowcenter", String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ)));
-        int windowRate = Integer.parseInt(argStr(args, "windowrate", String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ)));
-        int oversample = Integer.parseInt(argStr(args, "oversample", String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_OVERSAMPLE)));
+        int windowCenter = Integer.parseInt(argStr(args, "windowcenter",
+                String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ)));
         double maxSeconds = Double.parseDouble(argStr(args, "seconds", "0"));   // 0 = whole file
         double skipSeconds = Double.parseDouble(argStr(args, "skip", "0"));
         int basePort = Integer.parseInt(argStr(args, "baseport", "45510"));
@@ -55,34 +73,49 @@ public final class Vdl2FileReplay {
 
         boolean noChan = argStr(args, "nochan", "0").equals("1");
         boolean noWide = argStr(args, "nowide", "0").equals("1");
+        List<Window> windows = windows();
         List<Cfg> configs = noChan ? List.of() : configs();
 
-        System.out.printf(Locale.ROOT, "Replay %s  rate=%.0f center=%.0f -> window %d @ %d, %d channels%n",
-                file, inputRate, inputCenter, windowCenter, windowRate, freqs.size());
-        for (int i = 0; i < configs.size(); i++) {
-            System.out.printf(Locale.ROOT, "  port %d = %s%n", basePort + i, configs.get(i).name());
-        }
-
-        Vdl2WidebandResampler wideband = new Vdl2WidebandResampler(inputRate, windowRate, inputCenter, windowCenter);
-
-        List<Vdl2SymbolSocket> sinks = new ArrayList<>();
-        List<List<DumpVdl2ChannelProcessor>> sets = new ArrayList<>();
-        for (int i = 0; i < configs.size(); i++) {
-            Cfg c = configs.get(i);
-            Vdl2SymbolSocket sink = new Vdl2SymbolSocket(new InetSocketAddress("127.0.0.1", basePort + i),
-                    Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH, 9, 25);
-            sinks.add(sink);
-            List<DumpVdl2ChannelProcessor> set = new ArrayList<>();
-            for (int f : freqs) {
-                set.add(new DumpVdl2ChannelProcessor(f, windowCenter, windowRate, oversample,
-                        c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
-                        c.filter(), sink));
+        List<Vdl2WidebandResampler> resamplers = new ArrayList<>();
+        for (Window w : windows) {
+            if (w.rateHz() % w.oversample() != 0
+                    || w.rateHz() / w.oversample() != DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE) {
+                throw new IllegalArgumentException(w.name() + ": rateHz / oversample must be 105000");
             }
-            sets.add(set);
+            resamplers.add(new Vdl2WidebandResampler(inputRate, w.rateHz(), inputCenter, windowCenter));
         }
 
-        java.util.concurrent.ExecutorService pool =
-                java.util.concurrent.Executors.newFixedThreadPool(Math.max(1, configs.size()));
+        List<Cell> cells = new ArrayList<>();
+        for (int wi = 0; wi < windows.size(); wi++) {
+            Window w = windows.get(wi);
+            for (Cfg c : configs) {
+                int port = basePort + cells.size();
+                Vdl2SymbolSocket sink = new Vdl2SymbolSocket(new InetSocketAddress("127.0.0.1", port),
+                        Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH, 9, 25);
+                List<DumpVdl2ChannelProcessor> channels = new ArrayList<>();
+                for (int f : freqs) {
+                    channels.add(new DumpVdl2ChannelProcessor(f, windowCenter, w.rateHz(),
+                            w.oversample(), c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
+                            c.filter(), c.dfddAlpha(), sink));
+                }
+                cells.add(new Cell(w.name() + "_" + c.name(), channels, sink, wi));
+            }
+        }
+
+        System.out.printf(Locale.ROOT, "Replay %s  rate=%.0f center=%.0f -> window centre %d, %d channels%n",
+                file, inputRate, inputCenter, windowCenter, freqs.size());
+        for (Window w : windows) {
+            System.out.printf(Locale.ROOT, "  window %-6s %7d Hz, oversample %d%n",
+                    w.name(), w.rateHz(), w.oversample());
+        }
+        for (int i = 0; i < cells.size(); i++) {
+            System.out.printf(Locale.ROOT, "  port %d = %s%n", basePort + i, cells.get(i).name());
+        }
+
+        int threads = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(),
+                Math.max(resamplers.size(), cells.size())));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        System.out.printf(Locale.ROOT, "  %d cells over %d threads%n", cells.size(), threads);
 
         long nanosBase = System.nanoTime();
         long firstSampleIndex = 0;
@@ -90,10 +123,13 @@ public final class Vdl2FileReplay {
         long limitSamples = maxSeconds > 0 ? (long) (maxSeconds * inputRate) : Long.MAX_VALUE;
         long skipBytes = (long) (skipSeconds * inputRate) * 4L;
 
-        ByteBuffer raw = ByteBuffer.allocateDirect(BLOCK_SAMPLES * 4).order(ByteOrder.LITTLE_ENDIAN);
-        short[] shorts = new short[BLOCK_SAMPLES * 2];
-        float[] floats = new float[BLOCK_SAMPLES * 2];
+        int batchSamples = BLOCK_SAMPLES * BATCH_BLOCKS;
+        ByteBuffer raw = ByteBuffer.allocateDirect(batchSamples * 4).order(ByteOrder.LITTLE_ENDIAN);
+        short[] shorts = new short[batchSamples * 2];
+        float[] floats = new float[batchSamples * 2];
         long startWall = System.nanoTime();
+        List<Future<?>> pending = new ArrayList<>(Math.max(resamplers.size(), cells.size()));
+        Vdl2WidebandResampler.Result[] windowed = new Vdl2WidebandResampler.Result[resamplers.size()];
 
         try (FileChannel ch = FileChannel.open(Path.of(file), StandardOpenOption.READ)) {
             if (skipBytes > 0) {
@@ -117,28 +153,37 @@ public final class Vdl2FileReplay {
                 NativeSampleBlock block = new NativeSampleBlock(
                         MemorySegment.ofArray(floats), complex, firstSampleIndex, capturedNanos);
 
-                if (noWide) { firstSampleIndex += complex; totalSamples += complex; continue; }
-                Vdl2WidebandResampler.Result r = wideband.process(block);
-                // Config sets are fully independent (own channel state, own symbol socket),
-                // so fan them out across cores; the shared wideband result is read-only here.
-                MemorySegment ws = r.samples();
-                int wn = r.sampleCount();
-                long wt = r.blockStartNanos();
-                List<java.util.concurrent.Future<?>> pending = new ArrayList<>(sets.size());
-                for (List<DumpVdl2ChannelProcessor> set : sets) {
-                    pending.add(pool.submit(() -> {
-                        for (DumpVdl2ChannelProcessor p : set) {
-                            p.process(ws, wn, wt);
-                        }
-                    }));
-                }
-                for (java.util.concurrent.Future<?> f : pending) {
-                    f.get();
+                if (!noWide) {
+                    // Phase 1: one resample per window. Independent state, so fully parallel; the
+                    // input segment is read-only and shared.
+                    pending.clear();
+                    for (int wi = 0; wi < resamplers.size(); wi++) {
+                        int index = wi;
+                        pending.add(pool.submit(() ->
+                                windowed[index] = resamplers.get(index).process(block)));
+                    }
+                    for (Future<?> f : pending) {
+                        f.get();
+                    }
+
+                    // Phase 2: one task per grid cell, reading its own window's output buffer.
+                    pending.clear();
+                    for (Cell cell : cells) {
+                        pending.add(pool.submit(() -> {
+                            Vdl2WidebandResampler.Result r = windowed[cell.windowIndex()];
+                            for (DumpVdl2ChannelProcessor p : cell.channels()) {
+                                p.process(r.samples(), r.sampleCount(), r.blockStartNanos());
+                            }
+                        }));
+                    }
+                    for (Future<?> f : pending) {
+                        f.get();
+                    }
                 }
 
                 firstSampleIndex += complex;
                 totalSamples += complex;
-                if ((firstSampleIndex / BLOCK_SAMPLES) % 2000 == 0) {
+                if ((firstSampleIndex / batchSamples) % 125 == 0) {
                     double sig = totalSamples / inputRate;
                     double wall = (System.nanoTime() - startWall) / 1e9;
                     System.out.printf(Locale.ROOT, "  %.1f s signal in %.1f s wall (%.1fx realtime)%n",
@@ -148,30 +193,51 @@ public final class Vdl2FileReplay {
         }
 
         pool.shutdown();
-        for (Vdl2SymbolSocket s : sinks) {
-            s.close();
-        }
-        for (List<DumpVdl2ChannelProcessor> set : sets) {
-            for (DumpVdl2ChannelProcessor p : set) {
+        for (Cell cell : cells) {
+            cell.sink().close();
+            for (DumpVdl2ChannelProcessor p : cell.channels()) {
                 p.close();
             }
         }
-        wideband.close();
+        for (Vdl2WidebandResampler r : resamplers) {
+            r.close();
+        }
         double sig = totalSamples / inputRate;
         System.out.printf(Locale.ROOT, "Done: %.1f s of signal (%,d samples) in %.1f s wall%n",
                 sig, totalSamples, (System.nanoTime() - startWall) / 1e9);
     }
 
+    /**
+     * Wideband geometries under test. Normally just the shipped one -- add rows to re-open the
+     * grid, at one wideband resample each.
+     *
+     * <p>Oversampling was measured across 420 kHz/4 up to 1050 kHz/10, crossed with several
+     * channel-filter cutoffs, and it changes nothing: the spread across geometries is inside
+     * run-to-run noise and the cutoff ranking is identical in every window. The decimating FIR
+     * ahead of the /oversample drop keeps a fixed 63 taps, so its transition band scales with the
+     * window rate, but even at oversample 10 its passband edge stays well outside the channel
+     * filter and never binds. 420 kHz / 4 is the default: same decodes, least CPU.
+     */
+    static List<Window> windows() {
+        return List.of(new Window("os4", 420_000, 4));
+    }
+
     static List<Cfg> configs() {
+        Vdl2MatchedFilter.Config filter = Vdl2MatchedFilter.Config.defaults();
+        float thr = DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD;
+        float a = DumpVdl2ChannelProcessor.DEFAULT_DFDD_ALPHA;
         List<Cfg> c = new ArrayList<>();
-        c.add(new Cfg("A 8500/47 default", Vdl2MatchedFilter.Config.defaults(), 4.0f));
-        c.add(new Cfg("B 8500/63", new Vdl2MatchedFilter.Config(8500f, 63), 4.0f));
-        c.add(new Cfg("C 8250/47", new Vdl2MatchedFilter.Config(8250f, 47), 4.0f));
-        c.add(new Cfg("D 8750/47", new Vdl2MatchedFilter.Config(8750f, 47), 4.0f));
-        c.add(new Cfg("E 9500/47 (old default)", new Vdl2MatchedFilter.Config(9500f, 47), 4.0f));
-        c.add(new Cfg("F 8500/31", new Vdl2MatchedFilter.Config(8500f, 31), 4.0f));
-        c.add(new Cfg("G 8500/47 thr3", Vdl2MatchedFilter.Config.defaults(), 3.0f));
-        c.add(new Cfg("H filter disabled", new Vdl2MatchedFilter.Config(8500f, 0), 4.0f));
+        // The shipped default against the neighbourhood of every knob that still has one. Edit
+        // freely -- this list is the experiment, not an interface. One cell runs per thread, so a
+        // sweep can be as wide as the machine has cores before it costs any extra wall time.
+        c.add(new Cfg("default", filter, thr, a));
+        c.add(new Cfg("a0.70", filter, thr, 0.70f));
+        c.add(new Cfg("a0.80", filter, thr, 0.80f));
+        c.add(new Cfg("a0.00_plain", filter, thr, 0.00f));
+        c.add(new Cfg("cut7000", new Vdl2MatchedFilter.Config(7000f, 63), thr, a));
+        c.add(new Cfg("cut7750", new Vdl2MatchedFilter.Config(7750f, 63), thr, a));
+        c.add(new Cfg("cut8500_pre0722", new Vdl2MatchedFilter.Config(8500f, 63), thr, a));
+        c.add(new Cfg("thr3.0", filter, 3.0f, a));
         return c;
     }
 

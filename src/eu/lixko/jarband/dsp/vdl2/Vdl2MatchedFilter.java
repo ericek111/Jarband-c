@@ -4,29 +4,28 @@ import java.util.Locale;
 
 /**
  * Receive channel filter for the dumpvdl2-style D8PSK demodulator: a short linear-phase
- * windowed-sinc low-pass applied to the decimated 105 kHz complex stream, just before the
- * symbol phase decision.
+ * windowed-sinc low-pass on the decimated 105 kHz stream, just before the symbol phase decision.
+ * dumpvdl2 channelises with only a 2-pole Chebyshev IIR, whose non-linear phase and gentle
+ * roll-off leak out-of-band noise into that decision, so this filter is where essentially all of
+ * the decode-rate gain over dumpvdl2 comes from.
  *
- * <p>dumpvdl2 itself channelises with only a 2-pole Chebyshev IIR, which has non-linear phase
- * near cutoff and a gentle roll-off, so it leaks a lot of out-of-band noise into the
- * single-sample phase decision. This filter is where essentially all of the decode-rate gain
- * over dumpvdl2 comes from -- removing it costs about 25% of decoded frames.
+ * <p>It is not, and must not become, a matched filter: the transmit chain is full raised-cosine,
+ * Nyquist at the transmitter, so an RRC receive filter multiplies RC*RRC, breaks the Nyquist
+ * property and injects heavy ISI. Measured on real signal it more than halved decode yield.
  *
- * <p>The passband is deliberately <em>flat across the whole ~8.4 kHz VDL2 signal band</em> with
- * a sharp cut just past it: it rejects noise and adjacent channels without reshaping the pulse.
- * A true matched filter (root-raised-cosine) is <em>not</em> used, because this transmit chain is
- * full raised-cosine (Nyquist at the transmitter); an RRC receive filter would multiply RC*RRC,
- * break the Nyquist property and inject heavy ISI -- measured on real signal, it collapsed decode
- * yield to under 40% of baseline.
+ * <p>The cutoff does sit inside the signal band, which is not a mistake. It belongs just past the
+ * signal edge while each symbol is referenced against one preceding sample, but an averaged
+ * reference (see {@code DumpVdl2ChannelProcessor#DEFAULT_DFDD_ALPHA}) is far less noise-limited,
+ * and narrow filtering correlates noise between a symbol and the neighbours its reference is built
+ * from, so part of it cancels. Cutoff and reference are coupled -- re-measure one after the other.
  *
- * <p>Measured on a fixed capture, the cutoff optimum sits at 8500 Hz -- just above the VDL2
- * raised-cosine signal edge at Rs*(1+alpha)/2 = 8.4 kHz, which is exactly where theory puts it.
- * It falls away on both sides (8000 and 9500 both lose ~0.4%). Taps below ~47 lose about 2-3%;
- * 63 is marginally ahead of 47 and costs almost nothing. Cost is ~10 MMAC/s per channel.
+ * <p>The optimum is a plateau and the default is its upper edge, not its centre: the curve is
+ * asymmetric, so erring wide costs a little while erring narrow past the knee collapses into ISI.
+ * Taps below ~47 lose a few percent; 63 matches 95 and costs almost nothing.
  */
 public final class Vdl2MatchedFilter {
 
-    public static final float DEFAULT_CUTOFF_HZ = 8_500.0f;
+    public static final float DEFAULT_CUTOFF_HZ = 7_500.0f;
     public static final int DEFAULT_TAPS = 63;
 
     /** {@code taps} of 0 disables the filter entirely; only benchmarks should do that. */

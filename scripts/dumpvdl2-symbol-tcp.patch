@@ -1,8 +1,8 @@
 diff --git a/src/input-raw_frames_file.c b/src/input-raw_frames_file.c
-index aafbde8..bbba4d5 100644
+index aafbde8..de42262 100644
 --- a/src/input-raw_frames_file.c
 +++ b/src/input-raw_frames_file.c
-@@ -20,15 +20,167 @@
+@@ -20,15 +20,206 @@
  #include <stdint.h>
  #include <stdio.h>                  // FILE, fopen, fclose, fread
  #include <string.h>                 // memcpy
@@ -25,11 +25,15 @@ index aafbde8..bbba4d5 100644
 +#define SYMBOL_STREAM_VERSION 1
 +#define SYMBOL_HEADER_LEN 30
 +#define SYMBOL_MAX_BATCH 512
++#define SYMBOL_FLAG_BURST_START 1
++#define SYMBOL_DEBUG_LIMIT 200
 +
 +typedef struct {
 +	uint32_t freq;
 +	vdl2_channel_t *channel;
 +} symbol_channel_t;
++
++static int symbol_debug_left = SYMBOL_DEBUG_LIMIT;
 +
 +static uint32_t read_u32_be(uint8_t const *p) {
 +	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
@@ -61,6 +65,14 @@ index aafbde8..bbba4d5 100644
 +		done += (size_t)n;
 +	}
 +	return done == len ? 1 : 0;
++}
++
++static void send_decoder_idle(int fd, uint32_t freq) {
++	uint8_t msg[5];
++	uint32_t be_freq = htonl(freq);
++	msg[0] = 'I';
++	memcpy(msg + 1, &be_freq, sizeof(be_freq));
++	(void)write(fd, msg, sizeof(msg));
 +}
 +
 +static int listen_one(char const *spec) {
@@ -99,6 +111,7 @@ index aafbde8..bbba4d5 100644
 +	if(*num_channels >= 64) return NULL;
 +	vdl2_channel_t *v = vdl2_channel_init(freq, freq, SYMBOL_RATE * SPS, 1);
 +	if(v == NULL) return NULL;
++	v->decoder_state = DEC_IDLE;
 +	channels[*num_channels].freq = freq;
 +	channels[*num_channels].channel = v;
 +	(*num_channels)++;
@@ -126,6 +139,10 @@ index aafbde8..bbba4d5 100644
 +}
 +
 +static int process_symbol_stream(char const *spec) {
++	if(rs_init() < 0) {
++		fprintf(stderr, "Failed to initialize RS codec\n");
++		return 3;
++	}
 +	int fd = listen_one(spec);
 +	if(fd < 0) return 2;
 +	uint8_t magic[4], version;
@@ -146,11 +163,18 @@ index aafbde8..bbba4d5 100644
 +		float nf_power_dbfs = read_f32_be(header + 16);
 +		float ppm_error = read_f32_be(header + 20);
 +		uint16_t count = read_u16_be(header + 24);
++		uint32_t flags = read_u32_be(header + 26);
 +		if(count > sizeof(symbols) || read_exact(fd, symbols, count) != 1) break;
 +		vdl2_channel_t *v = symbol_channel(channels, &num_channels, freq);
 +		if(v == NULL) continue;
-+		if(v->decoder_state == DEC_IDLE) {
++		if(flags & SYMBOL_FLAG_BURST_START) {
 +			decoder_reset_for_symbols(v, unix_millis, frame_power_dbfs, nf_power_dbfs, ppm_error);
++			if(symbol_debug_left > 0) {
++				fprintf(stderr, "Jarband symbol burst %.3f MHz: count=%u pwr=%.1f nf=%.1f ppm=%.1f\n",
++						freq / 1000000.0, count, frame_power_dbfs, nf_power_dbfs, ppm_error);
++			}
++		} else if(v->decoder_state == DEC_IDLE) {
++			continue;
 +		} else {
 +			update_symbol_metadata(v, unix_millis, frame_power_dbfs, nf_power_dbfs, ppm_error);
 +		}
@@ -158,10 +182,25 @@ index aafbde8..bbba4d5 100644
 +			uint8_t symbol = symbols[i] & 0x07;
 +			if(bitstream_append_msbfirst(v->bs, &symbol, 1, BPS) < 0) {
 +				v->decoder_state = DEC_IDLE;
++				send_decoder_idle(fd, freq);
 +				break;
 +			}
 +			if(v->bs->end - v->bs->start >= v->requested_bits) {
++				enum decoder_states before_state = v->decoder_state;
++				uint32_t before_requested = v->requested_bits;
++				uint32_t before_available = v->bs->end - v->bs->start;
 +				decode_vdl2_burst(v);
++				if(symbol_debug_left > 0) {
++					fprintf(stderr, "Jarband symbol decode %.3f MHz: state %d avail=%u req=%u -> state %d req=%u "
++							"datalen=%u syndrome=%u fec=%u blocks=%u\n",
++							freq / 1000000.0, before_state, before_available, before_requested,
++							v->decoder_state, v->requested_bits, v->datalen, v->syndrome, v->fec_octets, v->num_blocks);
++					symbol_debug_left--;
++				}
++				if(v->decoder_state == DEC_IDLE) {
++					send_decoder_idle(fd, freq);
++					break;
++				}
 +			}
 +		}
 +	}
@@ -171,7 +210,7 @@ index aafbde8..bbba4d5 100644
  
  static int process_frame(uint8_t *buf, size_t len) {
  	ASSERT(buf != NULL);
-@@ -108,6 +260,9 @@ static int input_raw_frames_file_process_unbuffered(FILE* fh) {
+@@ -108,6 +299,9 @@ static int input_raw_frames_file_process_unbuffered(FILE* fh) {
  
  int input_raw_frames_file_process(char const *file) {
  	ASSERT(file != NULL);

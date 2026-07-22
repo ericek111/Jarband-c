@@ -22,8 +22,8 @@ public final class Vdl2Processor implements AutoCloseable {
     // The channels span only 300 kHz, so 420 kHz (4 x 105 kHz) covers them with margin.
     // A wider window costs per-channel CPU without buying anything -- the wideband resample
     // itself is bound by the SDR input rate, not by the output width.
-    public static final int DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ = 1_050_000;
-    public static final int DUMPVDL2_DEFAULT_OVERSAMPLE = 10;
+    public static final int DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ = 420_000;
+    public static final int DUMPVDL2_DEFAULT_OVERSAMPLE = 4;
 
     public interface IqSink {
         void accept(MemorySegment samples, int sampleCount);
