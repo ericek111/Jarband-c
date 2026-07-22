@@ -236,6 +236,21 @@ public class LiquidDsp {
         return (MemorySegment) NativeUtils.call(firfilt_crcf_create_kaiser, n, fc, As, mu);
     }
 
+    private static ApiMethod firfilt_crcf_create = new ApiMethod("firfilt_crcf_create", FunctionDescriptor.of(
+        ValueLayout.ADDRESS,
+        ValueLayout.ADDRESS,
+        ValueLayout.JAVA_INT
+    ));
+    /**
+     * Create a FIR filter from an explicit real tap array.
+     * @param h taps (native float array)
+     * @param n number of taps
+     * @return filter object
+     */
+    public static MemorySegment firfilt_crcf_create(MemorySegment h, int n) {
+        return (MemorySegment) NativeUtils.call(firfilt_crcf_create, h, n);
+    }
+
     private static ApiMethod firfilt_crcf_destroy = new ApiMethod("firfilt_crcf_destroy", FunctionDescriptor.of(
         ValueLayout.JAVA_INT,
         ValueLayout.ADDRESS

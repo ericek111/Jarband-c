@@ -19,13 +19,15 @@ import java.util.Locale;
  * break the Nyquist property and inject heavy ISI -- measured on real signal, it collapsed decode
  * yield to under 40% of baseline.
  *
- * <p>Measured on a fixed capture: cutoff is a broad plateau (9000-10500 Hz within 0.5%), while
- * fewer than ~47 taps loses about 2%. Cost is ~10 MMAC/s per channel.
+ * <p>Measured on a fixed capture, the cutoff optimum sits at 8500 Hz -- just above the VDL2
+ * raised-cosine signal edge at Rs*(1+alpha)/2 = 8.4 kHz, which is exactly where theory puts it.
+ * It falls away on both sides (8000 and 9500 both lose ~0.4%). Taps below ~47 lose about 2-3%;
+ * 63 is marginally ahead of 47 and costs almost nothing. Cost is ~10 MMAC/s per channel.
  */
 public final class Vdl2MatchedFilter {
 
-    public static final float DEFAULT_CUTOFF_HZ = 9_500.0f;
-    public static final int DEFAULT_TAPS = 47;
+    public static final float DEFAULT_CUTOFF_HZ = 8_500.0f;
+    public static final int DEFAULT_TAPS = 63;
 
     /** {@code taps} of 0 disables the filter entirely; only benchmarks should do that. */
     public record Config(float cutoffHz, int taps) {

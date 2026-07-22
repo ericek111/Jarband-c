@@ -502,6 +502,23 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private record SlicedSymbol(int symbol, float phase, float power, float residualSymbols, float quality) {
     }
 
+    /**
+     * Dot product of reversed taps against a duplicated history buffer. Writing every sample twice
+     * (at i and i+n) makes the newest-n window a contiguous run, so this is a straight stride-1
+     * loop over two arrays with no circular-wrap branch -- which the JIT can auto-vectorise.
+     *
+     * <p>Deliberately plain Java rather than the Vector API: {@code jdk.incubator.vector} is not
+     * resolved when the shaded jar is launched from the classpath, so using it explicitly would
+     * make the demodulator throw NoClassDefFoundError unless every launch passes --add-modules.
+     */
+    private static float dotRe(float[] taps, float[] hist, int from, int n) {
+        float sum = 0.0f;
+        for (int i = 0; i < n; i++) {
+            sum += taps[i] * hist[from + i];
+        }
+        return sum;
+    }
+
     // Symmetric linear-phase complex FIR (same real taps applied to I and Q) running at the
     // 105 kHz demod rate. accept() pushes a sample and returns the filtered real part; imag()
     // returns the imaginary part computed by the same call.
@@ -513,37 +530,36 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         private int pos;
         private float outImag;
 
-        ComplexFir(float[] taps) {
-            this.taps = taps.clone();
-            this.length = taps.length;
-            this.histRe = new float[length];
-            this.histIm = new float[length];
+        ComplexFir(float[] source) {
+            this.length = source.length;
+            this.taps = reversed(source);
+            this.histRe = new float[length * 2];
+            this.histIm = new float[length * 2];
         }
 
         float accept(float re, float im) {
             histRe[pos] = re;
+            histRe[pos + length] = re;
             histIm[pos] = im;
-            float accRe = 0.0f;
-            float accIm = 0.0f;
-            int idx = pos;
-            for (int k = 0; k < length; k++) {
-                float c = taps[k];
-                accRe += c * histRe[idx];
-                accIm += c * histIm[idx];
-                if (--idx < 0) {
-                    idx = length - 1;
-                }
-            }
+            histIm[pos + length] = im;
             if (++pos == length) {
                 pos = 0;
             }
-            outImag = accIm;
-            return accRe;
+            outImag = dotRe(taps, histIm, pos, length);
+            return dotRe(taps, histRe, pos, length);
         }
 
         float imag() {
             return outImag;
         }
+    }
+
+    private static float[] reversed(float[] h) {
+        float[] r = new float[h.length];
+        for (int i = 0; i < h.length; i++) {
+            r[i] = h[h.length - 1 - i];
+        }
+        return r;
     }
 
     // Linear-phase complex FIR evaluated only at decimation instants (polyphase decimator):
@@ -556,42 +572,31 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         private int pos;
         private float outImag;
 
-        ComplexFirDecimator(float[] taps) {
-            this.taps = taps.clone();
-            this.length = taps.length;
-            this.histRe = new float[length];
-            this.histIm = new float[length];
+        ComplexFirDecimator(float[] source) {
+            this.length = source.length;
+            this.taps = reversed(source);
+            this.histRe = new float[length * 2];
+            this.histIm = new float[length * 2];
         }
 
         void push(float re, float im) {
             histRe[pos] = re;
+            histRe[pos + length] = re;
             histIm[pos] = im;
+            histIm[pos + length] = im;
             if (++pos == length) {
                 pos = 0;
             }
         }
 
         float compute() {
-            int idx = pos - 1;
-            if (idx < 0) {
-                idx = length - 1;
-            }
-            float accRe = 0.0f;
-            float accIm = 0.0f;
-            for (int k = 0; k < length; k++) {
-                float c = taps[k];
-                accRe += c * histRe[idx];
-                accIm += c * histIm[idx];
-                if (--idx < 0) {
-                    idx = length - 1;
-                }
-            }
-            outImag = accIm;
-            return accRe;
+            outImag = dotRe(taps, histIm, pos, length);
+            return dotRe(taps, histRe, pos, length);
         }
 
         float imag() {
             return outImag;
         }
     }
+
 }

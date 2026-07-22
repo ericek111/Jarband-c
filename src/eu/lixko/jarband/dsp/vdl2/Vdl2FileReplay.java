@@ -43,9 +43,9 @@ public final class Vdl2FileReplay {
         }
         double inputRate = Double.parseDouble(argStr(args, "rate", "8000000"));
         double inputCenter = Double.parseDouble(argStr(args, "center", "133500005"));
-        int windowCenter = Integer.parseInt(argStr(args, "windowcenter", "136990000"));
-        int windowRate = Integer.parseInt(argStr(args, "windowrate", "1050000"));
-        int oversample = Integer.parseInt(argStr(args, "oversample", "10"));
+        int windowCenter = Integer.parseInt(argStr(args, "windowcenter", String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ)));
+        int windowRate = Integer.parseInt(argStr(args, "windowrate", String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ)));
+        int oversample = Integer.parseInt(argStr(args, "oversample", String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_OVERSAMPLE)));
         double maxSeconds = Double.parseDouble(argStr(args, "seconds", "0"));   // 0 = whole file
         double skipSeconds = Double.parseDouble(argStr(args, "skip", "0"));
         int basePort = Integer.parseInt(argStr(args, "baseport", "45510"));
@@ -53,7 +53,9 @@ public final class Vdl2FileReplay {
         List<Integer> freqs = List.of(136_675_000, 136_725_000, 136_775_000, 136_825_000,
                 136_875_000, 136_900_000, 136_975_000);
 
-        List<Cfg> configs = configs();
+        boolean noChan = argStr(args, "nochan", "0").equals("1");
+        boolean noWide = argStr(args, "nowide", "0").equals("1");
+        List<Cfg> configs = noChan ? List.of() : configs();
 
         System.out.printf(Locale.ROOT, "Replay %s  rate=%.0f center=%.0f -> window %d @ %d, %d channels%n",
                 file, inputRate, inputCenter, windowCenter, windowRate, freqs.size());
@@ -80,7 +82,7 @@ public final class Vdl2FileReplay {
         }
 
         java.util.concurrent.ExecutorService pool =
-                java.util.concurrent.Executors.newFixedThreadPool(configs.size());
+                java.util.concurrent.Executors.newFixedThreadPool(Math.max(1, configs.size()));
 
         long nanosBase = System.nanoTime();
         long firstSampleIndex = 0;
@@ -115,6 +117,7 @@ public final class Vdl2FileReplay {
                 NativeSampleBlock block = new NativeSampleBlock(
                         MemorySegment.ofArray(floats), complex, firstSampleIndex, capturedNanos);
 
+                if (noWide) { firstSampleIndex += complex; totalSamples += complex; continue; }
                 Vdl2WidebandResampler.Result r = wideband.process(block);
                 // Config sets are fully independent (own channel state, own symbol socket),
                 // so fan them out across cores; the shared wideband result is read-only here.
@@ -161,14 +164,14 @@ public final class Vdl2FileReplay {
 
     static List<Cfg> configs() {
         List<Cfg> c = new ArrayList<>();
-        c.add(new Cfg("A production default", Vdl2MatchedFilter.Config.defaults(), 4.0f));
-        c.add(new Cfg("B cutoff 9000", new Vdl2MatchedFilter.Config(9000f, 47), 4.0f));
-        c.add(new Cfg("C cutoff 10000", new Vdl2MatchedFilter.Config(10000f, 47), 4.0f));
-        c.add(new Cfg("D taps 63", new Vdl2MatchedFilter.Config(9500f, 63), 4.0f));
-        c.add(new Cfg("E taps 31", new Vdl2MatchedFilter.Config(9500f, 31), 4.0f));
-        c.add(new Cfg("F thr 3.0", Vdl2MatchedFilter.Config.defaults(), 3.0f));
-        c.add(new Cfg("G thr 6.0", Vdl2MatchedFilter.Config.defaults(), 6.0f));
-        c.add(new Cfg("H filter disabled", new Vdl2MatchedFilter.Config(9500f, 0), 4.0f));
+        c.add(new Cfg("A 8500/47 default", Vdl2MatchedFilter.Config.defaults(), 4.0f));
+        c.add(new Cfg("B 8500/63", new Vdl2MatchedFilter.Config(8500f, 63), 4.0f));
+        c.add(new Cfg("C 8250/47", new Vdl2MatchedFilter.Config(8250f, 47), 4.0f));
+        c.add(new Cfg("D 8750/47", new Vdl2MatchedFilter.Config(8750f, 47), 4.0f));
+        c.add(new Cfg("E 9500/47 (old default)", new Vdl2MatchedFilter.Config(9500f, 47), 4.0f));
+        c.add(new Cfg("F 8500/31", new Vdl2MatchedFilter.Config(8500f, 31), 4.0f));
+        c.add(new Cfg("G 8500/47 thr3", Vdl2MatchedFilter.Config.defaults(), 3.0f));
+        c.add(new Cfg("H filter disabled", new Vdl2MatchedFilter.Config(8500f, 0), 4.0f));
         return c;
     }
 

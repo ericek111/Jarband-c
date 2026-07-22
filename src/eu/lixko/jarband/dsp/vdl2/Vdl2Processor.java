@@ -15,7 +15,13 @@ import eu.lixko.jarband.capture.NativeSampleBlock;
 public final class Vdl2Processor implements AutoCloseable {
     private static final double VDL2_CHANNEL_GUARD_HZ = 15_000.0;
     private static final boolean LOG_PER_CHANNEL_STATS = false;
-    public static final int DUMPVDL2_DEFAULT_CENTER_HZ = 136_990_000;
+    // Midpoint of the default channel list. Centring the window on the channels (rather than
+    // offset from them) keeps every channel in the flat part of the resampler passband and
+    // minimises the per-channel NCO offset.
+    public static final int DUMPVDL2_DEFAULT_CENTER_HZ = 136_825_000;
+    // The channels span only 300 kHz, so 420 kHz (4 x 105 kHz) covers them with margin.
+    // A wider window costs per-channel CPU without buying anything -- the wideband resample
+    // itself is bound by the SDR input rate, not by the output width.
     public static final int DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ = 1_050_000;
     public static final int DUMPVDL2_DEFAULT_OVERSAMPLE = 10;
 
