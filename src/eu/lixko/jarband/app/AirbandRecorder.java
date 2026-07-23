@@ -63,7 +63,7 @@ public final class AirbandRecorder {
         var captureQueue = new ArrayBlockingQueue<NativeSampleBlock>(8);
         var capture = new SoapyCaptureReader(
                 new SoapyCaptureReader.Settings(config.soapyArgs(), config.sampleRateHz(),
-                        config.centerFrequencyHz(), config.gains()),
+                        config.centerFrequencyHz(), config.gains(), config.streamArgs()),
                 captureQueue);
         Thread captureThread = null;
         Thread channelizerThread = null;

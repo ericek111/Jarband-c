@@ -10,6 +10,7 @@ import eu.lixko.jsoapy.soapy.Converters;
 import eu.lixko.jsoapy.soapy.Errors_h;
 import eu.lixko.jsoapy.soapy.SoapySDRDevice;
 import eu.lixko.jsoapy.soapy.SoapySDRDeviceDirection;
+import eu.lixko.jsoapy.soapy.SoapySDRKwargs;
 import eu.lixko.jsoapy.soapy.SoapySDRStream;
 import eu.lixko.jsoapy.soapy.StreamFormat;
 import eu.lixko.jsoapy.util.NativeUtils;
@@ -45,7 +46,7 @@ public final class SoapyCaptureReader implements Runnable {
             device.setGain(SoapySDRDeviceDirection.RX, 0, gain.getKey(), gain.getValue());
         }
 
-        SoapySDRStream stream = device.setupStream(SoapySDRDeviceDirection.RX, StreamFormat.CS16, null, null);
+        SoapySDRStream stream = openStream(device);
         var converter = Converters.getFunction(stream.getNativeFormat(0).format(), StreamFormat.CF32);
         stream.activateStream();
         long firstSample = 0;
@@ -79,6 +80,22 @@ public final class SoapyCaptureReader implements Runnable {
                 emitPendingBlock(true);
             }
             output.offer(NativeSampleBlock.POISON);
+        }
+    }
+
+    private SoapySDRStream openStream(SoapySDRDevice device) {
+        Map<String, String> streamArgs = settings.streamArgs();
+        if (streamArgs == null || streamArgs.isEmpty()) {
+            return device.setupStream(SoapySDRDeviceDirection.RX, StreamFormat.CS16, null, null);
+        }
+        // getStreamArgsInfo() advertises the accepted keys (e.g. "transfer" -> "BULK").
+        // The driver copies these during setupStream, so the kwargs can be freed right after.
+        System.out.println("SDR stream args: " + streamArgs);
+        try (SoapySDRKwargs kwargs = new SoapySDRKwargs()) {
+            for (var arg : streamArgs.entrySet()) {
+                kwargs.set(arg.getKey(), arg.getValue());
+            }
+            return device.setupStream(SoapySDRDeviceDirection.RX, StreamFormat.CS16, null, kwargs);
         }
     }
 
@@ -129,5 +146,6 @@ public final class SoapyCaptureReader implements Runnable {
         pendingSampleCount = 0;
     }
 
-    public record Settings(String args, double sampleRateHz, double centerFrequencyHz, Map<String, Double> gains) {}
+    public record Settings(String args, double sampleRateHz, double centerFrequencyHz,
+            Map<String, Double> gains, Map<String, String> streamArgs) {}
 }

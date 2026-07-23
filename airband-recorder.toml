@@ -1,7 +1,12 @@
 [sdr]
-args = "remote=10.0.34.40,remote:prot=tcp"
+args = ""
 sample_rate_hz = 8_000_000.0
 center_frequency_hz = 133_500_005.0
+
+# Extra args for the Soapy RX stream; valid keys come from the driver's
+# getStreamArgsInfo(). Omit the table to use the driver defaults.
+[sdr.stream_args]
+transfer = "BULK"
 
 [gains]
 LNA = 0.0
@@ -22,14 +27,14 @@ output_directory = "recordings"
 # 8000 gives narrowband speech; 16000 keeps more upper-frequency audio.
 sample_rate_hz = 8000
 bitrate_bps = 16000
-frame_millis = 40
+frame_millis = 80
 complexity = 8
 
 [squelch]
-open_db = 18.0
+open_db = 16.0
 close_db = 18.0
 # A carrier must stay above threshold this long before the utterance opens.
-open_confirm_millis = 30
+open_confirm_millis = 20
 # Audio is delayed this long so the recorder can trim the end of a transmission.
 close_lookahead_millis = 100
 # Small lead-in saved before the confirmed carrier rise.
@@ -52,11 +57,9 @@ enabled = true
 # Shared resample window, also used by the raw I/Q benchmark stream (stock dumpvdl2 run on
 # that stream needs --oversample 4 to match). Centred on the midpoint of frequencies_hz and
 # only as wide as their span needs: the channels occupy 300 kHz, so 420 kHz = 4 x 105 kHz
-# covers them with margin. Widening this costs per-channel CPU and buys nothing -- the
-# wideband resample is bound by the SDR input rate, not the output width.
-# If you change frequencies_hz to a wider spread, widen this (startup warns if any channel
-# falls outside) -- window_sample_rate_hz must stay oversample x 105000.
+# covers them with margin.
 window_center_hz = 136_825_000
+# must stay oversample * 105000
 window_sample_rate_hz = 420_000
 oversample = 4
 # Preamble sync error threshold. Measured: 2-4 is a flat plateau, but looser is very
@@ -64,14 +67,10 @@ oversample = 4
 # deaf to real bursts until the burst tracker rejects the header.
 sync_threshold = 4.0
 max_ppm = 0.0
-# Linear-phase FIR channel filter on the decimated 105 kHz stream. This is where the gain
-# over dumpvdl2 comes from -- disabling it costs roughly a quarter of decoded frames.
-# The cutoff sits inside the ~8.4 kHz VDL2 signal band on purpose. It belongs just past the
-# signal edge while each symbol is referenced against the single preceding sample; now that
-# the reference is averaged over several symbols, trading a little ISI for less noise wins.
-# The optimum is a plateau and this is its upper edge, not its centre: the curve is asymmetric,
-# so erring wide costs little while erring narrow past the knee collapses into ISI.
-# Fewer than ~47 taps loses a few percent.
+# Linear-phase FIR channel filter on the decimated 105 kHz stream -- the main source of the
+# gain over dumpvdl2. The cutoff sits just inside the ~8.4 kHz VDL2 band on purpose, trading a
+# little ISI for less noise; 7000-7500 Hz is a flat optimum and this is its upper edge, so err
+# wide, not narrow -- too narrow collapses into ISI. Fewer than ~47 taps costs a few percent.
 channel_filter_cutoff_hz = 7500
 channel_filter_taps = 63
 

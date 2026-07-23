@@ -23,6 +23,9 @@ public record AirbandConfig(
         String soapyArgs,
         double sampleRateHz,
         double centerFrequencyHz,
+        // Extra key/value pairs passed to SoapySDRDevice_setupStream. Accepted keys come
+        // from the driver's getStreamArgsInfo(); e.g. "transfer" -> "BULK".
+        Map<String, String> streamArgs,
         Map<String, Double> gains,
         List<Double> merge25kHzFrequencies,
         List<String> skipChannels,
@@ -68,6 +71,7 @@ public record AirbandConfig(
             "remote=10.0.34.40,remote:prot=tcp",
             8_000_000.0,
             133_000_005.0,
+            Map.of(),
             Map.of("LNA", 1d, "Baseband", 23d, "Mixer", 0d, "Mixbuffer", 0d),
             List.of(),
             List.of(),
@@ -127,6 +131,7 @@ public record AirbandConfig(
                 string(toml, "sdr.args", DEFAULTS.soapyArgs),
                 number(toml, "sdr.sample_rate_hz", DEFAULTS.sampleRateHz),
                 number(toml, "sdr.center_frequency_hz", DEFAULTS.centerFrequencyHz),
+                stringMap(toml.getTable("sdr.stream_args"), DEFAULTS.streamArgs),
                 gains(toml.getTable("gains"), DEFAULTS.gains),
                 frequencies(toml.getArray("channels.merge_25khz")),
                 strings(toml.getArray("channels.skip")),
@@ -184,6 +189,31 @@ public record AirbandConfig(
         return new Vdl2MatchedFilter.Config(
                 (float) number(toml, "vdl2.channel_filter_cutoff_hz", fallback.cutoffHz()),
                 (int) number(toml, "vdl2.channel_filter_taps", fallback.taps()));
+    }
+
+    private static Map<String, String> stringMap(TomlTable table, Map<String, String> fallback) {
+        if (table == null) {
+            return fallback;
+        }
+        var map = new LinkedHashMap<String, String>();
+        for (String key : table.keySet()) {
+            Object value = table.get(key);
+            if (value == null) {
+                continue;
+            }
+            map.put(key, stringValue(value));
+        }
+        return Map.copyOf(map);
+    }
+
+    private static String stringValue(Object value) {
+        return switch (value) {
+            case String s -> s;
+            case Boolean b -> b.toString();
+            case Long l -> l.toString();
+            case Double d -> d.toString();
+            default -> String.valueOf(value);
+        };
     }
 
     private static Map<String, Double> gains(TomlTable table, Map<String, Double> fallback) {
