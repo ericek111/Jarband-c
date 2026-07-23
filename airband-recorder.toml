@@ -1,7 +1,7 @@
 [sdr]
 args = "remote=10.0.34.40,remote:prot=tcp"
 sample_rate_hz = 8_000_000.0
-center_frequency_hz = 133_000_005.0
+center_frequency_hz = 133_500_005.0
 
 [gains]
 LNA = 0.0
@@ -10,20 +10,89 @@ Mixer = 1.0
 Mixbuffer = 0.0
 
 [channels]
-# Frequencies are in Hz and matched to the nearest PFB bin.
+# merge_25khz entries are frequencies in Hz. skip entries are airband channel identifiers matching the recording folder/UI names, for example "133.880".
+# 134.025, 134.475, 130.050
 merge_25khz = []
-skip = [ 133_000_000 ]
+skip = [ "130.005", "133.505", "136.680", "136.730", "136.765", "136.780", "136.785", "136.815", "136.830", "136.880", "136.905", "136.980" ]
 
 [recording]
 output_directory = "recordings"
 
 [opus]
 # 8000 gives narrowband speech; 16000 keeps more upper-frequency audio.
-sample_rate_hz = 16000
-bitrate_bps = 24000
-frame_millis = 20
-complexity = 5
+sample_rate_hz = 8000
+bitrate_bps = 16000
+frame_millis = 40
+complexity = 8
+
+[squelch]
+open_db = 18.0
+close_db = 18.0
+# A carrier must stay above threshold this long before the utterance opens.
+open_confirm_millis = 30
+# Audio is delayed this long so the recorder can trim the end of a transmission.
+close_lookahead_millis = 100
+# Small lead-in saved before the confirmed carrier rise.
+preroll_millis = 80
 
 [debug]
 waterfall = false
 channel_waterfall = false
+# Per-configured-frequency VDL2 power waterfall after tuning and channel filtering.
+vdl2_waterfall = false
+
+[web]
+enabled = true
+host = "0.0.0.0"
+port = 8080
+recent_channel_limit = 32
+
+[vdl2]
+enabled = true
+# Shared resample window, also used by the raw I/Q benchmark stream (stock dumpvdl2 run on
+# that stream needs --oversample 4 to match). Centred on the midpoint of frequencies_hz and
+# only as wide as their span needs: the channels occupy 300 kHz, so 420 kHz = 4 x 105 kHz
+# covers them with margin. Widening this costs per-channel CPU and buys nothing -- the
+# wideband resample is bound by the SDR input rate, not the output width.
+# If you change frequencies_hz to a wider spread, widen this (startup warns if any channel
+# falls outside) -- window_sample_rate_hz must stay oversample x 105000.
+window_center_hz = 136_825_000
+window_sample_rate_hz = 420_000
+oversample = 4
+# Preamble sync error threshold. Measured: 2-4 is a flat plateau, but looser is very
+# destructive (12 loses ~38% of frames) because a false sync makes the demodulator
+# deaf to real bursts until the burst tracker rejects the header.
+sync_threshold = 4.0
+max_ppm = 0.0
+# Linear-phase FIR channel filter on the decimated 105 kHz stream. This is where the gain
+# over dumpvdl2 comes from -- disabling it costs roughly a quarter of decoded frames.
+# The cutoff sits inside the ~8.4 kHz VDL2 signal band on purpose. It belongs just past the
+# signal edge while each symbol is referenced against the single preceding sample; now that
+# the reference is averaged over several symbols, trading a little ISI for less noise wins.
+# The optimum is a plateau and this is its upper edge, not its centre: the curve is asymmetric,
+# so erring wide costs little while erring narrow past the knee collapses into ISI.
+# Fewer than ~47 taps loses a few percent.
+channel_filter_cutoff_hz = 7500
+channel_filter_taps = 63
+
+# 9 symbols gives dumpvdl2 the 25-bit VDL2 header as soon as possible.
+symbol_burst_start_flush_symbols = 9
+symbol_max_batch_millis = 25
+# Jarband only demodulates VDL2 symbols. dumpvdl2 receives the 3-bit
+# 8DPSK symbols and keeps burst length, FEC, framing and protocol decoding.
+output_host = "127.0.0.1"
+output_port = 45502
+# Optional reference stream for running dumpvdl2's built-in demodulator on the
+# exact same I/Q window.
+iq_stream_enabled = true
+iq_output_host = "127.0.0.1"
+iq_output_port = 21401
+frequencies_hz = [
+  136_675_000,
+  136_725_000,
+  136_775_000,
+  136_825_000,
+  136_875_000,
+  136_900_000,
+  136_975_000,
+]
