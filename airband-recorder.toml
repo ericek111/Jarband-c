@@ -3,10 +3,13 @@ args = ""
 sample_rate_hz = 8_000_000.0
 center_frequency_hz = 133_500_005.0
 
-# Extra args for the Soapy RX stream; valid keys come from the driver's
-# getStreamArgsInfo(). Omit the table to use the driver defaults.
+# Extra args for the Soapy RX stream; valid keys come from the driver's getStreamArgsInfo().
 [sdr.stream_args]
 transfer = "BULK"
+
+# Device settings applied via writeSetting; valid keys come from the driver's getSettingInfo().
+[sdr.settings]
+# example: biastee = "true"
 
 [gains]
 LNA = 0.0

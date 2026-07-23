@@ -45,6 +45,7 @@ public final class SoapyCaptureReader implements Runnable {
         for (var gain : settings.gains().entrySet()) {
             device.setGain(SoapySDRDeviceDirection.RX, 0, gain.getKey(), gain.getValue());
         }
+        applyDeviceSettings(device);
 
         SoapySDRStream stream = openStream(device);
         var converter = Converters.getFunction(stream.getNativeFormat(0).format(), StreamFormat.CF32);
@@ -80,6 +81,22 @@ public final class SoapyCaptureReader implements Runnable {
                 emitPendingBlock(true);
             }
             output.offer(NativeSampleBlock.POISON);
+        }
+    }
+
+    private void applyDeviceSettings(SoapySDRDevice device) {
+        Map<String, String> deviceSettings = settings.deviceSettings();
+        if (deviceSettings == null || deviceSettings.isEmpty()) {
+            return;
+        }
+        // Keys/values come from the driver's getSettingInfo() (SoapySDRDevice_writeSetting).
+        System.out.println("SDR device settings: " + deviceSettings);
+        for (var setting : deviceSettings.entrySet()) {
+            int rc = device.writeSetting(setting.getKey(), setting.getValue());
+            if (rc != 0) {
+                System.out.printf("SDR setting %s=%s failed (code %d)%n",
+                        setting.getKey(), setting.getValue(), rc);
+            }
         }
     }
 
@@ -147,5 +164,6 @@ public final class SoapyCaptureReader implements Runnable {
     }
 
     public record Settings(String args, double sampleRateHz, double centerFrequencyHz,
-            Map<String, Double> gains, Map<String, String> streamArgs) {}
+            Map<String, Double> gains, Map<String, String> streamArgs,
+            Map<String, String> deviceSettings) {}
 }
