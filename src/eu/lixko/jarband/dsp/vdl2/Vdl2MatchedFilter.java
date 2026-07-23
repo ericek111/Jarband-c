@@ -19,13 +19,16 @@ import java.util.Locale;
  * and narrow filtering correlates noise between a symbol and the neighbours its reference is built
  * from, so part of it cancels. Cutoff and reference are coupled -- re-measure one after the other.
  *
- * <p>The optimum is a plateau and the default is its upper edge, not its centre: the curve is
- * asymmetric, so erring wide costs a little while erring narrow past the knee collapses into ISI.
- * Taps below ~47 lose a few percent; 63 matches 95 and costs almost nothing.
+ * <p>The optimum is a plateau, measured at 6875-7375 Hz under the two-sided reference, and the
+ * default is its centre. Erring wide costs a little; erring narrow past the knee -- somewhere below
+ * 6875, with 6500 already down 1.7% -- collapses into ISI. The argmax inside the plateau is not
+ * stable: it lands at 7000 on one half of the reference capture and 7250 on the other, a few frames
+ * either way, so the centre is the only defensible point in it. Taps below ~47 lose a few percent;
+ * 63 matches 95 and costs almost nothing.
  */
 public final class Vdl2MatchedFilter {
 
-    public static final float DEFAULT_CUTOFF_HZ = 7_500.0f;
+    public static final float DEFAULT_CUTOFF_HZ = 7_100.0f;
     public static final int DEFAULT_TAPS = 63;
 
     /** {@code taps} of 0 disables the filter entirely; only benchmarks should do that. */

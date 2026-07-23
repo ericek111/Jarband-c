@@ -24,9 +24,46 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * that makes the reference survive longer makes more memory affordable. Re-measure it if the
      * front end changes. Past the optimum, error propagation takes over sharply.
      *
-     * @see #updateReference
+     * @see Reference
      */
     public static final float DEFAULT_DFDD_ALPHA = 0.75f;
+    /**
+     * Forgetting factor of the anticausal reference, and its gain relative to the causal one.
+     *
+     * <p>The backward half is the weaker of the two: it is built from first-pass decisions, which
+     * were themselves made against a one-sided reference. It measures that way -- decodes peak with
+     * it carrying about half the forward half's mass, and overweighting it loses. The window length
+     * itself is a broad plateau over 0.70-0.80.
+     *
+     * @see #decideOldest
+     */
+    public static final float DEFAULT_BACK_ALPHA = 0.75f;
+    public static final float DEFAULT_BACK_WEIGHT = 0.50f;
+    /**
+     * Symbols of decision delay, and so how far the anticausal reference reaches.
+     *
+     * <p>The measured curve rises and then falls: 2 -> 7646, 4 -> 7679, 6 -> 7694, 8 -> 7692,
+     * 12 -> 7707, 16 -> 7706, 24 -> 7686, 32 -> 7637, 64 -> 7530, 128 -> 7311. Reaching further is
+     * actively harmful, which is worth understanding before anyone raises it. The gain saturates
+     * because the backward weights decay as {@code backAlpha^(d-1)}, so past a dozen symbols there
+     * is almost nothing left to collect -- but the cost keeps growing, because the burst-length
+     * tracker runs on committed decisions and therefore learns the frame has ended this many
+     * symbols late. The demodulator stops searching while it is synced, so every extra symbol of
+     * delay is extra deafness on every acquisition, real or false.
+     *
+     * <p>That tension is also why this beats buffering the whole burst and re-deciding it (7706 vs
+     * 7700), despite having strictly less information: whole-burst buffering had to delimit the
+     * burst from the immediate decisions to avoid exactly this deafness, which meant a header the
+     * immediate decisions got wrong truncated the frame. Committing at a fixed short delay gets the
+     * better delimitation and the shorter occlusion at once, and costs ~1.5 ms of latency and a few
+     * hundred bytes rather than ~780 ms and 160 kB per channel.
+     */
+    public static final int DEFAULT_LOOKAHEAD = 16;
+    /**
+     * Largest burst the two-pass detector will buffer, in symbols. Also the runaway cut-off for the
+     * streaming detector, which has no buffer to bound it.
+     */
+    private static final int MAX_BURST_SYMBOLS = 8_192;
     /**
      * Taps for the linear-phase polyphase FIR that replaces dumpvdl2's 2-pole Chebyshev as the
      * anti-alias filter ahead of the /oversample decimation. 0 selects the legacy 2-pole.
@@ -68,6 +105,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final float syncThreshold;
     private final float maxPpm;
     private final float dfddAlpha;
+    private final Detector detector;
     private final float[] preambleY = new float[PREAMBLE_SYMBOLS * 2];
     private final boolean offsetTuning;
     private final int downmixDelta;
@@ -85,6 +123,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final float[] syncError = new float[PREAMBLE_SYMBOLS];
     private final float[] phaseError = new float[3];
     private final char[] headerSymbols = new char[9];
+    // Symbols in flight between the immediate decision and the delayed one, oldest first. Sized
+    // lookahead + 1, so it is a handful of symbols rather than a whole buffered burst.
+    private final int lookahead;
+    private final float[] ringRe;
+    private final float[] ringIm;
+    private final int[] ringSymbol;
+    private final long[] ringMillis;
 
     private State state;
     private int downmixPhase;
@@ -97,8 +142,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private int headerSymbolCount;
     private volatile boolean resetRequested;
     private float phaseDelta;
-    private float referenceRe;
-    private float referenceIm;
+    private final Reference reference = new Reference();
+    private final Reference leadReference = new Reference();
+    private float seedRe;
+    private float seedIm;
+    private int ringHead;
+    private int ringCount;
     private float previousRe;
     private float previousIm;
     private float previousPower;
@@ -127,13 +176,68 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                                     int oversample, float syncThreshold, float maxPpm,
                                     Vdl2MatchedFilter.Config matchedFilterConfig, Vdl2SymbolSink sink) {
         this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, syncThreshold, maxPpm,
-                matchedFilterConfig, DEFAULT_DFDD_ALPHA, sink);
+                matchedFilterConfig, Detector.defaults(), sink);
+    }
+
+    /**
+     * How the phase reference is formed once a burst has been acquired.
+     *
+     * <p>{@code alpha} is the forgetting factor of the causal reference and is always in use.
+     * {@code lookahead} turns on the anticausal half: decisions are delayed by that many symbols so
+     * each one can also be referenced against its future.
+     *
+     * <p>Knobs that were measured and are not here: re-deciding the burst more than once (each
+     * extra pass lost, error propagation outrunning the better decisions), a coherent-preamble
+     * acceptance gate (the sync trigger already is one -- at a threshold of 0.4 it rejected a single
+     * acquisition in a ten-minute capture), and a gain on the preamble seed (flat from 0.125 to 1,
+     * because the backward reference already covers the start of the burst, which is what the seed
+     * was for).
+     *
+     * @param alpha      forgetting factor of the causal (forward) reference; 0 is plain
+     *                   differential detection
+     * @param lookahead  symbols of delay before a decision is committed, and so how far the
+     *                   anticausal reference reaches; 0 disables it and restores streaming DFDD
+     * @param backAlpha  forgetting factor of the anticausal (backward) reference
+     * @param backWeight gain applied to the backward reference before it is added to the forward
+     *                   one; 0 makes the delayed decision reproduce the immediate one exactly
+     */
+    public record Detector(float alpha, int lookahead, float backAlpha, float backWeight) {
+        public Detector {
+            if (!(alpha >= 0.0f) || alpha >= 1.0f) {
+                throw new IllegalArgumentException("alpha must be in [0, 1)");
+            }
+            if (!(backAlpha >= 0.0f) || backAlpha >= 1.0f) {
+                throw new IllegalArgumentException("backAlpha must be in [0, 1)");
+            }
+            if (lookahead < 0 || lookahead > MAX_BURST_SYMBOLS) {
+                throw new IllegalArgumentException("lookahead must be in [0, " + MAX_BURST_SYMBOLS + "]");
+            }
+        }
+
+        /** Plain streaming DFDD: immediate decisions, no backward reference. */
+        public static Detector streaming(float alpha) {
+            return new Detector(alpha, 0, 0.0f, 0.0f);
+        }
+
+        public static Detector defaults() {
+            return new Detector(DEFAULT_DFDD_ALPHA, DEFAULT_LOOKAHEAD,
+                    DEFAULT_BACK_ALPHA, DEFAULT_BACK_WEIGHT);
+        }
     }
 
     public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
                                     int oversample, float syncThreshold, float maxPpm,
-                                    Vdl2MatchedFilter.Config matchedFilterConfig, float dfddAlpha,
+                                    Vdl2MatchedFilter.Config matchedFilterConfig, Detector detector,
                                     Vdl2SymbolSink sink) {
+        float dfddAlpha = detector.alpha();
+        this.detector = detector;
+        this.lookahead = detector.lookahead();
+        // One slot per symbol still in flight, plus the one being decided.
+        int ring = lookahead + 1;
+        this.ringRe = new float[ring];
+        this.ringIm = new float[ring];
+        this.ringSymbol = new int[ring];
+        this.ringMillis = new long[ring];
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -290,13 +394,104 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             return;
         }
         symbolClock = 1;
-        int symbol = sliceSymbol(delayedRe, delayedIm);
         framePower = (framePower * framePowerCount + delayedPower) / (framePowerCount + 1);
         framePowerCount++;
-        updateReference(symbol, delayedRe, delayedIm);
         symbols++;
         lastFramePowerDbfs = powerDb(framePower);
         lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
+
+        // The immediate decision. With no lookahead it is the only one and goes straight out;
+        // otherwise it exists to supply the rotations the delayed decision needs to fold this
+        // symbol into its neighbours' frames.
+        int symbol = sliceSymbol(delayedRe, delayedIm, leadReference.re, leadReference.im);
+        leadReference.advance(symbol, delayedRe, delayedIm, dfddAlpha, dfddRotRe, dfddRotIm);
+        if (lookahead == 0) {
+            commitSymbol(symbol, delayedRe, delayedIm, 0.0f, 0.0f, unixMillis);
+            return;
+        }
+
+        ringRe[ringHead] = delayedRe;
+        ringIm[ringHead] = delayedIm;
+        ringSymbol[ringHead] = symbol;
+        ringMillis[ringHead] = unixMillis;
+        ringHead = ringHead + 1 == ringRe.length ? 0 : ringHead + 1;
+        if (++ringCount <= lookahead) {
+            return;   // still filling the delay line
+        }
+        ringCount = lookahead;
+        decideOldest();
+    }
+
+    /**
+     * Decides the symbol at the tail of the delay line, which by now has {@code lookahead} symbols
+     * of future behind it, and commits it.
+     *
+     * <p>The streaming detector can only build its reference out of the past, which costs it twice.
+     * The noise on the reference is averaged over one side only, and a residual carrier offset
+     * leaves the reference permanently lagging the signal by a fixed phase -- roughly
+     * {@code alpha/(1-alpha)} times the per-symbol offset error, which at the shipped alpha is three
+     * times it, eating decision margin that is only {@code pi/8} wide to begin with. Referencing a
+     * symbol against a symmetric window of its neighbours fixes both: the noise averages over twice
+     * as many symbols, and the lag of the forward half cancels against the lead of the backward
+     * half.
+     *
+     * <p>Mirror image of {@link Reference#advance}: that rotates the accumulated past forward by
+     * each decided increment, this rotates the accumulated future backward by it, walking
+     * {@code G[n-1] = conj(step[n]) * (z[n] + alpha*G[n])} down the delay line. The symbol being
+     * decided is excluded, which puts its neighbours at {@code alpha^(d-1)} for distance d on both
+     * sides, so the window really is symmetric.
+     *
+     * <p>Both halves are decision-directed, so they can only rotate neighbours into this symbol's
+     * frame as well as those neighbours were decoded -- one wrong decision misrotates everything
+     * past it. That is what bounds the window, and why the reach is a fixed handful of symbols
+     * rather than the whole burst: past a few symbols the weights have decayed to nothing anyway,
+     * so buffering further would add latency and no accuracy.
+     */
+    private void decideOldest() {
+        int capacity = ringRe.length;
+        int oldest = ringHead - ringCount - 1;
+        if (oldest < 0) {
+            oldest += capacity;
+        }
+        float alpha = detector.backAlpha();
+        float futureRe = 0.0f;
+        float futureIm = 0.0f;
+        for (int d = lookahead; d >= 1; d--) {
+            int i = oldest + d;
+            if (i >= capacity) {
+                i -= capacity;
+            }
+            int rot = ringSymbol[i];
+            float rotRe = dfddRotRe[rot];
+            float rotIm = -dfddRotIm[rot];
+            float sumRe = ringRe[i] + alpha * futureRe;
+            float sumIm = ringIm[i] + alpha * futureIm;
+            futureRe = sumRe * rotRe - sumIm * rotIm;
+            futureIm = sumIm * rotRe + sumRe * rotIm;
+        }
+        // Into the decided symbol's own reference frame, one step back from its successor's.
+        int rot = ringSymbol[oldest];
+        float rotRe = dfddRotRe[rot];
+        float rotIm = -dfddRotIm[rot];
+        float backRe = futureRe * rotRe - futureIm * rotIm;
+        float backIm = futureIm * rotRe + futureRe * rotIm;
+
+        float weight = detector.backWeight();
+        float re = ringRe[oldest];
+        float im = ringIm[oldest];
+        int symbol = sliceSymbol(re, im,
+                reference.re + weight * backRe, reference.im + weight * backIm);
+        commitSymbol(symbol, re, im, weight * backRe, weight * backIm, ringMillis[oldest]);
+    }
+
+    /**
+     * Advances the causal reference past a decided symbol and sends it on, ending the burst if the
+     * length tracker says the frame is complete. The backward reference is deliberately not folded
+     * into what carries forward: it is a local view of this symbol's neighbours, not part of the
+     * running average of the past.
+     */
+    private void commitSymbol(int symbol, float re, float im, float backRe, float backIm, long unixMillis) {
+        reference.advance(symbol, re, im, dfddAlpha, dfddRotRe, dfddRotIm);
         int symbolBits = GRAY_CODE[symbol];
         if (headerSymbolCount < headerSymbols.length) {
             headerSymbols[headerSymbolCount++] = (char) ('0' + symbolBits);
@@ -304,15 +499,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 lastHeaderSymbols = new String(headerSymbols);
             }
         }
-        boolean burstStart = symbolsSinceSync == 0;
         sink.accept(frequencyHz, unixMillis, symbolBits,
-                lastFramePowerDbfs, lastNoiseFloorDbfs, ppmError, burstStart);
-
-        if (burstTracker.acceptSymbol(symbolBits)) {
-            resetDemod();
-            return;
-        }
-        if (++symbolsSinceSync > 8_192) {
+                lastFramePowerDbfs, lastNoiseFloorDbfs, ppmError, symbolsSinceSync == 0);
+        // The tracker runs on committed decisions, so the burst is delimited by the better of the
+        // two -- a header the immediate decision got wrong no longer truncates the frame.
+        if (burstTracker.acceptSymbol(symbolBits) || ++symbolsSinceSync > MAX_BURST_SYMBOLS) {
             resetDemod();
         }
     }
@@ -378,6 +569,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     private void resetDemod() {
         state = State.SEARCHING;
+        ringHead = 0;
+        ringCount = 0;
         symbolClock = 0;
         symbolsSinceSync = 0;
         headerSymbolCount = 0;
@@ -389,10 +582,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         burstTracker.reset();
     }
 
-    private int sliceSymbol(float re, float im) {
-        // arg(z * conj(reference)) -- the differential phase, in one atan2 rather than two.
-        float productRe = re * referenceRe + im * referenceIm;
-        float productIm = im * referenceRe - re * referenceIm;
+    /**
+     * Decides one symbol against an arbitrary phase reference: {@code arg(z * conj(reference))} is
+     * the differential phase, in one atan2 rather than two.
+     */
+    private int sliceSymbol(float re, float im, float refRe, float refIm) {
+        float productRe = re * refRe + im * refIm;
+        float productIm = im * refRe - re * refIm;
         float dphi = (float) Math.atan2(productIm, productRe) - phaseDelta;
         // No wrap into [0, 2pi) first: the mask below already reduces modulo 8, and rounding is
         // invariant under the whole-symbol shift a wrap would apply.
@@ -413,7 +609,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * <p>The reference is seeded by advancing every preamble symbol into the last one's frame and
      * summing -- a coherent 16-fold combination rather than one sample, which matters because the
      * symbols right after sync are the frame header. It is left unnormalised because
-     * {@link #updateReference} combines by addition, so magnitude is weight. The seed needs an
+     * {@link Reference} combines by addition, so magnitude is weight. The seed needs an
      * offset estimate this good: the oldest symbol is advanced by fifteen times the estimate, so a
      * poor one decoheres the sum instead of sharpening it.
      */
@@ -498,30 +694,44 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         // The sum is in the preamble-derotated frame; put it back into absolute phase.
         float lastCos = PREAMBLE_COS[PREAMBLE_SYMBOLS - 1];
         float lastSin = PREAMBLE_SIN[PREAMBLE_SYMBOLS - 1];
-        referenceRe = seedRe * lastCos - seedIm * lastSin;
-        referenceIm = seedIm * lastCos + seedRe * lastSin;
+        // Kept as well as installed: a two-pass detector restarts the forward reference from it.
+        this.seedRe = seedRe * lastCos - seedIm * lastSin;
+        this.seedIm = seedIm * lastCos + seedRe * lastSin;
+        reference.re = this.seedRe;
+        reference.im = this.seedIm;
+        leadReference.re = this.seedRe;
+        leadReference.im = this.seedIm;
     }
 
     /**
-     * Advances the phase reference past the symbol just decided.
+     * The causal half of the phase reference: an exponentially weighted average of the symbols
+     * already decided, carried in the frame of the most recent one.
      *
-     * <p>At alpha 0 the reference is just the sample used -- ordinary differential detection, where
-     * that sample's noise lands on the decision in full, costing ~3 dB against coherent. Above 0
-     * the previous reference is rotated forward by the decided increment plus the carrier offset
-     * and mixed in, making it an exponentially weighted average whose noise falls towards the
-     * coherent bound. The price is error propagation, which bounds alpha well below 1.
+     * <p>At alpha 0 it is just the last symbol -- ordinary differential detection, where that
+     * sample's noise lands on the decision in full, costing ~3 dB against coherent. Above 0 the
+     * previous value is rotated forward by the decided increment plus the carrier offset and mixed
+     * in, so its noise falls towards the coherent bound. The price is error propagation, which
+     * bounds alpha well below 1.
      *
-     * <p>Deliberately not a carrier loop: nothing here feeds back into {@link #phaseDelta}. A
+     * <p>Deliberately not a carrier loop: nothing here feeds back into {@code phaseDelta}. A
      * decision-directed frequency loop was measured on this signal and lost decodes, because a
      * wrong decision steers it and the error then persists for the rest of the burst.
+     *
+     * <p>Two of these run at once when the detector looks ahead -- one on the immediate decisions,
+     * one on the committed ones -- which is the only reason this is a type rather than two fields.
      */
-    private void updateReference(int symbol, float re, float im) {
-        float rotRe = dfddRotRe[symbol];
-        float rotIm = dfddRotIm[symbol];
-        float rotatedRe = referenceRe * rotRe - referenceIm * rotIm;
-        float rotatedIm = referenceIm * rotRe + referenceRe * rotIm;
-        referenceRe = re + dfddAlpha * rotatedRe;
-        referenceIm = im + dfddAlpha * rotatedIm;
+    private static final class Reference {
+        private float re;
+        private float im;
+
+        void advance(int symbol, float zRe, float zIm, float alpha, float[] rotReTab, float[] rotImTab) {
+            float rotRe = rotReTab[symbol];
+            float rotIm = rotImTab[symbol];
+            float rotatedRe = re * rotRe - im * rotIm;
+            float rotatedIm = im * rotRe + re * rotIm;
+            re = zRe + alpha * rotatedRe;
+            im = zIm + alpha * rotatedIm;
+        }
     }
 
     private long unixMillisForNanos(long nanos) {

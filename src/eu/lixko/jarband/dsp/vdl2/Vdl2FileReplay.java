@@ -48,13 +48,25 @@ public final class Vdl2FileReplay {
     /** One wideband geometry. {@code rateHz / oversample} must be the 105 kHz demod rate. */
     record Window(String name, int rateHz, int oversample) {}
 
-    record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold, float dfddAlpha) {}
+    record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold,
+               DumpVdl2ChannelProcessor.Detector detector) {}
 
     /** One grid cell: a set of channel processors on one window, feeding one decoder. */
     private record Cell(String name, List<DumpVdl2ChannelProcessor> channels, Vdl2SymbolSocket sink,
                         int windowIndex) {}
 
     public static void main(String[] args) throws Exception {
+        // Cell names, one per line, in port order. The A/B script needs them before the replay
+        // starts -- it has a decoder to launch per cell -- and asking for them beats keeping a copy
+        // of the grid in the shell.
+        if (argStr(args, "list", "0").equals("1")) {
+            for (Window w : windows()) {
+                for (Cfg c : configs()) {
+                    System.out.println(w.name() + "_" + c.name());
+                }
+            }
+            return;
+        }
         String file = argStr(args, "file", null);
         if (file == null) {
             System.err.println("file=<capture.cs16> required");
@@ -96,7 +108,7 @@ public final class Vdl2FileReplay {
                 for (int f : freqs) {
                     channels.add(new DumpVdl2ChannelProcessor(f, windowCenter, w.rateHz(),
                             w.oversample(), c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
-                            c.filter(), c.dfddAlpha(), sink));
+                            c.filter(), c.detector(), sink));
                 }
                 cells.add(new Cell(w.name() + "_" + c.name(), channels, sink, wi));
             }
@@ -193,6 +205,15 @@ public final class Vdl2FileReplay {
         }
 
         pool.shutdown();
+        // Preamble acquisitions per cell. Decoded frames alone cannot say whether a change won by
+        // hearing more bursts or by decoding the ones it already heard; this splits the two.
+        for (Cell cell : cells) {
+            long syncs = 0;
+            for (DumpVdl2ChannelProcessor p : cell.channels()) {
+                syncs += p.statusAndReset().syncs();
+            }
+            System.out.printf(Locale.ROOT, "SYNCS %-28s %d%n", cell.name(), syncs);
+        }
         for (Cell cell : cells) {
             cell.sink().close();
             for (DumpVdl2ChannelProcessor p : cell.channels()) {
@@ -225,20 +246,38 @@ public final class Vdl2FileReplay {
     static List<Cfg> configs() {
         Vdl2MatchedFilter.Config filter = Vdl2MatchedFilter.Config.defaults();
         float thr = DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD;
-        float a = DumpVdl2ChannelProcessor.DEFAULT_DFDD_ALPHA;
         List<Cfg> c = new ArrayList<>();
         // The shipped default against the neighbourhood of every knob that still has one. Edit
         // freely -- this list is the experiment, not an interface. One cell runs per thread, so a
         // sweep can be as wide as the machine has cores before it costs any extra wall time.
-        c.add(new Cfg("default", filter, thr, a));
-        c.add(new Cfg("a0.70", filter, thr, 0.70f));
-        c.add(new Cfg("a0.80", filter, thr, 0.80f));
-        c.add(new Cfg("a0.00_plain", filter, thr, 0.00f));
-        c.add(new Cfg("cut7000", new Vdl2MatchedFilter.Config(7000f, 63), thr, a));
-        c.add(new Cfg("cut7750", new Vdl2MatchedFilter.Config(7750f, 63), thr, a));
-        c.add(new Cfg("cut8500_pre0722", new Vdl2MatchedFilter.Config(8500f, 63), thr, a));
-        c.add(new Cfg("thr3.0", filter, 3.0f, a));
+        // Finalists, to be run over each half of the capture separately: the sweeps above chose
+        // from differences of a few frames in 7700, which is the size at which a plateau can be
+        // mistaken for a peak, so nothing is adopted until its ranking survives on both halves.
+        // The shipped default against what it replaced, and the reach of the backward half. The
+        // weights decay as backAlpha^(d-1), so this should flatten out well before it reaches the
+        // whole-burst buffering it replaced -- if it does not, the delay line is too short.
+        c.add(new Cfg("default_la16", filter, thr, def()));
+        c.add(new Cfg("pre0722_streaming", new Vdl2MatchedFilter.Config(7500f, 63), thr,
+                DumpVdl2ChannelProcessor.Detector.streaming(
+                        DumpVdl2ChannelProcessor.DEFAULT_DFDD_ALPHA)));
+        c.add(new Cfg("streaming_at_default_cut", filter, thr,
+                DumpVdl2ChannelProcessor.Detector.streaming(
+                        DumpVdl2ChannelProcessor.DEFAULT_DFDD_ALPHA)));
+        for (int la : new int[] { 2, 4, 6, 8, 12, 24, 32, 64, 128 }) {
+            c.add(new Cfg(String.format(Locale.ROOT, "la%03d", la), filter, thr,
+                    new DumpVdl2ChannelProcessor.Detector(0.75f, la, 0.75f, 0.50f)));
+        }
+        c.add(new Cfg("b0.70", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.70f, 0.50f)));
+        c.add(new Cfg("b0.80", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.80f, 0.50f)));
+        c.add(new Cfg("w0.40", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.75f, 0.40f)));
+        c.add(new Cfg("w0.60", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.75f, 0.60f)));
+        c.add(new Cfg("cut7000", new Vdl2MatchedFilter.Config(7000f, 63), thr, def()));
+        c.add(new Cfg("cut7250", new Vdl2MatchedFilter.Config(7250f, 63), thr, def()));
         return c;
+    }
+
+    private static DumpVdl2ChannelProcessor.Detector def() {
+        return DumpVdl2ChannelProcessor.Detector.defaults();
     }
 
     static int readFully(FileChannel ch, ByteBuffer buf) throws IOException {
