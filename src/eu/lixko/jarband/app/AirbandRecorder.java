@@ -3,6 +3,7 @@ package eu.lixko.jarband.app;
 import java.awt.BorderLayout;
 import java.lang.foreign.MemorySegment;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 
@@ -16,6 +17,7 @@ import eu.lixko.jarband.capture.NativeSampleBlock;
 import eu.lixko.jarband.capture.SoapyCaptureReader;
 import eu.lixko.jarband.dsp.airband.AirbandFrameProcessor;
 import eu.lixko.jarband.dsp.airband.AirbandFrameProcessor.ChannelStatus;
+import eu.lixko.jarband.dsp.airband.ChannelMerger;
 import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 import eu.lixko.jarband.dsp.channelizer.ChannelizedFrameRing;
 import eu.lixko.jarband.dsp.channelizer.ChannelizedFrame;
@@ -46,65 +48,71 @@ public final class AirbandRecorder {
         Path configPath = args.length == 0 ? AirbandConfig.DEFAULT_PATH : Path.of(args[0]);
         AirbandConfig config = AirbandConfig.load(configPath);
 
-        PfbConfig pfb = PfbConfig.forAirband(config.sampleRateHz(), config.centerFrequencyHz());
-        ChannelPlan plan = ChannelPlan.visibleAirband(
-                pfb,
-                config.merge25kHzFrequencies(),
-                config.skipChannels());
+        List<SdrConfig> sdrConfigs = config.sdrs();
+        int sdrCount = sdrConfigs.size();
 
-        System.out.printf("Jarband airband recorder: %,d logical channels, %.3f Hz PFB spacing%n",
-                plan.size(), pfb.branchSpacingHz());
-        System.out.printf("PFB channel output rate: %.3f Hz%n", pfb.channelOutputRateHz());
-        System.out.printf("SDR: center %.6f MHz, bandwidth %.3f MHz%n",
-                config.centerFrequencyHz() / 1_000_000.0,
-                config.sampleRateHz() / 1_000_000.0);
-        printChannelMap(pfb, plan);
-
-        var captureQueue = new ArrayBlockingQueue<NativeSampleBlock>(8);
-        var capture = new SoapyCaptureReader(
-                new SoapyCaptureReader.Settings(config.soapyArgs(), config.sampleRateHz(),
-                        config.centerFrequencyHz(), config.gains(), config.streamArgs(),
-                        config.deviceSettings()),
-                captureQueue);
-        Thread captureThread = null;
-        Thread channelizerThread = null;
-        Thread vdl2Thread = null;
-        Thread iqStreamThread = null;
-
-        int prerollFrames = Math.max(1,
-                (int) Math.ceil(pfb.channelOutputRateHz() * config.squelchPrerollMillis() / 1000.0));
-        int closeLookaheadFrames = Math.max(1,
-                (int) Math.ceil(pfb.channelOutputRateHz() * config.squelchCloseLookaheadMillis() / 1000.0));
-        int ringFrames = prerollFrames + closeLookaheadFrames + CHANNELIZED_QUEUE_CAPACITY + 16;
-        long ringBytes = (long) ringFrames * pfb.branches() * 2L * Float.BYTES;
-        long maxHeap = Runtime.getRuntime().maxMemory();
-        if (ringBytes > maxHeap / 2) {
-            throw new IllegalStateException(String.format(java.util.Locale.ROOT,
-                    "Channelized replay ring would need %.1f MiB, more than half of the %.1f MiB max heap. "
-                            + "Reduce sample rate/PFB branches or increase -Xmx.",
-                    ringBytes / 1024.0 / 1024.0, maxHeap / 1024.0 / 1024.0));
+        // One channel plan per SDR, then a merged plan with a single recording slot per frequency.
+        List<PfbConfig> pfbs = new ArrayList<>(sdrCount);
+        List<ChannelPlan> plans = new ArrayList<>(sdrCount);
+        for (SdrConfig sdr : sdrConfigs) {
+            PfbConfig pfb = PfbConfig.forAirband(sdr.sampleRateHz(), sdr.centerFrequencyHz());
+            pfbs.add(pfb);
+            plans.add(ChannelPlan.visibleAirband(pfb, config.merge25kHzFrequencies(), config.skipChannels()));
         }
-        System.out.printf("Channelized replay ring: %,d frames, %.1f MiB%n",
-                ringFrames, ringBytes / 1024.0 / 1024.0);
-        ChannelizedFrameRing preroll = new ChannelizedFrameRing(ringFrames, pfb.branches());
-        AirbandFrameProcessor processor = new AirbandFrameProcessor(
-                plan, preroll, prerollFrames, pfb.channelOutputRateHz(), config.opusSampleRateHz(),
-                config.squelchOpenDb(), config.squelchCloseDb(),
-                config.squelchOpenConfirmMillis(), config.squelchCloseLookaheadMillis());
-        ChannelStatus status = processor.status();
-        DebugWindow debug = DebugWindow.open(plan, pfb, status, config.waterfall(),
+        ChannelMerger.Merged merged = ChannelMerger.merge(plans);
+        ChannelPlan mergedPlan = merged.plan();
+
+        System.out.printf("Jarband airband recorder: %,d SDR(s), %,d merged channels%n",
+                sdrCount, mergedPlan.size());
+        for (int s = 0; s < sdrCount; s++) {
+            PfbConfig pfb = pfbs.get(s);
+            System.out.printf("  SDR %d: center %.6f MHz, bandwidth %.3f MHz, %,d channels%n",
+                    s, pfb.centerFrequency() / 1_000_000.0, pfb.sampleRate() / 1_000_000.0, plans.get(s).size());
+        }
+        printChannelMap(pfbs.get(0), plans.get(0));
+
+        // Size each SDR's replay ring (windows are in channel frames) and check total heap first.
+        int[] ringFramesBySdr = new int[sdrCount];
+        long totalRingBytes = 0;
+        for (int s = 0; s < sdrCount; s++) {
+            PfbConfig pfb = pfbs.get(s);
+            int prerollFrames = Math.max(1,
+                    (int) Math.ceil(pfb.channelOutputRateHz() * config.squelchPrerollMillis() / 1000.0));
+            int closeLookaheadFrames = Math.max(1,
+                    (int) Math.ceil(pfb.channelOutputRateHz() * config.squelchCloseLookaheadMillis() / 1000.0));
+            ringFramesBySdr[s] = prerollFrames + closeLookaheadFrames + CHANNELIZED_QUEUE_CAPACITY + 16;
+            totalRingBytes += (long) ringFramesBySdr[s] * pfb.branches() * 2L * Float.BYTES;
+        }
+        long maxHeap = Runtime.getRuntime().maxMemory();
+        if (totalRingBytes > maxHeap / 2) {
+            throw new IllegalStateException(String.format(java.util.Locale.ROOT,
+                    "Channelized replay rings would need %.1f MiB across %,d SDR(s), more than half of the %.1f MiB max heap. "
+                            + "Reduce sample rate/PFB branches or increase -Xmx.",
+                    totalRingBytes / 1024.0 / 1024.0, sdrCount, maxHeap / 1024.0 / 1024.0));
+        }
+        System.out.printf("Channelized replay rings: %.1f MiB total across %,d SDR(s)%n",
+                totalRingBytes / 1024.0 / 1024.0, sdrCount);
+
+        // Each SDR runs an independent capture -> channelize -> squelch pipeline. The primary
+        // SDR (index 0) additionally drives VDL2, the I/Q stream and the debug waterfall.
+        List<SdrPipeline> pipelines = new ArrayList<>(sdrCount);
+        for (int s = 0; s < sdrCount; s++) {
+            pipelines.add(new SdrPipeline(s, sdrConfigs.get(s), config, plans.get(s), pfbs.get(s),
+                    ringFramesBySdr[s]));
+        }
+
+        ChannelStatus primaryStatus = pipelines.get(0).status;
+        DebugWindow debug = DebugWindow.open(plans.get(0), pfbs.get(0), primaryStatus, config.waterfall(),
                 config.channelWaterfall(), config.vdl2Waterfall(), config.vdl2FrequenciesHz());
-        LiveAudioHub liveAudio = new LiveAudioHub(plan);
+        LiveAudioHub liveAudio = new LiveAudioHub(mergedPlan);
         AirbandWebServer web = config.webEnabled()
                 ? new AirbandWebServer(config.webHost(), config.webPort(), config.webRecentChannelLimit(),
                         config.outputDirectory(), liveAudio, config.opusSampleRateHz(), config.opusFrameMillis())
                 : null;
         if (web != null) {
-            System.out.printf("Airband web dashboard: http://%s:%d/airband/%n",
-                    config.webHost(), config.webPort());
+            System.out.printf("Airband web dashboard: http://%s:%d/airband/%n", config.webHost(), config.webPort());
         }
-        var channelizedQueue = new ArrayBlockingQueue<ChannelizedFrame>(CHANNELIZED_QUEUE_CAPACITY);
-        CaptureStats captureStats = new CaptureStats();
+
         Vdl2Processor vdl2 = config.vdl2Enabled()
                 ? new Vdl2Processor(config.sampleRateHz(), config.centerFrequencyHz(),
                         config.vdl2FrequenciesHz(), config.vdl2Output(), debug.vdl2IqSink(),
@@ -119,7 +127,7 @@ public final class AirbandRecorder {
                 : null;
         Vdl2Worker vdl2Worker = vdl2 == null ? null : new Vdl2Worker(vdl2);
         if (vdl2 != null) {
-            System.out.printf("VDL2 demod enabled: %,d channels, window %.6f MHz @ %.3f MSps, "
+            System.out.printf("VDL2 demod enabled (primary SDR): %,d channels, window %.6f MHz @ %.3f MSps, "
                             + "sync threshold %.2f, max ppm %.1f, first flush %,d sym, "
                             + "batch %,d sym/%,d ms, symbols -> %s:%d%n",
                     config.vdl2FrequenciesHz().size(),
@@ -145,74 +153,85 @@ public final class AirbandRecorder {
                     config.vdl2IqStreamOutput().getHostString(),
                     config.vdl2IqStreamOutput().getPort());
         }
-        ChannelizerWorker channelizer = new ChannelizerWorker(
-                captureQueue, channelizedQueue, pfb, preroll, debug, captureStats, vdl2Worker, iqStreamWorker);
 
-        try (AirbandFrameProcessor frameProcessor = processor;
-             DebugWindow debugWindow = debug;
-             AirbandWebServer webServer = web;
-             RecorderBank recorders = new RecorderBank(config.outputDirectory(), plan, true,
-                     config.opusSampleRateHz(), config.opusBitrateBps(),
-                     config.opusFrameMillis(), config.opusComplexity(), liveAudio)) {
-            long lastStatusNanos = System.nanoTime();
-            long lastRepaintNanos = 0L;
-            if (webServer != null) {
-                webServer.start();
+        RecorderBank recorders = new RecorderBank(config.outputDirectory(), mergedPlan, true,
+                config.opusSampleRateHz(), config.opusBitrateBps(),
+                config.opusFrameMillis(), config.opusComplexity(), liveAudio);
+        ChannelMerger merger = new ChannelMerger(mergedPlan.size(), sdrCount, recorders);
+        Thread vdl2Thread = null;
+        Thread iqStreamThread = null;
+        try {
+            if (web != null) {
+                web.start();
             }
-            captureThread = Thread.ofPlatform().name("jarband-capture").start(capture);
             if (vdl2Worker != null) {
                 vdl2Thread = Thread.ofPlatform().name("jarband-vdl2").start(vdl2Worker);
             }
             if (iqStreamWorker != null) {
                 iqStreamThread = Thread.ofPlatform().name("jarband-iq-stream").start(iqStreamWorker);
             }
-            channelizerThread = Thread.ofPlatform().name("jarband-channelizer").start(channelizer);
+            for (int s = 0; s < sdrCount; s++) {
+                AirbandFrameProcessor.AudioSink sink = merger.sinkFor(s, merged.localToGlobal()[s]);
+                DebugWindow pipelineDebug = s == 0 ? debug : new DebugWindow(null, null, null, null);
+                Vdl2Worker pipelineVdl2 = s == 0 ? vdl2Worker : null;
+                IqTcpStreamWorker pipelineIq = s == 0 ? iqStreamWorker : null;
+                pipelines.get(s).start(sink, pipelineDebug, pipelineVdl2, pipelineIq);
+            }
+
+            long lastStatusNanos = System.nanoTime();
+            long lastRepaintNanos = 0L;
             while (!Thread.currentThread().isInterrupted()) {
-                ChannelizedFrame channelized = channelizedQueue.take();
-                if (channelized.isPoison()) {
-                    channelizer.throwIfFailed();
-                    if (vdl2Worker != null) {
-                        vdl2Worker.throwIfFailed();
-                    }
+                boolean anyDone = false;
+                for (SdrPipeline pipeline : pipelines) {
+                    pipeline.throwIfFailed();
+                    anyDone |= pipeline.isDone();
+                }
+                if (vdl2Worker != null) {
+                    vdl2Worker.throwIfFailed();
+                }
+                if (iqStreamWorker != null) {
+                    iqStreamWorker.throwIfFailed();
+                }
+                if (anyDone) {
                     break;
                 }
-                frameProcessor.process(channelized, recorders);
                 long now = System.nanoTime();
                 if (now - lastRepaintNanos > 100_000_000L) {
                     lastRepaintNanos = now;
-                    debugWindow.repaintActivity();
+                    debug.repaintActivity();
                 }
                 if (now - lastStatusNanos > 1_000_000_000L) {
                     lastStatusNanos = now;
-                    channelizer.throwIfFailed();
-                    System.out.printf("%s; squelch open %,d / %,d channels, above threshold %,d, max margin %.1f dB%n",
-                            captureStats.statusAndReset(), countOpen(status), plan.size(),
-                            countAboveMargin(status, config.squelchOpenDb()), maxMargin(status));
+                    for (SdrPipeline pipeline : pipelines) {
+                        System.out.printf("SDR %d: %s; squelch open %,d / %,d channels, above threshold %,d, "
+                                        + "max margin %.1f dB%n",
+                                pipeline.index, pipeline.captureStats.statusAndReset(),
+                                countOpen(pipeline.status), pipeline.plan.size(),
+                                countAboveMargin(pipeline.status, config.squelchOpenDb()),
+                                maxMargin(pipeline.status));
+                    }
                     if (vdl2Worker != null) {
-                        vdl2Worker.throwIfFailed();
                         System.out.println(vdl2Worker.statusAndReset());
                     }
                     if (iqStreamWorker != null) {
-                        iqStreamWorker.throwIfFailed();
                         System.out.println(iqStreamWorker.statusAndReset());
                     }
                 }
+                Thread.sleep(20);
             }
         } finally {
-            capture.stop();
+            // Stop the sources first so no pipeline forwards audio to a closing recorder.
+            for (SdrPipeline pipeline : pipelines) {
+                pipeline.stop();
+            }
             if (vdl2Worker != null) {
                 vdl2Worker.stop();
             }
             if (iqStreamWorker != null) {
                 iqStreamWorker.stop();
             }
-            if (captureThread != null) {
-                captureThread.interrupt();
-                captureThread.join(1000);
-            }
-            if (channelizerThread != null) {
-                channelizerThread.interrupt();
-                channelizerThread.join(1000);
+            for (SdrPipeline pipeline : pipelines) {
+                pipeline.shutdown();
             }
             if (vdl2Thread != null) {
                 vdl2Thread.interrupt();
@@ -221,6 +240,133 @@ public final class AirbandRecorder {
             if (iqStreamThread != null) {
                 iqStreamThread.interrupt();
                 iqStreamThread.join(1000);
+            }
+            closeQuietly(debug);
+            closeQuietly(web);
+            closeQuietly(recorders);
+            for (SdrPipeline pipeline : pipelines) {
+                pipeline.close();
+            }
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable resource) {
+        if (resource == null) {
+            return;
+        }
+        try {
+            resource.close();
+        } catch (Exception ignored) {
+            // Best-effort shutdown; the primary failure (if any) has already propagated.
+        }
+    }
+
+    /**
+     * One SDR's independent pipeline: capture -> channelize -> squelch. Its squelch output is
+     * forwarded to the shared {@link ChannelMerger} sink, which arbitrates overlapping channels.
+     */
+    private static final class SdrPipeline {
+        final int index;
+        final PfbConfig pfb;
+        final ChannelPlan plan;
+        final ChannelStatus status;
+        final CaptureStats captureStats = new CaptureStats();
+        private final SoapyCaptureReader capture;
+        private final ArrayBlockingQueue<NativeSampleBlock> captureQueue = new ArrayBlockingQueue<>(8);
+        private final ArrayBlockingQueue<ChannelizedFrame> channelizedQueue =
+                new ArrayBlockingQueue<>(CHANNELIZED_QUEUE_CAPACITY);
+        private final ChannelizedFrameRing preroll;
+        private final AirbandFrameProcessor frameProcessor;
+        private ChannelizerWorker channelizer;
+        private Thread captureThread;
+        private Thread channelizerThread;
+        private Thread processorThread;
+        private volatile Throwable failure;
+        private volatile boolean done;
+
+        SdrPipeline(int index, SdrConfig sdr, AirbandConfig config, ChannelPlan plan, PfbConfig pfb,
+                    int ringFrames) {
+            this.index = index;
+            this.pfb = pfb;
+            this.plan = plan;
+            this.preroll = new ChannelizedFrameRing(ringFrames, pfb.branches());
+            int prerollFrames = Math.max(1,
+                    (int) Math.ceil(pfb.channelOutputRateHz() * config.squelchPrerollMillis() / 1000.0));
+            this.frameProcessor = new AirbandFrameProcessor(plan, preroll, prerollFrames,
+                    pfb.channelOutputRateHz(), config.opusSampleRateHz(),
+                    config.squelchOpenDb(), config.squelchCloseDb(),
+                    config.squelchOpenConfirmMillis(), config.squelchCloseLookaheadMillis());
+            this.status = frameProcessor.status();
+            this.capture = new SoapyCaptureReader(new SoapyCaptureReader.Settings(
+                    sdr.args(), sdr.sampleRateHz(), sdr.centerFrequencyHz(), sdr.gains(),
+                    sdr.streamArgs(), sdr.deviceSettings()), captureQueue);
+        }
+
+        void start(AirbandFrameProcessor.AudioSink sink, DebugWindow debug,
+                   Vdl2Worker vdl2Worker, IqTcpStreamWorker iqStreamWorker) {
+            this.channelizer = new ChannelizerWorker(captureQueue, channelizedQueue, pfb, preroll, debug,
+                    captureStats, vdl2Worker, iqStreamWorker);
+            captureThread = Thread.ofPlatform().name("jarband-capture-" + index).start(capture);
+            channelizerThread = Thread.ofPlatform().name("jarband-channelizer-" + index).start(channelizer);
+            processorThread = Thread.ofPlatform().name("jarband-process-" + index)
+                    .start(() -> runProcessLoop(sink));
+        }
+
+        private void runProcessLoop(AirbandFrameProcessor.AudioSink sink) {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    ChannelizedFrame frame = channelizedQueue.take();
+                    if (frame.isPoison()) {
+                        channelizer.throwIfFailed();
+                        break;
+                    }
+                    frameProcessor.process(frame, sink);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                failure = t;
+            } finally {
+                done = true;
+            }
+        }
+
+        void throwIfFailed() {
+            if (failure != null) {
+                throw new IllegalStateException("SDR " + index + " pipeline failed", failure);
+            }
+            if (channelizer != null) {
+                channelizer.throwIfFailed();
+            }
+        }
+
+        boolean isDone() {
+            return done;
+        }
+
+        void stop() {
+            capture.stop();
+        }
+
+        void shutdown() {
+            interruptAndJoin(captureThread);
+            interruptAndJoin(channelizerThread);
+            interruptAndJoin(processorThread);
+        }
+
+        void close() {
+            frameProcessor.close();
+        }
+
+        private static void interruptAndJoin(Thread thread) {
+            if (thread == null) {
+                return;
+            }
+            thread.interrupt();
+            try {
+                thread.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
     }

@@ -20,15 +20,9 @@ import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
 import eu.lixko.jarband.dsp.vdl2.Vdl2SymbolSocket;
 
 public record AirbandConfig(
-        String soapyArgs,
-        double sampleRateHz,
-        double centerFrequencyHz,
-        // Extra key/value pairs passed to SoapySDRDevice_setupStream. Accepted keys come
-        // from the driver's getStreamArgsInfo(); e.g. "transfer" -> "BULK".
-        Map<String, String> streamArgs,
-        // Device settings applied via SoapySDRDevice_writeSetting; keys from getSettingInfo().
-        Map<String, String> deviceSettings,
-        Map<String, Double> gains,
+        // One entry per SDR device. Channels that overlap across devices are merged by the
+        // recorder, which keeps the higher-SNR copy of each transmission.
+        List<SdrConfig> sdrs,
         List<Double> merge25kHzFrequencies,
         List<String> skipChannels,
         Path outputDirectory,
@@ -69,13 +63,46 @@ public record AirbandConfig(
 
     public static final Path DEFAULT_PATH = Path.of("airband-recorder.toml");
 
-    private static final AirbandConfig DEFAULTS = new AirbandConfig(
+    private static final SdrConfig DEFAULT_SDR = new SdrConfig(
             "remote=10.0.34.40,remote:prot=tcp",
             8_000_000.0,
             133_000_005.0,
-            Map.of(),
-            Map.of(),
             Map.of("LNA", 1d, "Baseband", 23d, "Mixer", 0d, "Mixbuffer", 0d),
+            Map.of(),
+            Map.of());
+
+    /** The first configured device. VDL2, the waterfall and the console status use it. */
+    public SdrConfig primarySdr() {
+        return sdrs.get(0);
+    }
+
+    // Convenience accessors kept for single-device callers (VDL2, capture setup, logging).
+    public String soapyArgs() {
+        return primarySdr().args();
+    }
+
+    public double sampleRateHz() {
+        return primarySdr().sampleRateHz();
+    }
+
+    public double centerFrequencyHz() {
+        return primarySdr().centerFrequencyHz();
+    }
+
+    public Map<String, Double> gains() {
+        return primarySdr().gains();
+    }
+
+    public Map<String, String> streamArgs() {
+        return primarySdr().streamArgs();
+    }
+
+    public Map<String, String> deviceSettings() {
+        return primarySdr().deviceSettings();
+    }
+
+    private static final AirbandConfig DEFAULTS = new AirbandConfig(
+            List.of(DEFAULT_SDR),
             List.of(),
             List.of(),
             Path.of("recordings"),
@@ -131,12 +158,7 @@ public record AirbandConfig(
         String vdl2IqHost = string(toml, "vdl2.iq_output_host", DEFAULTS.vdl2IqStreamOutput.getHostString());
         int vdl2IqPort = (int) number(toml, "vdl2.iq_output_port", DEFAULTS.vdl2IqStreamOutput.getPort());
         return new AirbandConfig(
-                string(toml, "sdr.args", DEFAULTS.soapyArgs),
-                number(toml, "sdr.sample_rate_hz", DEFAULTS.sampleRateHz),
-                number(toml, "sdr.center_frequency_hz", DEFAULTS.centerFrequencyHz),
-                stringMap(toml.getTable("sdr.stream_args"), DEFAULTS.streamArgs),
-                stringMap(toml.getTable("sdr.settings"), DEFAULTS.deviceSettings),
-                gains(toml.getTable("gains"), DEFAULTS.gains),
+                parseSdrs(toml, DEFAULTS.sdrs()),
                 frequencies(toml.getArray("channels.merge_25khz")),
                 strings(toml.getArray("channels.skip")),
                 Path.of(string(toml, "recording.output_directory", DEFAULTS.outputDirectory.toString())),
@@ -193,6 +215,53 @@ public record AirbandConfig(
         return new Vdl2MatchedFilter.Config(
                 (float) number(toml, "vdl2.channel_filter_cutoff_hz", fallback.cutoffHz()),
                 (int) number(toml, "vdl2.channel_filter_taps", fallback.taps()));
+    }
+
+    private static List<SdrConfig> parseSdrs(TomlParseResult toml, List<SdrConfig> fallback) {
+        SdrConfig defaults = fallback.get(0);
+        if (toml.isArray("sdr")) {
+            // [[sdr]] array of tables: each entry is a full device (gains/stream_args/settings nested).
+            TomlArray array = toml.getArray("sdr");
+            var list = new ArrayList<SdrConfig>(array.size());
+            for (int i = 0; i < array.size(); i++) {
+                if (!(array.get(i) instanceof TomlTable table)) {
+                    throw new IllegalArgumentException("[[sdr]] entries must be tables");
+                }
+                list.add(parseSdr(table, table.getTable("gains"), defaults));
+            }
+            return list.isEmpty() ? fallback : List.copyOf(list);
+        }
+        if (toml.isTable("sdr")) {
+            // Single [sdr] table (back-compatible). Gains live in a top-level [gains] table,
+            // falling back to a nested [sdr.gains] if present.
+            TomlTable sdr = toml.getTable("sdr");
+            TomlTable gains = toml.getTable("gains");
+            if (gains == null) {
+                gains = sdr.getTable("gains");
+            }
+            return List.of(parseSdr(sdr, gains, defaults));
+        }
+        return fallback;
+    }
+
+    private static SdrConfig parseSdr(TomlTable table, TomlTable gainsTable, SdrConfig defaults) {
+        return new SdrConfig(
+                tableString(table, "args", defaults.args()),
+                tableNumber(table, "sample_rate_hz", defaults.sampleRateHz()),
+                tableNumber(table, "center_frequency_hz", defaults.centerFrequencyHz()),
+                gains(gainsTable, defaults.gains()),
+                stringMap(table.getTable("stream_args"), defaults.streamArgs()),
+                stringMap(table.getTable("settings"), defaults.deviceSettings()));
+    }
+
+    private static String tableString(TomlTable table, String key, String fallback) {
+        String value = table.getString(key);
+        return value != null ? value : fallback;
+    }
+
+    private static double tableNumber(TomlTable table, String key, double fallback) {
+        Double value = numberValue(table.get(key));
+        return value != null ? value : fallback;
     }
 
     private static Map<String, String> stringMap(TomlTable table, Map<String, String> fallback) {

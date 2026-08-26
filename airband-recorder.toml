@@ -1,3 +1,22 @@
+# A single [sdr] table configures one device. For multiple SDRs, replace it with an array of
+# [[sdr]] tables -- one per device, each with its own args/sample_rate_hz/center_frequency_hz
+# and nested [sdr.gains]/[sdr.stream_args]/[sdr.settings]. Channels covered by more than one
+# device are recorded from whichever device has the higher SNR when the squelch opens. Example:
+#
+#   [[sdr]]
+#   args = ""
+#   sample_rate_hz = 8_000_000
+#   center_frequency_hz = 133_500_005
+#   [sdr.gains]
+#   LNA = 0.0
+#   Baseband = 25.0
+#
+#   [[sdr]]
+#   args = "driver=rtlsdr"
+#   sample_rate_hz = 2_400_000
+#   center_frequency_hz = 127_000_000
+#   [sdr.gains]
+#   TUNER = 40.0
 [sdr]
 args = ""
 sample_rate_hz = 8_000_000.0

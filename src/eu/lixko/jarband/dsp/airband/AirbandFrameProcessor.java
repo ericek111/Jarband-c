@@ -102,13 +102,18 @@ public final class AirbandFrameProcessor implements AutoCloseable {
             if (aboveOpen) {
                 if (channels.openRunFrames[channelId] == 0) {
                     channels.candidateStartSequence[channelId] = sequence;
+                    channels.openRunSnrSumDb[channelId] = 0.0f;
                 }
                 channels.openRunFrames[channelId]++;
+                channels.openRunSnrSumDb[channelId] +=
+                        powerToDb(channels.power[channelId]) - powerToDb(thresholdBase);
                 if (channels.openRunFrames[channelId] >= openConfirmFrames) {
                     // The signal survived the confirmation window. Start from
                     // the original carrier rise, with only a small pre-roll to
                     // cover detector/PFB latency instead of saving idle noise.
+                    float snrAtOpenDb = channels.openRunSnrSumDb[channelId] / channels.openRunFrames[channelId];
                     openGate(channelId, sequence);
+                    sink.openUtterance(channelId, unixMillisForNanos(currentNanos), snrAtOpenDb);
                 }
             } else {
                 channels.openRunFrames[channelId] = 0;
@@ -220,6 +225,12 @@ public final class AirbandFrameProcessor implements AutoCloseable {
     }
 
     public interface AudioSink {
+        // Fired when the squelch gate is confirmed open, carrying the mean SNR (dB above the
+        // band noise floor) over the confirmation window. Lets a merge layer arbitrate between
+        // multiple SDRs hearing the same frequency. No-op by default for single-sink callers.
+        default void openUtterance(int channelId, long unixMillis, float snrAtOpenDb) {
+        }
+
         void audio(int channelId, long unixMillis, float[] audio, int length);
 
         void closeUtterance(int channelId, long unixMillis, float averageSnrDb);
@@ -259,12 +270,15 @@ public final class AirbandFrameProcessor implements AutoCloseable {
         final float[] power;
         final float[] snrSumDb;
         final int[] snrFrames;
+        // Mean SNR over the pre-open confirmation run, reported at gate-open for arbitration.
+        final float[] openRunSnrSumDb;
         final float[] noiseScratch;
         float bandNoiseFloor = Float.NaN;
 
         ChannelRuntimeState(int channelCount) {
             gateOpen = new boolean[channelCount];
             openRunFrames = new int[channelCount];
+            openRunSnrSumDb = new float[channelCount];
             candidateStartSequence = new long[channelCount];
             lastSignalSequence = new long[channelCount];
             nextEmitSequence = new long[channelCount];
