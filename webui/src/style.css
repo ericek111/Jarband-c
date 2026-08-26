@@ -338,6 +338,39 @@ button.live {
   font-size: 15px;
 }
 
+.channel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.channel-head .last-active {
+  flex: none;
+  white-space: nowrap;
+}
+
+.station-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 15px;
+}
+
+.station-label {
+  overflow: hidden;
+  color: #cbd5df;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 650;
+}
+
+.station-row .vertical-limits {
+  flex: none;
+  white-space: nowrap;
+}
+
 .channel span {
   color: #9aa7b4;
   font-size: 12px;

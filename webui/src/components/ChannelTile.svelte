@@ -2,6 +2,8 @@
   let {
     name,
     lastActiveLabel,
+    stationLabel,
+    verticalLimits,
     active,
     selected,
     historyColor,
@@ -15,6 +17,8 @@
   }: {
     name: string;
     lastActiveLabel: string;
+    stationLabel: string;
+    verticalLimits: string;
     active: boolean;
     selected: boolean;
     historyColor: string | null;
@@ -49,8 +53,14 @@
 </script>
 
 <div class:active-channel={active} class="channel">
-  <strong style:color={historyColor}>{name}</strong>
-  <span>{lastActiveLabel}</span>
+  <div class="channel-head">
+    <strong style:color={historyColor}>{name}</strong>
+    <span class="last-active">{lastActiveLabel}</span>
+  </div>
+  <div class="station-row">
+    <span class="station-label">{stationLabel}</span>
+    <span class="vertical-limits">{verticalLimits}</span>
+  </div>
   <div class:active={selected} class="split-button">
     <button type="button" onclick={showHistory}>History</button>
     <button type="button" aria-label={`${selected ? 'Remove' : 'Add'} ${name} ${selected ? 'from' : 'to'} history filter`}

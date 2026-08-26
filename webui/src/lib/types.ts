@@ -4,6 +4,11 @@ export type Channel = {
   frequencyHz: number;
   lastActivityMillis: number;
   active: boolean;
+  /** Station name from stations.toml, e.g. "LZIB APP". */
+  label?: string;
+  /** Vertical limits in hundreds of feet, e.g. 40 for 4000 ft. */
+  bot?: number;
+  top?: number;
 };
 
 export type Utterance = {

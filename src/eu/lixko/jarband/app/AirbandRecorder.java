@@ -104,7 +104,12 @@ public final class AirbandRecorder {
         ChannelStatus primaryStatus = pipelines.get(0).status;
         DebugWindow debug = DebugWindow.open(plans.get(0), pfbs.get(0), primaryStatus, config.waterfall(),
                 config.channelWaterfall(), config.vdl2Waterfall(), config.vdl2FrequenciesHz());
-        LiveAudioHub liveAudio = new LiveAudioHub(mergedPlan);
+        StationDirectory stations = StationDirectory.watching(StationDirectory.DEFAULT_PATH);
+        if (!stations.stations().isEmpty()) {
+            System.out.printf("Station labels: %,d channels from %s%n",
+                    stations.stations().size(), StationDirectory.DEFAULT_PATH);
+        }
+        LiveAudioHub liveAudio = new LiveAudioHub(mergedPlan, stations);
         AirbandWebServer web = config.webEnabled()
                 ? new AirbandWebServer(config.webHost(), config.webPort(), config.webRecentChannelLimit(),
                         config.outputDirectory(), liveAudio, config.opusSampleRateHz(), config.opusFrameMillis())

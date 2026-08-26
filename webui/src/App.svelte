@@ -1074,13 +1074,28 @@
   }
 
   function lastActiveText(channel: Channel) {
-    if (channel.active) return 'active now';
-    if (!channel.lastActivityMillis) return 'not active yet';
+    if (channel.active) return 'active';
+    if (!channel.lastActivityMillis) return 'never';
     const seconds = Math.max(0, Math.round((now - channel.lastActivityMillis) / 1000));
-    if (seconds < 60) return `active ${seconds}s ago`;
+    if (seconds < 60) return `${seconds}s ago`;
     const minutes = Math.round(seconds / 60);
-    if (minutes < 60) return `active ${minutes}m ago`;
-    return `active ${Math.round(minutes / 60)}h ago`;
+    if (minutes < 60) return `${minutes}m ago`;
+    return `${Math.round(minutes / 60)}h ago`;
+  }
+
+  function stationText(channel: Channel) {
+    return channel.label ?? '';
+  }
+
+  function verticalLimit(hundredsFeet: number | undefined) {
+    if (hundredsFeet === undefined) return '';
+    return hundredsFeet === 0 ? 'GND' : String(hundredsFeet).padStart(3, '0');
+  }
+
+  /** Vertical limits as an en-dashed range, e.g. "040\u2013095", "\u2013095" or "GND\u2013". */
+  function verticalLimitsText(channel: Channel) {
+    if (channel.bot === undefined && channel.top === undefined) return '';
+    return `${verticalLimit(channel.bot)}\u2013${verticalLimit(channel.top)}`;
   }
 
   function utcTime(millis: number) {
@@ -1216,6 +1231,7 @@
     <div class="channel-grid">
       {#each recentChannels as channel (channel.id)}
         <ChannelTile name={channel.name} active={channel.active} lastActiveLabel={lastActiveText(channel)}
+          stationLabel={stationText(channel)} verticalLimits={verticalLimitsText(channel)}
           selected={selected.has(channel.name)} historyColor={historyChannelColor(channel.name)}
           live={live.has(channel.name)}
           replaying={replayingLast.has(channel.name)}
@@ -1235,6 +1251,7 @@
       <div class="channel-grid">
         {#each filteredChannels as channel (channel.id)}
           <ChannelTile name={channel.name} active={channel.active} lastActiveLabel={lastActiveText(channel)}
+            stationLabel={stationText(channel)} verticalLimits={verticalLimitsText(channel)}
             selected={selected.has(channel.name)} historyColor={historyChannelColor(channel.name)}
             live={live.has(channel.name)}
             replaying={replayingLast.has(channel.name)}

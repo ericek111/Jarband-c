@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 
+import eu.lixko.jarband.app.StationDirectory;
 import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 import eu.lixko.jarband.dsp.channelizer.LogicalChannel;
 import eu.lixko.jarband.recording.EncodedOpusFrame;
@@ -27,8 +28,14 @@ public final class LiveAudioHub implements OpusFrameSink {
     private final List<LogicalChannel> channels;
     private final ChannelActivity[] activity;
     private final CopyOnWriteArraySet<Client> clients = new CopyOnWriteArraySet<>();
+    private final StationDirectory stations;
 
     public LiveAudioHub(ChannelPlan plan) {
+        this(plan, StationDirectory.empty());
+    }
+
+    public LiveAudioHub(ChannelPlan plan, StationDirectory stations) {
+        this.stations = stations;
         this.channels = List.copyOf(plan.channels());
         this.activity = new ChannelActivity[channels.size()];
         for (LogicalChannel channel : channels) {
@@ -68,6 +75,7 @@ public final class LiveAudioHub implements OpusFrameSink {
     }
 
     public String channelListJson(int recentLimit) {
+        stations.refreshIfModified();
         StringBuilder json = new StringBuilder(8192);
         json.append("{\"type\":\"channels\",\"channels\":[");
         for (int i = 0; i < channels.size(); i++) {
@@ -99,11 +107,24 @@ public final class LiveAudioHub implements OpusFrameSink {
                 .append("\"name\":\"").append(escape(channel.name())).append("\",")
                 .append("\"frequencyHz\":").append(Math.round(channel.frequencyHz())).append(',')
                 .append("\"lastActivityMillis\":").append(item.lastActivityMillis).append(',')
-                .append("\"active\":").append(item.active)
-                .append('}');
+                .append("\"active\":").append(item.active);
+        StationDirectory.Station station = stations.get(channel.name());
+        if (station != null) {
+            if (station.label() != null) {
+                json.append(",\"label\":\"").append(escape(station.label())).append('"');
+            }
+            if (station.bot() != null) {
+                json.append(",\"bot\":").append(station.bot());
+            }
+            if (station.top() != null) {
+                json.append(",\"top\":").append(station.top());
+            }
+        }
+        json.append('}');
     }
 
     private String activityJson(LogicalChannel channel) {
+        stations.refreshIfModified();
         StringBuilder json = new StringBuilder(160);
         json.append("{\"type\":\"activity\",\"channel\":");
         appendChannel(json, channel);

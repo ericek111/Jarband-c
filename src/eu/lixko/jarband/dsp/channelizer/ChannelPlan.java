@@ -70,9 +70,14 @@ public record ChannelPlan(PfbConfig pfb, List<LogicalChannel> channels) {
         return pfb.centerFrequency() + signedBin * pfb.branchSpacingHz();
     }
 
+    /** Formats a channel identifier in MHz with three decimals, e.g. 134_930_000 -> "134.930". */
+    public static String designator(double identifierHz) {
+        return String.format(java.util.Locale.ROOT, "%.3f", identifierHz / 1_000_000.0);
+    }
+
     private static String channelName(double frequencyHz, boolean merged25kHz) {
         if (merged25kHz) {
-            return String.format(java.util.Locale.ROOT, "%.3f", frequencyHz / 1_000_000.0);
+            return designator(frequencyHz);
         }
 
         long hz = Math.round(frequencyHz);
@@ -83,7 +88,7 @@ public record ChannelPlan(PfbConfig pfb, List<LogicalChannel> channels) {
             case 1 -> 10_000L;
             default -> 15_000L;
         };
-        return String.format(java.util.Locale.ROOT, "%.3f", identifierHz / 1_000_000.0);
+        return designator(identifierHz);
     }
 
     private static double alignUp(double frequencyHz, double rasterHz) {

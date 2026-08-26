@@ -1,0 +1,19 @@
+# Per-channel station metadata for the web UI. The table name is the channel designator as shown
+# in the UI and the recording folders. Every field is optional.
+#
+#   label = station name shown under the frequency, e.g. "LZIB APP"
+#   bot   = lower vertical limit in hundreds of feet, e.g. "040" is 4000 ft (not octal)
+#   top   = upper vertical limit in hundreds of feet
+#
+# Quote the values to keep leading zeros; bare numbers work too.
+
+["134.480"]
+label = "LZBB M"
+bot = 0
+top = 330
+
+["134.930"]
+label = "LZIB APP"
+bot = 0
+top = 120
+
