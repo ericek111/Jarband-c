@@ -64,7 +64,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     }
 
     @Override
-    public synchronized void accept(int frequencyHz, long unixMillis, int symbolBits,
+    public synchronized void accept(int frequencyHz, long unixMillis, int symbolBits, int reliability,
                                     float framePowerDbfs, float noiseFloorDbfs, float ppmError, boolean burstStart) {
         Batch batch = batches.computeIfAbsent(frequencyHz, ignored -> new Batch());
         if (burstStart && batch.count > 0) {
@@ -87,7 +87,13 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         batch.framePowerDbfs = framePowerDbfs;
         batch.noiseFloorDbfs = noiseFloorDbfs;
         batch.ppmError = ppmError;
-        batch.symbols[batch.count++] = (byte) (symbolBits & 0x07);
+        if (true) {
+            batch.symbols[batch.count++] = (byte) (symbolBits & 0x07);
+        } else { // disabled the reliability reporting for now
+            // JV2S v2 byte: reliability (5 bits) in the high bits, D8PSK symbol (3 bits) in the low
+            batch.symbols[batch.count++] = (byte) (((reliability & 0x1f) << 3) | (symbolBits & 0x07));
+        }
+
         if ((batch.flags & FLAG_BURST_START) != 0 && batch.count >= burstStartFlushSymbols) {
             flush(frequencyHz, batch);
         }
@@ -179,6 +185,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
             candidateOutput.write('2');
             candidateOutput.write('S');
             candidateOutput.write(1);
+            // candidateOutput.write(2);   // JV2S v2: per-symbol reliability in the high 5 bits, disabled for now
             this.socket = candidate;
             this.output = candidateOutput;
             startFeedbackReader(candidate);

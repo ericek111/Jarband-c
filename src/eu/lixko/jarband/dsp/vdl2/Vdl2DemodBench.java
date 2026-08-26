@@ -342,7 +342,7 @@ public final class Vdl2DemodBench {
         int firstBurst = -1;
 
         @Override
-        public void accept(int frequencyHz, long unixMillis, int symbolBits,
+        public void accept(int frequencyHz, long unixMillis, int symbolBits, int reliability,
                            float framePowerDbfs, float noiseFloorDbfs, float ppmError, boolean burstStart) {
             if (burstStart && firstBurst < 0) {
                 firstBurst = bits.size();

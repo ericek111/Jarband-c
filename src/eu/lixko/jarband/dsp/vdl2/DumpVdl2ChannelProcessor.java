@@ -142,6 +142,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private int headerSymbolCount;
     private volatile boolean resetRequested;
     private float phaseDelta;
+    // Confidence of the most recent sliceSymbol() decision, in [0, 1], non-thread-safe.
+    private float sliceConfidence;
     private final Reference reference = new Reference();
     private final Reference leadReference = new Reference();
     private float seedRe;
@@ -404,9 +406,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         // otherwise it exists to supply the rotations the delayed decision needs to fold this
         // symbol into its neighbours' frames.
         int symbol = sliceSymbol(delayedRe, delayedIm, leadReference.re, leadReference.im);
+        float confidence = sliceConfidence;
         leadReference.advance(symbol, delayedRe, delayedIm, dfddAlpha, dfddRotRe, dfddRotIm);
         if (lookahead == 0) {
-            commitSymbol(symbol, delayedRe, delayedIm, 0.0f, 0.0f, unixMillis);
+            commitSymbol(symbol, delayedRe, delayedIm, 0.0f, 0.0f, confidence, unixMillis);
             return;
         }
 
@@ -481,7 +484,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         float im = ringIm[oldest];
         int symbol = sliceSymbol(re, im,
                 reference.re + weight * backRe, reference.im + weight * backIm);
-        commitSymbol(symbol, re, im, weight * backRe, weight * backIm, ringMillis[oldest]);
+        commitSymbol(symbol, re, im, weight * backRe, weight * backIm, sliceConfidence, ringMillis[oldest]);
     }
 
     /**
@@ -490,16 +493,19 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * into what carries forward: it is a local view of this symbol's neighbours, not part of the
      * running average of the past.
      */
-    private void commitSymbol(int symbol, float re, float im, float backRe, float backIm, long unixMillis) {
+    private void commitSymbol(int symbol, float re, float im, float backRe, float backIm,
+                             float confidence, long unixMillis) {
         reference.advance(symbol, re, im, dfddAlpha, dfddRotRe, dfddRotIm);
         int symbolBits = GRAY_CODE[symbol];
+        // Quantise the [0, 1] confidence to the 5 bits the JV2S wire format carries per symbol.
+        int reliability = Math.round(Math.max(0.0f, Math.min(1.0f, confidence)) * 31.0f);
         if (headerSymbolCount < headerSymbols.length) {
             headerSymbols[headerSymbolCount++] = (char) ('0' + symbolBits);
             if (headerSymbolCount == headerSymbols.length) {
                 lastHeaderSymbols = new String(headerSymbols);
             }
         }
-        sink.accept(frequencyHz, unixMillis, symbolBits,
+        sink.accept(frequencyHz, unixMillis, symbolBits, reliability,
                 lastFramePowerDbfs, lastNoiseFloorDbfs, ppmError, symbolsSinceSync == 0);
         // The tracker runs on committed decisions, so the burst is delimited by the better of the
         // two -- a header the immediate decision got wrong no longer truncates the frame.
@@ -592,7 +598,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         float dphi = (float) Math.atan2(productIm, productRe) - phaseDelta;
         // No wrap into [0, 2pi) first: the mask below already reduces modulo 8, and rounding is
         // invariant under the whole-symbol shift a wrap would apply.
-        return Math.round(dphi / PI_OVER_4) & (ARITY - 1);
+        float scaled = dphi / PI_OVER_4;
+        int k = Math.round(scaled);
+        // How far this landed from the nearest constellation point, as a soft confidence in [0, 1]:
+        // 1 is dead on a point, 0 is exactly on the boundary between two. The residual is in
+        // [-0.5, 0.5] symbols regardless of the whole-symbol wrap the mask removes.
+        sliceConfidence = 1.0f - 2.0f * Math.abs(scaled - k);
+        return k & (ARITY - 1);
     }
 
     /**
