@@ -6,6 +6,8 @@ export type Channel = {
   active: boolean;
   /** Station name from stations.toml, e.g. "LZIB APP". */
   label?: string;
+  /** Spoken callsign from stations.toml, e.g. "STEFANIK RADAR". */
+  callsign?: string;
   /** Vertical limits in hundreds of feet, e.g. 40 for 4000 ft. */
   bot?: number;
   top?: number;

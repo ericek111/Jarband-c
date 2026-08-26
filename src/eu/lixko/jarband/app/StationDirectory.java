@@ -16,8 +16,9 @@ import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 /**
  * Optional per-channel station metadata read from {@code stations.toml}. Each table is named after
  * a channel designator ({@code ["134.930"]} or {@code [134.930]}) and carries any of: {@code label}
- * (for example "LZIB APP") and the vertical limits {@code bot}/{@code top} in hundreds of feet
- * (for example "040", which is 4000 ft -- not an octal number).
+ * (for example "LZIB APP"), the spoken {@code callsign} (for example "STEFANIK RADAR") and the
+ * vertical limits {@code bot}/{@code top} in hundreds of feet (for example "040", which is 4000 ft
+ * -- not an octal number).
  *
  * <p>The file is re-read whenever its modification time or size changes, so edits show up in the web
  * UI on the next channel listing without restarting the recorder.
@@ -25,9 +26,9 @@ import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 public final class StationDirectory {
     public static final Path DEFAULT_PATH = Path.of("stations.toml");
 
-    public record Station(String label, Integer bot, Integer top) {
+    public record Station(String label, String callsign, Integer bot, Integer top) {
         public boolean isEmpty() {
-            return label == null && bot == null && top == null;
+            return label == null && callsign == null && bot == null && top == null;
         }
     }
 
@@ -118,8 +119,8 @@ public final class StationDirectory {
         if (prefix.isEmpty()) {
             return;
         }
-        Station station = new Station(string(table, "label"), hundredsOfFeet(table, "bot"),
-                hundredsOfFeet(table, "top"));
+        Station station = new Station(string(table, "label"), string(table, "callsign"),
+                hundredsOfFeet(table, "bot"), hundredsOfFeet(table, "top"));
         if (!station.isEmpty()) {
             stations.put(channelName(prefix), station);
         }

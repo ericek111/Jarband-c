@@ -3,6 +3,7 @@
     name,
     lastActiveLabel,
     stationLabel,
+    stationTitle,
     verticalLimits,
     active,
     selected,
@@ -18,6 +19,7 @@
     name: string;
     lastActiveLabel: string;
     stationLabel: string;
+    stationTitle: string;
     verticalLimits: string;
     active: boolean;
     selected: boolean;
@@ -58,7 +60,7 @@
     <span class="last-active">{lastActiveLabel}</span>
   </div>
   <div class="station-row">
-    <span class="station-label">{stationLabel}</span>
+    <span class="station-label" title={stationTitle}>{stationLabel}</span>
     <span class="vertical-limits">{verticalLimits}</span>
   </div>
   <div class:active={selected} class="split-button">

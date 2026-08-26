@@ -121,7 +121,7 @@
 
   $: channelList = sortedChannels(channelVersion);
   $: recordedChannels = channelList.filter(channel => channel.lastActivityMillis > 0);
-  $: filteredChannels = recordedChannels.filter(channel => channel.name.toLowerCase().includes(filter.trim().toLowerCase()));
+  $: filteredChannels = recordedChannels.filter(channel => matchesFilter(channel, filter));
   $: recentChannels = recordedChannels
     .filter(channel => channel.active || now - channel.lastActivityMillis <= recentWindowMillis)
     .sort((a, b) => a.frequencyHz - b.frequencyHz);
@@ -1083,8 +1083,21 @@
     return `${Math.round(minutes / 60)}h ago`;
   }
 
+  /** Channels are searched by frequency, station label and callsign alike. */
+  function matchesFilter(channel: Channel, query: string) {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return true;
+    return [channel.name, channel.label, channel.callsign]
+      .some(field => field !== undefined && field.toLowerCase().includes(needle));
+  }
+
   function stationText(channel: Channel) {
     return channel.label ?? '';
+  }
+
+  /** Hovering the station name spells it out: the callsign, or the label when it is cut off. */
+  function stationTitleText(channel: Channel) {
+    return channel.callsign ?? channel.label ?? '';
   }
 
   function verticalLimit(hundredsFeet: number | undefined) {
@@ -1231,7 +1244,8 @@
     <div class="channel-grid">
       {#each recentChannels as channel (channel.id)}
         <ChannelTile name={channel.name} active={channel.active} lastActiveLabel={lastActiveText(channel)}
-          stationLabel={stationText(channel)} verticalLimits={verticalLimitsText(channel)}
+          stationLabel={stationText(channel)} stationTitle={stationTitleText(channel)}
+          verticalLimits={verticalLimitsText(channel)}
           selected={selected.has(channel.name)} historyColor={historyChannelColor(channel.name)}
           live={live.has(channel.name)}
           replaying={replayingLast.has(channel.name)}
@@ -1245,13 +1259,14 @@
     <summary>Channels</summary>
     {#if channelsOpen}
       <div class="channels-controls">
-        <input bind:value={filter} type="search" placeholder="Filter channels" />
+        <input bind:value={filter} type="search" placeholder="Filter by frequency, station or callsign" />
         <button type="button" onclick={() => send(socket, { type: 'list_channels' })}>Refresh</button>
       </div>
       <div class="channel-grid">
         {#each filteredChannels as channel (channel.id)}
           <ChannelTile name={channel.name} active={channel.active} lastActiveLabel={lastActiveText(channel)}
-            stationLabel={stationText(channel)} verticalLimits={verticalLimitsText(channel)}
+            stationLabel={stationText(channel)} stationTitle={stationTitleText(channel)}
+            verticalLimits={verticalLimitsText(channel)}
             selected={selected.has(channel.name)} historyColor={historyChannelColor(channel.name)}
             live={live.has(channel.name)}
             replaying={replayingLast.has(channel.name)}

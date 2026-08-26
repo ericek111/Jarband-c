@@ -113,6 +113,9 @@ public final class LiveAudioHub implements OpusFrameSink {
             if (station.label() != null) {
                 json.append(",\"label\":\"").append(escape(station.label())).append('"');
             }
+            if (station.callsign() != null) {
+                json.append(",\"callsign\":\"").append(escape(station.callsign())).append('"');
+            }
             if (station.bot() != null) {
                 json.append(",\"bot\":").append(station.bot());
             }
