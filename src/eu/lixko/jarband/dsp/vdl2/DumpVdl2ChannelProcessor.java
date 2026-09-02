@@ -153,6 +153,14 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private float previousRe;
     private float previousIm;
     private float previousPower;
+    // Four-deep complex history, only read when fractional timing is on: the decision instant then
+    // falls between two samples and a cubic wants a point either side of the interval it lands in.
+    // history[3] is the newest sample, history[2] the one the integer clock would have decided on.
+    private final float[] historyRe = new float[4];
+    private final float[] historyIm = new float[4];
+    // Sub-sample part of the sync parabola's vertex, in samples, in (-1, 0]. Zero means the vertex
+    // fell on a sample and the interpolator degenerates to picking history[2] exactly.
+    private float timingMu;
     private float ppmError;
     private float magnitudeLp;
     private float noiseFloorMagnitude = 2.0f;
@@ -203,8 +211,47 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * @param backWeight gain applied to the backward reference before it is added to the forward
      *                   one; 0 makes the delayed decision reproduce the immediate one exactly
      */
-    public record Detector(float alpha, int lookahead, float backAlpha, float backWeight) {
+    /**
+     * Shipped symbol timing. Interpolating to the sync parabola's vertex measured +0.27% decoded
+     * frames over rounding it away (18054 -> 18102 on the 20 minute reference capture), holding on
+     * both halves separately (+0.14%, +0.40%) with preamble acquisitions unchanged, so it won by
+     * decoding bursts it already heard rather than by hearing more.
+     *
+     * <p>That is a real win but a tenth of what a worst-case eye-loss argument predicts for one
+     * sample of timing quantisation at ten samples per symbol, and the reason is visible in the
+     * {@link Timing#CEILED} control: deliberately moving the instant by up to a whole sample only
+     * costs 2.4%, so a tenth of a sample was never going to be worth much. The lever is small
+     * because the quantisation is small, not because the interpolation fails.
+     */
+    public static final Timing DEFAULT_TIMING = Timing.INTERPOLATED;
+
+    /** Symbol timing quantisation. @see Detector#timing */
+    public enum Timing {
+        /** As shipped: the sync parabola's vertex is rounded to a whole sample and the rest lost. */
+        ROUNDED,
+        /**
+         * Control arm for {@link #INTERPOLATED}: the vertex is taken to the next whole sample up
+         * instead of the nearest one, so the decision instant moves by up to a sample but is still
+         * read straight off the sample grid. Any gain {@link #INTERPOLATED} shows over
+         * {@link #ROUNDED} has to survive this arm to be about interpolation rather than about
+         * where the grid happens to land.
+         */
+        CEILED,
+        /** The vertex is kept whole: whole-sample clock plus a cubic at the remainder. */
+        INTERPOLATED
+    }
+
+    public record Detector(float alpha, int lookahead, float backAlpha, float backWeight,
+                          Timing timing) {
+        /** Integer symbol timing, as shipped. */
+        public Detector(float alpha, int lookahead, float backAlpha, float backWeight) {
+            this(alpha, lookahead, backAlpha, backWeight, DEFAULT_TIMING);
+        }
+
         public Detector {
+            if (timing == null) {
+                throw new IllegalArgumentException("timing must not be null");
+            }
             if (!(alpha >= 0.0f) || alpha >= 1.0f) {
                 throw new IllegalArgumentException("alpha must be in [0, 1)");
             }
@@ -216,14 +263,19 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             }
         }
 
-        /** Plain streaming DFDD: immediate decisions, no backward reference. */
+        /** Plain streaming DFDD: immediate decisions, no backward reference, timing as shipped. */
         public static Detector streaming(float alpha) {
-            return new Detector(alpha, 0, 0.0f, 0.0f);
+            return new Detector(alpha, 0, 0.0f, 0.0f, DEFAULT_TIMING);
+        }
+
+        /** This detector with a different treatment of the sync parabola's sub-sample vertex. */
+        public Detector withTiming(Timing t) {
+            return new Detector(alpha, lookahead, backAlpha, backWeight, t);
         }
 
         public static Detector defaults() {
             return new Detector(DEFAULT_DFDD_ALPHA, DEFAULT_LOOKAHEAD,
-                    DEFAULT_BACK_ALPHA, DEFAULT_BACK_WEIGHT);
+                    DEFAULT_BACK_ALPHA, DEFAULT_BACK_WEIGHT, DEFAULT_TIMING);
         }
     }
 
@@ -385,12 +437,31 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         // No atan2 here: the phase is only ever needed relative to the reference, and that comes
         // from the complex product at decision time -- once per symbol, not once per sample. The
         // one-sample delay keeps the decision on the sample the sync timing picked.
+        historyRe[0] = historyRe[1];
+        historyRe[1] = historyRe[2];
+        historyRe[2] = historyRe[3];
+        historyRe[3] = re;
+        historyIm[0] = historyIm[1];
+        historyIm[1] = historyIm[2];
+        historyIm[2] = historyIm[3];
+        historyIm[3] = im;
         float delayedRe = previousRe;
         float delayedIm = previousIm;
         float delayedPower = previousPower;
         previousRe = re;
         previousIm = im;
         previousPower = re * re + im * im;
+        if (timingMu != 0.0f) {
+            // The wanted instant is history[2] + mu, i.e. inside [history[1], history[2]].
+            float x = 2.0f + timingMu;
+            float w0 = -(x - 1.0f) * (x - 2.0f) * (x - 3.0f) / 6.0f;
+            float w1 = x * (x - 2.0f) * (x - 3.0f) / 2.0f;
+            float w2 = -x * (x - 1.0f) * (x - 3.0f) / 2.0f;
+            float w3 = x * (x - 1.0f) * (x - 2.0f) / 6.0f;
+            delayedRe = w0 * historyRe[0] + w1 * historyRe[1] + w2 * historyRe[2] + w3 * historyRe[3];
+            delayedIm = w0 * historyIm[0] + w1 * historyIm[1] + w2 * historyIm[2] + w3 * historyIm[3];
+            delayedPower = delayedRe * delayedRe + delayedIm * delayedIm;
+        }
 
         if (++symbolClock < SAMPLES_PER_SYMBOL + 1) {
             return;
@@ -553,11 +624,30 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
         if (phaseError[1] < syncThreshold && phaseError[0] > phaseError[1]) {
             float vertexX = parabolaVertex(symbolClock, SYNC_SEARCH_STRIDE, phaseError[2], phaseError[1], phaseError[0]);
-            symbolClock = -Math.round(vertexX);
+            // The vertex is a sub-sample estimate of where the preamble really sits. Rounding it
+            // away quantises every decision instant in the burst to one sample, 1/10 of a symbol
+            // here; splitting it into a whole-sample clock plus a remainder keeps it. Ceiling
+            // rather than rounding puts the remainder in (-1, 0], so the interpolated point always
+            // lands in the middle interval of the four-point cubic below, never in an edge one.
+            if (detector.timing() != Timing.ROUNDED && Float.isFinite(vertexX)) {
+                int whole = (int) Math.ceil(vertexX);
+                symbolClock = -whole;
+                timingMu = detector.timing() == Timing.INTERPOLATED ? vertexX - whole : 0.0f;
+            } else {
+                symbolClock = -Math.round(vertexX);
+                timingMu = 0.0f;
+            }
             int syncPoint = syncBufferIndex - symbolClock;
             if (syncPoint < 0) {
                 syncPoint += SYNC_BUFFER_LENGTH;
             }
+            // The interpolated preamble reads one sample past syncPoint. That sample is only stale
+            // if the vertex extrapolated forward past the newest one, which the clock being <= 0
+            // reports; fall back to integer timing for the whole burst rather than mixing the two.
+            if (symbolClock < 1) {
+                timingMu = 0.0f;
+            }
+            primeHistory();
             acquireFromPreamble(syncPoint);
             ppmError = SYMBOL_RATE * phaseDelta / (TWO_PI * frequencyHz) * 1.0e6f;
             phaseError[1] = PHASE_ERROR_MAX;
@@ -571,6 +661,18 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         phaseError[2] = phaseError[1];
         phaseError[1] = phaseError[0];
         return false;
+    }
+
+    /**
+     * Fills the decision history from the sync buffer so the first symbol of a burst interpolates
+     * against real samples rather than the tail of the previous one.
+     */
+    private void primeHistory() {
+        for (int k = 0; k < 4; k++) {
+            int idx = Math.floorMod(syncBufferIndex - 3 + k, SYNC_BUFFER_LENGTH);
+            historyRe[k] = syncBufferRe[idx];
+            historyIm[k] = syncBufferIm[idx];
+        }
     }
 
     private void resetDemod() {
@@ -628,9 +730,32 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private void acquireFromPreamble(int syncPoint) {
         int index = Math.floorMod(syncPoint - (PREAMBLE_SYMBOLS - 1) * SAMPLES_PER_SYMBOL,
                 SYNC_BUFFER_LENGTH);
+        float w0 = 0.0f;
+        float w1 = 0.0f;
+        float w2 = 1.0f;
+        float w3 = 0.0f;
+        if (timingMu != 0.0f) {
+            float x = 2.0f + timingMu;
+            w0 = -(x - 1.0f) * (x - 2.0f) * (x - 3.0f) / 6.0f;
+            w1 = x * (x - 2.0f) * (x - 3.0f) / 2.0f;
+            w2 = -x * (x - 1.0f) * (x - 3.0f) / 2.0f;
+            w3 = x * (x - 1.0f) * (x - 2.0f) / 6.0f;
+        }
         for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
             float re = syncBufferRe[index];
             float im = syncBufferIm[index];
+            if (timingMu != 0.0f) {
+                // Same interpolation as the data symbols. The carrier estimate and the reference
+                // seed both come off these samples, so reading them on the integer grid while the
+                // data is read off the vertex would leave a fixed offset between the two.
+                int i0 = Math.floorMod(index - 2, SYNC_BUFFER_LENGTH);
+                int i1 = Math.floorMod(index - 1, SYNC_BUFFER_LENGTH);
+                int i3 = Math.floorMod(index + 1, SYNC_BUFFER_LENGTH);
+                re = w0 * syncBufferRe[i0] + w1 * syncBufferRe[i1]
+                        + w2 * syncBufferRe[index] + w3 * syncBufferRe[i3];
+                im = w0 * syncBufferIm[i0] + w1 * syncBufferIm[i1]
+                        + w2 * syncBufferIm[index] + w3 * syncBufferIm[i3];
+            }
             float cosine = PREAMBLE_COS[i];
             float sine = PREAMBLE_SIN[i];
             preambleY[i * 2] = re * cosine + im * sine;

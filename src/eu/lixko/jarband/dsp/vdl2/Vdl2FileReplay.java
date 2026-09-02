@@ -247,32 +247,19 @@ public final class Vdl2FileReplay {
         Vdl2MatchedFilter.Config filter = Vdl2MatchedFilter.Config.defaults();
         float thr = DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD;
         List<Cfg> c = new ArrayList<>();
-        // The shipped default against the neighbourhood of every knob that still has one. Edit
-        // freely -- this list is the experiment, not an interface. One cell runs per thread, so a
-        // sweep can be as wide as the machine has cores before it costs any extra wall time.
-        // Finalists, to be run over each half of the capture separately: the sweeps above chose
-        // from differences of a few frames in 7700, which is the size at which a plateau can be
-        // mistaken for a peak, so nothing is adopted until its ranking survives on both halves.
-        // The shipped default against what it replaced, and the reach of the backward half. The
-        // weights decay as backAlpha^(d-1), so this should flatten out well before it reaches the
-        // whole-burst buffering it replaced -- if it does not, the delay line is too short.
-        c.add(new Cfg("default_la16", filter, thr, def()));
-        c.add(new Cfg("pre0722_streaming", new Vdl2MatchedFilter.Config(7500f, 63), thr,
-                DumpVdl2ChannelProcessor.Detector.streaming(
-                        DumpVdl2ChannelProcessor.DEFAULT_DFDD_ALPHA)));
-        c.add(new Cfg("streaming_at_default_cut", filter, thr,
-                DumpVdl2ChannelProcessor.Detector.streaming(
-                        DumpVdl2ChannelProcessor.DEFAULT_DFDD_ALPHA)));
-        for (int la : new int[] { 2, 4, 6, 8, 12, 24, 32, 64, 128 }) {
-            c.add(new Cfg(String.format(Locale.ROOT, "la%03d", la), filter, thr,
-                    new DumpVdl2ChannelProcessor.Detector(0.75f, la, 0.75f, 0.50f)));
-        }
-        c.add(new Cfg("b0.70", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.70f, 0.50f)));
-        c.add(new Cfg("b0.80", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.80f, 0.50f)));
-        c.add(new Cfg("w0.40", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.75f, 0.40f)));
-        c.add(new Cfg("w0.60", filter, thr, new DumpVdl2ChannelProcessor.Detector(0.75f, DumpVdl2ChannelProcessor.DEFAULT_LOOKAHEAD, 0.75f, 0.60f)));
-        c.add(new Cfg("cut7000", new Vdl2MatchedFilter.Config(7000f, 63), thr, def()));
-        c.add(new Cfg("cut7250", new Vdl2MatchedFilter.Config(7250f, 63), thr, def()));
+        // Edit freely -- this list is the experiment, not an interface. One cell runs per
+        // thread, so a sweep can be as wide as the machine has cores before it costs any extra
+        // wall time, and finalists are re-run over each half of the capture separately.
+        //
+        // Axis D1 alone, against the shipped A0/D0 baseline. CEILED is the control: it moves the
+        // decision instant by up to a whole sample without interpolating, so a gain that shows up
+        // there is about where the sample grid happens to land, not about keeping the vertex.
+        c.add(new Cfg("d0_rounded", filter, thr,
+                def().withTiming(DumpVdl2ChannelProcessor.Timing.ROUNDED)));
+        c.add(new Cfg("d0_ceiled", filter, thr,
+                def().withTiming(DumpVdl2ChannelProcessor.Timing.CEILED)));
+        c.add(new Cfg("d1_interp", filter, thr,
+                def().withTiming(DumpVdl2ChannelProcessor.Timing.INTERPOLATED)));
         return c;
     }
 
