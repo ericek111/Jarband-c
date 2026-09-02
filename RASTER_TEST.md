@@ -309,9 +309,11 @@ and nothing on this axis is adoptable without measuring it.
 
 ## Metrics and decision rules
 
-Cost from `PfbCostBench` (`rate=`, `branches=`, `m=`, `seconds=`); response from
-`PfbResponseBench`. Both currently live in `dsp/acars` and belong in `dsp/channelizer` once the
-raster is real.
+Cost and per-bin response were measured by `PfbCostBench` and `PfbResponseBench`, and the A3
+synthesis spike by `PfbSynthBench` / `Pfb2SynthBench` / `Pfb2ChannelFilterBench`. All five were
+deleted once the raster shipped: the geometry they were sweeping is now fixed in `RasterFrontEnd`
+(320 branches, m=8), so re-running them would only re-derive a decision already made. Recover them
+from history if a future change reopens the bank geometry.
 
 Yield for ACARS from `AcarsFileReplay` plus `acarstune/score.py` (decodes minus cross-channel
 ghosts), `compare.py` (paired delta-SNR against a reference arm, SE ~0.03 dB at n~305) and
