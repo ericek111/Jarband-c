@@ -12,15 +12,16 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * TEMPORARY tuning aid: writes the shared resampled ACARS window to a file, so a capture taken on
- * the machine with the SDR can be replayed here through {@link AcarsFileReplay} at the exact point
- * the live chain hands the window to the channel processors.
+ * Writes a resampled ACARS window to a file: the intermediate the chain used to run on, in the
+ * shape {@link AcarsFileReplay} reads back.
  *
- * <p>Dumping the window rather than the SDR stream is what makes remote tuning practical: the
- * default 480 kHz window is 6.9 MB/s as cs16 against 32 MB/s for the 8 MHz I/Q, and every arm of a
- * replay A/B shares one wideband resample anyway, so nothing downstream of the resampler is lost.
- * The one thing it fixes in place is the resample itself -- window center, width and msresamp
- * quality cannot be re-tuned from such a file, only everything after them.
+ * <p>The receiver no longer produces a window -- ACARS takes its channels from the 25 kHz raster
+ * bank -- so this is now a harness class only, used by the replay to derive a window from a
+ * full-band capture and to name the result. It stays because the window arms are still the
+ * reference a front-end change is measured against, and because a window is far cheaper to move
+ * off a remote receiver than the SDR stream: 480 kHz is 1.9 MB/s as cs16 against 32 MB/s for the
+ * 8 MHz I/Q. What such a file fixes in place is the resample itself -- window center, width and
+ * msresamp quality cannot be re-tuned from it, only everything after them.
  *
  * <p>The file name carries the parameters in the same shape as the VDL2 reference captures
  * ({@code acars_c131687500_s480000.cs16}), so a replay never has to be told them by hand.

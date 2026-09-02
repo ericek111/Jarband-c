@@ -109,7 +109,7 @@ public final class Vdl2FileReplay {
         double inputRate = Double.parseDouble(argStr(args, "rate", "8000000"));
         double inputCenter = Double.parseDouble(argStr(args, "center", "133500005"));
         int windowCenter = Integer.parseInt(argStr(args, "windowcenter",
-                String.valueOf(Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ)));
+                String.valueOf(Vdl2WidebandResampler.DEFAULT_CENTER_HZ)));
         double maxSeconds = Double.parseDouble(argStr(args, "seconds", "0"));   // 0 = whole file
         double skipSeconds = Double.parseDouble(argStr(args, "skip", "0"));
         int basePort = Integer.parseInt(argStr(args, "baseport", "45510"));

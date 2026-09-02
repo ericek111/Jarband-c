@@ -65,8 +65,6 @@ preroll_millis = 80
 [debug]
 waterfall = false
 channel_waterfall = false
-# Per-configured-frequency VDL2 power waterfall after tuning and channel filtering.
-vdl2_waterfall = false
 
 [web]
 enabled = true
@@ -76,18 +74,9 @@ recent_channel_limit = 32
 
 [vdl2]
 enabled = true
-# Fallback front end. VDL2 normally takes its channels from the shared 25 kHz raster bank, which
-# costs less than this resample and serves ACARS and the 25 kHz voice channels from the same pass.
-# These settings are used only when debug.vdl2_waterfall or iq_stream_enabled is on, because both
-# are defined on a wideband window and a bank hands out channels rather than a window.
-#
-# Also used by the raw I/Q benchmark stream (stock dumpvdl2 run on that stream needs
-# --oversample 4 to match). Centred on the midpoint of frequencies_hz and only as wide as their
-# span needs: the channels occupy 300 kHz, so 420 kHz = 4 x 105 kHz covers them with margin.
-window_center_hz = 136_825_000
-# must stay oversample * 105000
-window_sample_rate_hz = 420_000
-oversample = 4
+# Channels come from the shared 25 kHz raster bank: every VDL2 frequency is an exact multiple of
+# 25 kHz, so the bank lands each one on a bin at the 105 kHz demod rate. There is no wideband
+# window and nothing to configure about the front end.
 # Preamble sync error threshold. Measured: 2-4 is a flat plateau, but looser is very
 # destructive (12 loses ~38% of frames) because a false sync makes the demodulator
 # deaf to real bursts until the burst tracker rejects the header.
@@ -107,9 +96,14 @@ symbol_max_batch_millis = 25
 # 8DPSK symbols and keeps burst length, FEC, framing and protocol decoding.
 output_host = "127.0.0.1"
 output_port = 45502
-# Optional reference stream for running dumpvdl2's built-in demodulator on the
-# exact same I/Q window.
+# Optional reference stream for running dumpvdl2's built-in demodulator on the same air. This is
+# the one thing left in the receiver defined on a span of spectrum rather than on a channel, so it
+# resamples a window of its own; it does not affect how Jarband demodulates. Centred on the
+# midpoint of frequencies_hz and only as wide as their span needs: the channels occupy 300 kHz, so
+# 420 kHz covers them with margin. Stock dumpvdl2 on this stream needs --oversample 4 to match.
 iq_stream_enabled = true
+iq_stream_center_hz = 136_825_000
+iq_stream_sample_rate_hz = 420_000
 iq_output_host = "127.0.0.1"
 iq_output_port = 21401
 frequencies_hz = [
@@ -142,16 +136,10 @@ frequencies_hz = [
   131_825_000,
   131_850_000,
 ]
-# Fallback front end, same pattern as [vdl2]. ACARS normally takes its channels from the shared
-# 25 kHz raster bank at 48 kHz; this window is used only when window_dump_path below is set, since
-# the dump writes the resampled window and a bank does not produce one. Measured equivalent: over
-# 600 s of air the raster arm decoded 100 messages against the window's 96, zero cross-channel
-# ghosts on both, paired dSNR +0.01 +/- 0.04 dB.
-#
-# Must be a multiple of 48000 (4 x acarsdec's 12 kHz). The channels span 325 kHz, so 480 kHz
-# holds them with ~78 kHz of margin from the resampler's band edge.
-window_center_hz = 131_687_500
-window_sample_rate_hz = 480_000
+# Channels come from the same 25 kHz raster bank as VDL2, delivered at 48 kHz -- 4 x acarsdec's
+# rate, leaving this chain one integer /4 and no wideband work of its own. Measured against the
+# 480 kHz window it replaced: over 600 s of air the raster arm decoded 100 messages to the
+# window's 96, zero cross-channel ghosts on both, paired dSNR +0.01 +/- 0.04 dB.
 # Linear-phase FIR channel filter at 48 kHz, just before envelope detection -- the part acarsdec's
 # own front end lacks entirely (it boxcar-integrates and takes the magnitude). The cutoff is the
 # -6 dB point; ACARS occupies roughly +/-3.6 kHz, so the default keeps the signal and starts the
@@ -174,14 +162,5 @@ channel_filter_taps = 63
 fifo_path = "acars-audio.fifo"
 format = "float32"
 gain = 1.0
-# TEMPORARY tuning capture: writes the 480 kHz window to a file that can be copied off a remote
-# receiver and replayed here with
-#   AcarsFileReplay window=<file> out=/tmp/acars cutoffs=4500,5500,6500
-# Empty path = off; setting it switches ACARS back to the window front end for the run, since the
-# dump is of a window. The rate, center and format are appended to the name, so the replay needs
-# no further arguments. cs16 is 1.92 MB/s (1.7 GiB for 15 min); cf32 is exactly what the chain saw,
-# at twice that. Recording stops itself after window_dump_seconds (0 = until shutdown); the
-# receiver keeps running either way.
-window_dump_path = ""
-window_dump_format = "cs16"
-window_dump_seconds = 900
+# Chain tuning is done offline, from a full-band capture:
+#   AcarsFileReplay file=<capture.cs16> out=/tmp/acars cutoffs=4500,5500,6500

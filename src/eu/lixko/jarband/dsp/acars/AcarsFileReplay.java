@@ -34,12 +34,12 @@ import eu.lixko.jarband.dsp.vdl2.Vdl2WidebandResampler;
  * magnitude) and is the baseline the FIR arms have to beat -- acarsdec cannot be pointed at an
  * 8 MHz capture itself, since its SDR inputs require a rate that is a multiple of 12 kHz.
  *
- * <p>Two input forms. {@code file=} is a raw SDR capture, which is wideband-resampled here exactly
- * as the live chain does it. {@code window=} is a capture of the already-resampled window written
- * by {@link AcarsWindowDump}, which skips the resample entirely: that is the cheaper and more
- * faithful way to tune, since it replays precisely the samples the channel processors saw live,
- * and it is small enough to copy off a remote receiver. Window rate, center and sample format are
- * read from the file name ({@code acars_c131687500_s480000.cs16}) unless overridden.
+ * <p>Two input forms. {@code file=} is a raw SDR capture, and is the one to use: the raster arm
+ * needs the full band, and the window arms are reconstructed from it here. {@code window=} is a
+ * capture of an already-resampled window in {@link AcarsWindowDump}'s format, which skips the
+ * resample entirely -- smaller to move around, but it can only feed the window arms, and it fixes
+ * the resample itself beyond reach of tuning. Window rate, center and sample format are read from
+ * the file name ({@code acars_c131687500_s480000.cs16}) unless overridden.
  *
  * <p>Usage:
  * {@code java ... AcarsFileReplay file=capture.cs16 rate=8000000 center=133500005 out=/tmp/acars
@@ -50,6 +50,14 @@ import eu.lixko.jarband.dsp.vdl2.Vdl2WidebandResampler;
  * {@code acarsdec --sndfile 'file=/tmp/acars_fir5500.f32,subtype=0x6,channels=4' ...}
  */
 public final class AcarsFileReplay {
+
+    /**
+     * The window the recorder used to resample to, before the 25 kHz raster bank replaced it.
+     * Kept here because the window arms are still the reference this harness measures against;
+     * nothing in the running receiver produces a window any more.
+     */
+    private static final int DEFAULT_WINDOW_CENTER_HZ = 131_687_500;
+    private static final int DEFAULT_WINDOW_SAMPLE_RATE_HZ = 480_000;
 
     private static final int BLOCK_SAMPLES = 65_280;   // matches SoapyCaptureReader
     private static final int BATCH_BLOCKS = 16;
@@ -83,10 +91,10 @@ public final class AcarsFileReplay {
         WindowFileName named = windowFile == null ? null : WindowFileName.parse(windowFile);
         int windowCenter = Integer.parseInt(argStr(args, "windowcenter",
                 String.valueOf(named != null && named.centerHz() > 0 ? named.centerHz()
-                        : AcarsProcessor.DEFAULT_WINDOW_CENTER_HZ)));
+                        : DEFAULT_WINDOW_CENTER_HZ)));
         int windowRate = Integer.parseInt(argStr(args, "windowrate",
                 String.valueOf(named != null && named.rateHz() > 0 ? named.rateHz()
-                        : AcarsProcessor.DEFAULT_WINDOW_SAMPLE_RATE_HZ)));
+                        : DEFAULT_WINDOW_SAMPLE_RATE_HZ)));
         AcarsWindowDump.Format windowFormat = AcarsWindowDump.Format.parse(
                 argStr(args, "windowformat",
                         named != null ? named.format().name() : AcarsWindowDump.Format.CS16.name()));

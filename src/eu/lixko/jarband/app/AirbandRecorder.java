@@ -28,9 +28,9 @@ import eu.lixko.jarband.dsp.channelizer.RasterFrontEnd;
 import eu.lixko.jarband.dsp.channelizer.RasterVoiceRing;
 import eu.lixko.jarband.dsp.channelizer.LogicalChannel;
 import eu.lixko.jarband.dsp.channelizer.PfbConfig;
+import eu.lixko.jarband.dsp.acars.AcarsChannelProcessor;
 import eu.lixko.jarband.dsp.acars.AcarsFifoSink;
 import eu.lixko.jarband.dsp.acars.AcarsProcessor;
-import eu.lixko.jarband.dsp.acars.AcarsWindowDump;
 import eu.lixko.jarband.dsp.vdl2.IqTcpStreamer;
 import eu.lixko.jarband.dsp.vdl2.DumpVdl2ChannelProcessor;
 import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
@@ -61,17 +61,10 @@ public final class AirbandRecorder {
         int sdrCount = sdrConfigs.size();
 
         // One channel plan per SDR, then a merged plan with a single recording slot per frequency.
-        // The VDL2 waterfall and the raw-I/Q stream are defined on a wideband window and a bank
-        // hands out channels, not a window, so those two debug features keep the old msresamp path.
-        boolean vdl2WindowNeeded = config.vdl2Waterfall() || config.vdl2IqStreamEnabled();
-        boolean vdl2OnRaster = config.vdl2Enabled() && !vdl2WindowNeeded;
         // Only the primary SDR has a raster front end, so only its 25 kHz channels come off the
         // bank; the same frequency seen by a secondary SDR stays on the three-bin fallback and the
         // merger arbitrates between them as it always has.
         boolean rasterVoice = !config.merge25kHzFrequencies().isEmpty();
-        // The ACARS tuning dump writes the resampled window, which a bank does not produce, so it
-        // keeps the old path exactly as the VDL2 waterfall does.
-        boolean acarsOnRaster = config.acarsEnabled() && config.acarsWindowDumpPath() == null;
 
         List<PfbConfig> pfbs = new ArrayList<>(sdrCount);
         List<ChannelPlan> plans = new ArrayList<>(sdrCount);
@@ -120,10 +113,10 @@ public final class AirbandRecorder {
         RasterVoiceRing voiceRing = voiceFrequenciesHz.isEmpty() ? null
                 : new RasterVoiceRing(voiceFrequenciesHz.size(), ringFramesBySdr[0],
                         RasterChannelizer.RASTER_HZ);
-        RasterFrontEnd rasterFrontEnd = vdl2OnRaster || acarsOnRaster || voiceRing != null
+        RasterFrontEnd rasterFrontEnd = config.vdl2Enabled() || config.acarsEnabled() || voiceRing != null
                 ? new RasterFrontEnd(config.sampleRateHz(), config.centerFrequencyHz(),
-                        vdl2OnRaster ? config.vdl2FrequenciesHz() : List.of(),
-                        acarsOnRaster ? config.acarsFrequenciesHz() : List.of(),
+                        config.vdl2Enabled() ? config.vdl2FrequenciesHz() : List.of(),
+                        config.acarsEnabled() ? config.acarsFrequenciesHz() : List.of(),
                         voiceFrequenciesHz, DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE,
                         RasterFrontEnd.DEFAULT_SEMI_LENGTH, SoapyCaptureReader.OUTPUT_BLOCK_SAMPLES)
                 : null;
@@ -141,8 +134,8 @@ public final class AirbandRecorder {
         }
 
         ChannelStatus primaryStatus = pipelines.get(0).status;
-        DebugWindow debug = DebugWindow.open(plans.get(0), pfbs.get(0), primaryStatus, config.waterfall(),
-                config.channelWaterfall(), config.vdl2Waterfall(), config.vdl2FrequenciesHz());
+        DebugWindow debug = DebugWindow.open(plans.get(0), pfbs.get(0), primaryStatus,
+                config.waterfall(), config.channelWaterfall());
         StationDirectory stations = StationDirectory.watching(StationDirectory.DEFAULT_PATH);
         if (!stations.stations().isEmpty()) {
             System.out.printf("Station labels: %,d channels from %s%n",
@@ -157,40 +150,20 @@ public final class AirbandRecorder {
             System.out.printf("Airband web dashboard: http://%s:%d/airband/%n", config.webHost(), config.webPort());
         }
 
-        Vdl2Processor vdl2;
-        if (!config.vdl2Enabled()) {
-            vdl2 = null;
-        } else if (vdl2WindowNeeded) {
-            vdl2 = new Vdl2Processor(config.sampleRateHz(), config.centerFrequencyHz(),
-                    config.vdl2FrequenciesHz(), config.vdl2Output(), debug.vdl2IqSink(),
-                    config.vdl2WindowCenterHz(),
-                    config.vdl2WindowSampleRateHz(), config.vdl2Oversample(),
-                    config.vdl2SyncThreshold(), config.vdl2MaxPpm(),
-                    config.vdl2MatchedFilter(),
-                    config.vdl2SymbolMaxBatchSymbols(),
-                    config.vdl2SymbolBurstStartFlushSymbols(),
-                    config.vdl2SymbolMaxBatchMillis(),
-                    config.vdl2IqStreamEnabled() ? config.vdl2IqStreamOutput() : null);
-        } else {
-            vdl2 = new Vdl2Processor(config.vdl2FrequenciesHz(), config.vdl2Output(),
-                    DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE,
-                    config.vdl2SyncThreshold(), config.vdl2MaxPpm(), config.vdl2MatchedFilter(),
-                    config.vdl2SymbolMaxBatchSymbols(),
-                    config.vdl2SymbolBurstStartFlushSymbols(),
-                    config.vdl2SymbolMaxBatchMillis());
-        }
+        Vdl2Processor vdl2 = !config.vdl2Enabled() ? null
+                : new Vdl2Processor(config.vdl2FrequenciesHz(), config.vdl2Output(),
+                        DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE,
+                        config.vdl2SyncThreshold(), config.vdl2MaxPpm(), config.vdl2MatchedFilter(),
+                        config.vdl2SymbolMaxBatchSymbols(),
+                        config.vdl2SymbolBurstStartFlushSymbols(),
+                        config.vdl2SymbolMaxBatchMillis());
         Vdl2Worker vdl2Worker = vdl2 == null ? null
-                : new Vdl2Worker(vdl2, vdl2OnRaster ? config.vdl2FrequenciesHz().size() : 0);
+                : new Vdl2Worker(vdl2, config.vdl2FrequenciesHz().size());
         if (vdl2 != null) {
-            System.out.printf("VDL2 demod enabled (primary SDR), %s front end%n",
-                    vdl2WindowNeeded ? "wideband window (VDL2 waterfall or I/Q stream is on)"
-                            : "25 kHz raster");
-            System.out.printf("  %,d channels, window %.6f MHz @ %.3f MSps, "
-                            + "sync threshold %.2f, max ppm %.1f, first flush %,d sym, "
+            System.out.printf("VDL2 demod enabled (primary SDR), 25 kHz raster front end%n"
+                            + "  %,d channels, sync threshold %.2f, max ppm %.1f, first flush %,d sym, "
                             + "batch %,d sym/%,d ms, symbols -> %s:%d%n",
                     config.vdl2FrequenciesHz().size(),
-                    config.vdl2WindowCenterHz() / 1_000_000.0,
-                    config.vdl2WindowSampleRateHz() / 1_000_000.0,
                     config.vdl2SyncThreshold(),
                     config.vdl2MaxPpm(),
                     config.vdl2SymbolBurstStartFlushSymbols(),
@@ -199,52 +172,29 @@ public final class AirbandRecorder {
                     config.vdl2Output().getHostString(),
                     config.vdl2Output().getPort());
         }
-        IqTcpStreamWorker iqStreamWorker = config.vdl2IqStreamEnabled() && vdl2 == null
-                ? new IqTcpStreamWorker(new IqTcpStreamer(config.sampleRateHz(), config.centerFrequencyHz(),
-                        config.vdl2WindowCenterHz(), config.vdl2WindowSampleRateHz(),
-                        config.vdl2IqStreamOutput()))
-                : null;
+        IqTcpStreamWorker iqStreamWorker = !config.vdl2IqStreamEnabled() ? null
+                : new IqTcpStreamWorker(new IqTcpStreamer(config.sampleRateHz(),
+                        config.centerFrequencyHz(), config.vdl2IqStreamCenterHz(),
+                        config.vdl2IqStreamSampleRateHz(), config.vdl2IqStreamOutput()));
         AcarsProcessor acars = null;
         if (config.acarsEnabled()) {
             AcarsFifoSink acarsSink = new AcarsFifoSink(config.acarsFifoPath(), config.acarsFormat(),
                     config.acarsGain(), config.acarsFrequenciesHz().size());
-            if (acarsOnRaster) {
-                acars = new AcarsProcessor(config.acarsFrequenciesHz(),
-                        RasterFrontEnd.ACARS_RATE_HZ, config.acarsChannelFilter(), acarsSink);
-            } else {
-                AcarsWindowDump acarsDump = null;
-                if (config.acarsWindowDumpPath() != null) {
-                    acarsDump = new AcarsWindowDump(config.acarsWindowDumpPath(),
-                            config.acarsWindowDumpFormat(), config.acarsWindowSampleRateHz(),
-                            config.acarsWindowCenterHz(), config.acarsWindowDumpSeconds());
-                    System.out.printf("ACARS window dump (TEMPORARY): %s, %s, %s%n",
-                            acarsDump.path(), config.acarsWindowDumpFormat(),
-                            config.acarsWindowDumpSeconds() > 0
-                                    ? String.format("%.0f s (%,.1f MiB)", config.acarsWindowDumpSeconds(),
-                                            config.acarsWindowDumpSeconds() * config.acarsWindowSampleRateHz()
-                                                    * config.acarsWindowDumpFormat().bytesPerSample()
-                                                    / (double) (1 << 20))
-                                    : "until shutdown");
-                }
-                acars = new AcarsProcessor(config.sampleRateHz(), config.centerFrequencyHz(),
-                        config.acarsFrequenciesHz(), config.acarsWindowCenterHz(),
-                        config.acarsWindowSampleRateHz(), config.acarsChannelFilter(), acarsSink,
-                        acarsDump);
-            }
-            System.out.printf("ACARS audio enabled (primary SDR), %s front end%n"
+            acars = new AcarsProcessor(config.acarsFrequenciesHz(),
+                    RasterFrontEnd.ACARS_RATE_HZ, config.acarsChannelFilter(), acarsSink);
+            System.out.printf("ACARS audio enabled (primary SDR), 25 kHz raster front end%n"
                             + "  %,d channels at %d Hz -> %s%n"
                             + "  decode with: acarsdec %s ...%n",
-                    acarsOnRaster ? "25 kHz raster" : "wideband window (tuning dump is on)",
                     config.acarsFrequenciesHz().size(),
-                    eu.lixko.jarband.dsp.acars.AcarsChannelProcessor.AUDIO_RATE_HZ,
+                    AcarsChannelProcessor.AUDIO_RATE_HZ,
                     config.acarsFifoPath(), acarsSink.acarsdecInput());
         }
         AcarsWorker acarsWorker = acars == null ? null
-                : new AcarsWorker(acars, acarsOnRaster ? config.acarsFrequenciesHz().size() : 0);
+                : new AcarsWorker(acars, config.acarsFrequenciesHz().size());
         if (config.vdl2IqStreamEnabled()) {
             System.out.printf("I/Q S16_LE stream enabled: center %.6f MHz, %.3f MSps -> %s:%d%n",
-                    config.vdl2WindowCenterHz() / 1_000_000.0,
-                    config.vdl2WindowSampleRateHz() / 1_000_000.0,
+                    config.vdl2IqStreamCenterHz() / 1_000_000.0,
+                    config.vdl2IqStreamSampleRateHz() / 1_000_000.0,
                     config.vdl2IqStreamOutput().getHostString(),
                     config.vdl2IqStreamOutput().getPort());
         }
@@ -271,7 +221,7 @@ public final class AirbandRecorder {
             }
             for (int s = 0; s < sdrCount; s++) {
                 AirbandFrameProcessor.AudioSink sink = merger.sinkFor(s, merged.localToGlobal()[s]);
-                DebugWindow pipelineDebug = s == 0 ? debug : new DebugWindow(null, null, null, null);
+                DebugWindow pipelineDebug = s == 0 ? debug : new DebugWindow(null, null, null);
                 Vdl2Worker pipelineVdl2 = s == 0 ? vdl2Worker : null;
                 AcarsWorker pipelineAcars = s == 0 ? acarsWorker : null;
                 IqTcpStreamWorker pipelineIq = s == 0 ? iqStreamWorker : null;
@@ -565,17 +515,13 @@ public final class AirbandRecorder {
     }
 
     private record DebugWindow(WaterfallPanel waterfall, ChannelActivityPanel activity,
-                               ChannelSpectrumWaterfall channelSpectrum,
-                               Vdl2IqWaterfall vdl2Waterfall) implements AutoCloseable {
+                               ChannelSpectrumWaterfall channelSpectrum) implements AutoCloseable {
         static DebugWindow open(ChannelPlan plan, PfbConfig pfb, ChannelStatus status,
-                                boolean waterfallEnabled, boolean channelWaterfallEnabled,
-                                boolean vdl2WaterfallEnabled, List<Integer> vdl2FrequenciesHz) throws Exception {
+                                boolean waterfallEnabled, boolean channelWaterfallEnabled)
+                throws Exception {
             WaterfallPanel waterfall = null;
             ChannelActivityPanel activity = null;
             ChannelSpectrumWaterfall channelSpectrum = null;
-            Vdl2IqWaterfall vdl2Waterfall = vdl2WaterfallEnabled
-                    ? new Vdl2IqWaterfall(vdl2FrequenciesHz)
-                    : null;
             JLabel statusLabel = new JLabel("Click a channel activity segment");
 
             if (waterfallEnabled) {
@@ -591,8 +537,8 @@ public final class AirbandRecorder {
                         : null;
             }
 
-            if (!waterfallEnabled && vdl2Waterfall == null) {
-                return new DebugWindow(null, null, null, null);
+            if (!waterfallEnabled) {
+                return new DebugWindow(null, null, null);
             }
 
             WaterfallPanel airbandWaterfall = waterfall;
@@ -619,16 +565,8 @@ public final class AirbandRecorder {
                     channelFrame.pack();
                     channelFrame.setVisible(true);
                 }
-
-                if (vdl2Waterfall != null) {
-                    vdl2Waterfall.open();
-                }
             });
-            return new DebugWindow(waterfall, activity, channelSpectrum, vdl2Waterfall);
-        }
-
-        Vdl2Processor.IqSink vdl2IqSink() {
-            return vdl2Waterfall == null ? null : vdl2Waterfall::accept;
+            return new DebugWindow(waterfall, activity, channelSpectrum);
         }
 
         void repaintActivity() {
@@ -641,9 +579,6 @@ public final class AirbandRecorder {
         public void close() throws Exception {
             if (channelSpectrum != null) {
                 channelSpectrum.close();
-            }
-            if (vdl2Waterfall != null) {
-                vdl2Waterfall.close();
             }
         }
     }
@@ -710,10 +645,10 @@ public final class AirbandRecorder {
                         rasterFrontEnd.process(block);
                     }
                     if (vdl2Worker != null) {
-                        vdl2Worker.accept(block, rasterFrontEnd);
+                        vdl2Worker.submitChannels(rasterFrontEnd);
                     }
                     if (acarsWorker != null) {
-                        acarsWorker.accept(block, rasterFrontEnd);
+                        acarsWorker.submitChannels(rasterFrontEnd);
                     }
                     if (iqStreamWorker != null) {
                         iqStreamWorker.submit(block);
@@ -870,26 +805,19 @@ public final class AirbandRecorder {
         private static final int RASTER_BLOCK_CAPACITY = 2_048;
 
         private final Vdl2Processor processor;
-        /** Zero when the channels come from a wideband window rather than the raster bank. */
-        private final int rasterChannels;
-        private final ArrayBlockingQueue<NativeSampleBlock> queue = new ArrayBlockingQueue<>(VDL2_QUEUE_CAPACITY);
-        private final ArrayBlockingQueue<ChannelBlock> channelQueue;
-        private final ArrayBlockingQueue<ChannelBlock> freeBlocks;
+        private final int channels;
+        private final ArrayBlockingQueue<ChannelBlock> channelQueue =
+                new ArrayBlockingQueue<>(VDL2_QUEUE_CAPACITY);
+        private final ArrayBlockingQueue<ChannelBlock> freeBlocks =
+                new ArrayBlockingQueue<>(VDL2_QUEUE_CAPACITY + 2);
         private volatile Throwable failure;
         private long droppedBlocks;
 
-        Vdl2Worker(Vdl2Processor processor, int rasterChannels) {
+        Vdl2Worker(Vdl2Processor processor, int channels) {
             this.processor = processor;
-            this.rasterChannels = rasterChannels;
-            if (rasterChannels > 0) {
-                this.channelQueue = new ArrayBlockingQueue<>(VDL2_QUEUE_CAPACITY);
-                this.freeBlocks = new ArrayBlockingQueue<>(VDL2_QUEUE_CAPACITY + 2);
-                for (int i = 0; i < VDL2_QUEUE_CAPACITY + 2; i++) {
-                    freeBlocks.add(new ChannelBlock(rasterChannels, RASTER_BLOCK_CAPACITY));
-                }
-            } else {
-                this.channelQueue = null;
-                this.freeBlocks = null;
+            this.channels = channels;
+            for (int i = 0; i < VDL2_QUEUE_CAPACITY + 2; i++) {
+                freeBlocks.add(new ChannelBlock(channels, RASTER_BLOCK_CAPACITY));
             }
         }
 
@@ -899,7 +827,7 @@ public final class AirbandRecorder {
          * airband path, which is the one with a hard real-time requirement.
          */
         void submitChannels(RasterFrontEnd front) {
-            if (failure != null || rasterChannels == 0) {
+            if (failure != null) {
                 return;
             }
             ChannelBlock carrier = freeBlocks.poll();
@@ -908,7 +836,7 @@ public final class AirbandRecorder {
                 return;
             }
             carrier.blockStartNanos = front.blockStartNanos();
-            for (int c = 0; c < rasterChannels; c++) {
+            for (int c = 0; c < channels; c++) {
                 int count = Math.min(front.vdl2SampleCount(c), RASTER_BLOCK_CAPACITY);
                 carrier.counts[c] = count;
                 MemorySegment.copy(front.vdl2Samples(c), ValueLayout.JAVA_FLOAT, 0,
@@ -920,35 +848,9 @@ public final class AirbandRecorder {
             }
         }
 
-        /** Takes whichever form this worker was configured for. */
-        void accept(NativeSampleBlock block, RasterFrontEnd front) {
-            if (rasterChannels > 0) {
-                submitChannels(front);
-            } else {
-                submit(block);
-            }
-        }
-
-        void submit(NativeSampleBlock block) {
-            if (failure != null) {
-                return;
-            }
-            try {
-                queue.put(block);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-
         void stop() {
-            if (rasterChannels > 0) {
-                while (!channelQueue.offer(ChannelBlock.POISON)) {
-                    channelQueue.poll();
-                }
-                return;
-            }
-            while (!queue.offer(NativeSampleBlock.POISON)) {
-                queue.poll();
+            while (!channelQueue.offer(ChannelBlock.POISON)) {
+                channelQueue.poll();
             }
         }
 
@@ -972,24 +874,16 @@ public final class AirbandRecorder {
         public void run() {
             try {
                 while (!Thread.currentThread().isInterrupted()) {
-                    if (rasterChannels > 0) {
-                        ChannelBlock carrier = channelQueue.take();
-                        if (carrier.isPoison()) {
-                            break;
-                        }
-                        try {
-                            processor.processChannels(carrier.iq, carrier.counts,
-                                    carrier.blockStartNanos);
-                        } finally {
-                            freeBlocks.offer(carrier);
-                        }
-                        continue;
-                    }
-                    NativeSampleBlock block = queue.take();
-                    if (block.isPoison()) {
+                    ChannelBlock carrier = channelQueue.take();
+                    if (carrier.isPoison()) {
                         break;
                     }
-                    processor.process(block);
+                    try {
+                        processor.processChannels(carrier.iq, carrier.counts,
+                                carrier.blockStartNanos);
+                    } finally {
+                        freeBlocks.offer(carrier);
+                    }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -1018,42 +912,34 @@ public final class AirbandRecorder {
         private static final int RASTER_BLOCK_CAPACITY = 1_024;
 
         private final AcarsProcessor processor;
-        /** Zero when the channels come from a wideband window rather than the raster bank. */
-        private final int rasterChannels;
-        private final ArrayBlockingQueue<NativeSampleBlock> queue = new ArrayBlockingQueue<>(ACARS_QUEUE_CAPACITY);
-        private final ArrayBlockingQueue<ChannelBlock> channelQueue;
-        private final ArrayBlockingQueue<ChannelBlock> freeBlocks;
+        private final int channels;
+        private final ArrayBlockingQueue<ChannelBlock> channelQueue =
+                new ArrayBlockingQueue<>(ACARS_QUEUE_CAPACITY);
+        private final ArrayBlockingQueue<ChannelBlock> freeBlocks =
+                new ArrayBlockingQueue<>(ACARS_QUEUE_CAPACITY + 2);
         private volatile Throwable failure;
 
-        AcarsWorker(AcarsProcessor processor, int rasterChannels) {
+        AcarsWorker(AcarsProcessor processor, int channels) {
             this.processor = processor;
-            this.rasterChannels = rasterChannels;
-            if (rasterChannels > 0) {
-                this.channelQueue = new ArrayBlockingQueue<>(ACARS_QUEUE_CAPACITY);
-                this.freeBlocks = new ArrayBlockingQueue<>(ACARS_QUEUE_CAPACITY + 2);
-                for (int i = 0; i < ACARS_QUEUE_CAPACITY + 2; i++) {
-                    freeBlocks.add(new ChannelBlock(rasterChannels, RASTER_BLOCK_CAPACITY));
-                }
-            } else {
-                this.channelQueue = null;
-                this.freeBlocks = null;
+            this.channels = channels;
+            for (int i = 0; i < ACARS_QUEUE_CAPACITY + 2; i++) {
+                freeBlocks.add(new ChannelBlock(channels, RASTER_BLOCK_CAPACITY));
             }
         }
 
         /**
          * Copies this block's ACARS channels out of the shared bank. Unlike the VDL2 handoff this
          * one blocks rather than dropping: acarsdec derives its bit clock and noise floor from a
-         * continuous envelope stream, so a gap is worse than back-pressure on the channelizer. That
-         * is the same trade the window path made by using a blocking put.
+         * continuous envelope stream, so a gap is worse than back-pressure on the channelizer.
          */
         void submitChannels(RasterFrontEnd front) {
-            if (failure != null || rasterChannels == 0) {
+            if (failure != null) {
                 return;
             }
             try {
                 ChannelBlock carrier = freeBlocks.take();
                 carrier.blockStartNanos = front.blockStartNanos();
-                for (int c = 0; c < rasterChannels; c++) {
+                for (int c = 0; c < channels; c++) {
                     int count = Math.min(front.acarsSampleCount(c), RASTER_BLOCK_CAPACITY);
                     carrier.counts[c] = count;
                     MemorySegment.copy(front.acarsSamples(c), ValueLayout.JAVA_FLOAT, 0,
@@ -1065,35 +951,9 @@ public final class AirbandRecorder {
             }
         }
 
-        /** Takes whichever form this worker was configured for. */
-        void accept(NativeSampleBlock block, RasterFrontEnd front) {
-            if (rasterChannels > 0) {
-                submitChannels(front);
-            } else {
-                submit(block);
-            }
-        }
-
-        void submit(NativeSampleBlock block) {
-            if (failure != null) {
-                return;
-            }
-            try {
-                queue.put(block);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-
         void stop() {
-            if (rasterChannels > 0) {
-                while (!channelQueue.offer(ChannelBlock.POISON)) {
-                    channelQueue.poll();
-                }
-                return;
-            }
-            while (!queue.offer(NativeSampleBlock.POISON)) {
-                queue.poll();
+            while (!channelQueue.offer(ChannelBlock.POISON)) {
+                channelQueue.poll();
             }
         }
 
@@ -1111,27 +971,19 @@ public final class AirbandRecorder {
         public void run() {
             try {
                 while (!Thread.currentThread().isInterrupted()) {
-                    if (rasterChannels > 0) {
-                        ChannelBlock carrier = channelQueue.take();
-                        if (carrier.isPoison()) {
-                            break;
-                        }
-                        try {
-                            int max = 0;
-                            for (int count : carrier.counts) {
-                                max = Math.max(max, count);
-                            }
-                            processor.processChannels(carrier.iq, carrier.counts, max);
-                        } finally {
-                            freeBlocks.put(carrier);
-                        }
-                        continue;
-                    }
-                    NativeSampleBlock block = queue.take();
-                    if (block.isPoison()) {
+                    ChannelBlock carrier = channelQueue.take();
+                    if (carrier.isPoison()) {
                         break;
                     }
-                    processor.process(block);
+                    try {
+                        int max = 0;
+                        for (int count : carrier.counts) {
+                            max = Math.max(max, count);
+                        }
+                        processor.processChannels(carrier.iq, carrier.counts, max);
+                    } finally {
+                        freeBlocks.put(carrier);
+                    }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -1191,88 +1043,6 @@ public final class AirbandRecorder {
 
         @Override
         public void close() {
-        }
-    }
-
-    private static final class Vdl2IqWaterfall implements AutoCloseable {
-        private final List<Integer> frequenciesHz;
-        private final WaterfallPanel waterfall = new WaterfallPanel(900, 360);
-        private volatile JFrame frame;
-        private volatile boolean closed;
-        private FFT fft;
-        private int fill;
-
-        Vdl2IqWaterfall(List<Integer> frequenciesHz) {
-            this.frequenciesHz = List.copyOf(frequenciesHz);
-            waterfall.setMinValue(-115.0f);
-            waterfall.setMaxValue(-35.0f);
-            waterfall.setZoomLevel(1.0);
-        }
-
-        void open() {
-            frame = new JFrame("Jarband VDL2 Resampled I/Q Spectrum");
-            frame.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-            frame.add(waterfall, BorderLayout.CENTER);
-            frame.add(new JLabel(labelText()), BorderLayout.SOUTH);
-            frame.pack();
-            frame.setVisible(true);
-        }
-
-        public void accept(MemorySegment samples, int sampleCount) {
-            if (closed || sampleCount == 0) {
-                return;
-            }
-            if (fft == null) {
-                fft = new FFT(VDL2_WATERFALL_FFT_SIZE);
-            }
-            int consumed = 0;
-            while (consumed < sampleCount) {
-                int copied = Math.min(VDL2_WATERFALL_FFT_SIZE - fill, sampleCount - consumed);
-                MemorySegment source = samples.asSlice((long) consumed * 2L * Float.BYTES,
-                        (long) copied * 2L * Float.BYTES);
-                MemorySegment target = fft.fft_in.asSlice((long) fill * 2L * Float.BYTES,
-                        (long) copied * 2L * Float.BYTES);
-                target.copyFrom(source);
-                fill += copied;
-                consumed += copied;
-
-                if (fill == VDL2_WATERFALL_FFT_SIZE) {
-                    fft.execute();
-                    waterfall.addLine(fft);
-                    fill = 0;
-                }
-            }
-        }
-
-        @Override
-        public void close() {
-            closed = true;
-            if (fft != null) {
-                try {
-                    fft.close();
-                } catch (Exception e) {
-                    // Debug display cleanup should not take down recorder shutdown.
-                }
-            }
-            JFrame currentFrame = frame;
-            if (currentFrame != null) {
-                SwingUtilities.invokeLater(currentFrame::dispose);
-            }
-        }
-
-        private String labelText() {
-            if (frequenciesHz.isEmpty()) {
-                return "Resampled VDL2 I/Q FFT; no VDL2 channels configured";
-            }
-            StringBuilder label = new StringBuilder("Resampled VDL2 I/Q FFT; VDL2 channels: ");
-            for (int i = 0; i < frequenciesHz.size(); i++) {
-                if (i > 0) {
-                    label.append("  ");
-                }
-                label.append(String.format(java.util.Locale.ROOT, "%.3f",
-                        frequenciesHz.get(i) / 1_000_000.0));
-            }
-            return label.toString();
         }
     }
 

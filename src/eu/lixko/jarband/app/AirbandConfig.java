@@ -16,11 +16,9 @@ import org.tomlj.TomlTable;
 
 import eu.lixko.jarband.dsp.acars.AcarsChannelFilter;
 import eu.lixko.jarband.dsp.acars.AcarsFifoSink;
-import eu.lixko.jarband.dsp.acars.AcarsProcessor;
-import eu.lixko.jarband.dsp.acars.AcarsWindowDump;
 import eu.lixko.jarband.dsp.vdl2.DumpVdl2ChannelProcessor;
 import eu.lixko.jarband.dsp.vdl2.Vdl2MatchedFilter;
-import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
+import eu.lixko.jarband.dsp.vdl2.Vdl2WidebandResampler;
 import eu.lixko.jarband.dsp.vdl2.Vdl2SymbolSocket;
 
 public record AirbandConfig(
@@ -45,7 +43,6 @@ public record AirbandConfig(
         int squelchPrerollMillis,
         boolean waterfall,
         boolean channelWaterfall,
-        boolean vdl2Waterfall,
         boolean webEnabled,
         String webHost,
         int webPort,
@@ -53,9 +50,6 @@ public record AirbandConfig(
         boolean vdl2Enabled,
         List<Integer> vdl2FrequenciesHz,
         InetSocketAddress vdl2Output,
-        int vdl2WindowCenterHz,
-        int vdl2WindowSampleRateHz,
-        int vdl2Oversample,
         float vdl2SyncThreshold,
         float vdl2MaxPpm,
         Vdl2MatchedFilter.Config vdl2MatchedFilter,
@@ -63,19 +57,17 @@ public record AirbandConfig(
         int vdl2SymbolBurstStartFlushSymbols,
         int vdl2SymbolMaxBatchMillis,
         boolean vdl2IqStreamEnabled,
+        // The stream is a span of spectrum rather than a channel, so it keeps a wideband window
+        // of its own; nothing else in the receiver has one.
+        int vdl2IqStreamCenterHz,
+        int vdl2IqStreamSampleRateHz,
         InetSocketAddress vdl2IqStreamOutput,
         boolean acarsEnabled,
         List<Integer> acarsFrequenciesHz,
-        int acarsWindowCenterHz,
-        int acarsWindowSampleRateHz,
         AcarsChannelFilter acarsChannelFilter,
         Path acarsFifoPath,
         AcarsFifoSink.Format acarsFormat,
-        float acarsGain,
-        // TEMPORARY: resampled-window capture for offline chain tuning, see AcarsWindowDump.
-        Path acarsWindowDumpPath,
-        AcarsWindowDump.Format acarsWindowDumpFormat,
-        double acarsWindowDumpSeconds) {
+        float acarsGain) {
 
     public static final Path DEFAULT_PATH = Path.of("airband-recorder.toml");
 
@@ -133,7 +125,6 @@ public record AirbandConfig(
             80,
             false,
             false,
-            false,
             true,
             "127.0.0.1",
             8080,
@@ -142,9 +133,6 @@ public record AirbandConfig(
             List.of(136_675_000, 136_725_000, 136_775_000, 136_825_000,
                     136_875_000, 136_900_000, 136_975_000),
             new InetSocketAddress("127.0.0.1", 45502),
-            Vdl2Processor.DUMPVDL2_DEFAULT_CENTER_HZ,
-            Vdl2Processor.DUMPVDL2_DEFAULT_SAMPLE_RATE_HZ,
-            Vdl2Processor.DUMPVDL2_DEFAULT_OVERSAMPLE,
             DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD,
             DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
             DumpVdl2ChannelProcessor.DEFAULT_MATCHED_FILTER,
@@ -152,18 +140,15 @@ public record AirbandConfig(
             Vdl2SymbolSocket.DEFAULT_BURST_START_FLUSH_SYMBOLS,
             Vdl2SymbolSocket.DEFAULT_MAX_BATCH_MILLIS,
             true,
+            Vdl2WidebandResampler.DEFAULT_CENTER_HZ,
+            Vdl2WidebandResampler.DEFAULT_SAMPLE_RATE_HZ,
             new InetSocketAddress("127.0.0.1", 21401),
             false,
             List.of(131_525_000, 131_550_000, 131_725_000, 131_825_000, 131_850_000),
-            AcarsProcessor.DEFAULT_WINDOW_CENTER_HZ,
-            AcarsProcessor.DEFAULT_WINDOW_SAMPLE_RATE_HZ,
             AcarsChannelFilter.defaults(),
             Path.of("acars-audio.fifo"),
             AcarsFifoSink.Format.FLOAT32,
-            1.0f,
-            null,
-            AcarsWindowDump.Format.CS16,
-            0.0);
+            1.0f);
 
     public static AirbandConfig load(Path path) throws IOException {
         if (!Files.exists(path)) {
@@ -200,7 +185,6 @@ public record AirbandConfig(
                 (int) number(toml, "squelch.preroll_millis", DEFAULTS.squelchPrerollMillis),
                 bool(toml, "debug.waterfall", DEFAULTS.waterfall),
                 bool(toml, "debug.channel_waterfall", DEFAULTS.channelWaterfall),
-                bool(toml, "debug.vdl2_waterfall", DEFAULTS.vdl2Waterfall),
                 bool(toml, "web.enabled", DEFAULTS.webEnabled),
                 string(toml, "web.host", DEFAULTS.webHost),
                 (int) number(toml, "web.port", DEFAULTS.webPort),
@@ -208,9 +192,6 @@ public record AirbandConfig(
                 bool(toml, "vdl2.enabled", DEFAULTS.vdl2Enabled),
                 intFrequencies(toml.getArray("vdl2.frequencies_hz"), DEFAULTS.vdl2FrequenciesHz),
                 new InetSocketAddress(vdl2Host, vdl2Port),
-                (int) number(toml, "vdl2.window_center_hz", DEFAULTS.vdl2WindowCenterHz),
-                (int) number(toml, "vdl2.window_sample_rate_hz", DEFAULTS.vdl2WindowSampleRateHz),
-                (int) number(toml, "vdl2.oversample", DEFAULTS.vdl2Oversample),
                 (float) number(toml, "vdl2.sync_threshold", DEFAULTS.vdl2SyncThreshold),
                 (float) number(toml, "vdl2.max_ppm", DEFAULTS.vdl2MaxPpm),
                 matchedFilter(toml, DEFAULTS.vdl2MatchedFilter),
@@ -219,23 +200,15 @@ public record AirbandConfig(
                         DEFAULTS.vdl2SymbolBurstStartFlushSymbols),
                 (int) number(toml, "vdl2.symbol_max_batch_millis", DEFAULTS.vdl2SymbolMaxBatchMillis),
                 bool(toml, "vdl2.iq_stream_enabled", DEFAULTS.vdl2IqStreamEnabled),
+                (int) number(toml, "vdl2.iq_stream_center_hz", DEFAULTS.vdl2IqStreamCenterHz),
+                (int) number(toml, "vdl2.iq_stream_sample_rate_hz", DEFAULTS.vdl2IqStreamSampleRateHz),
                 new InetSocketAddress(vdl2IqHost, vdl2IqPort),
                 bool(toml, "acars.enabled", DEFAULTS.acarsEnabled),
                 intFrequencies(toml.getArray("acars.frequencies_hz"), DEFAULTS.acarsFrequenciesHz),
-                (int) number(toml, "acars.window_center_hz", DEFAULTS.acarsWindowCenterHz),
-                (int) number(toml, "acars.window_sample_rate_hz", DEFAULTS.acarsWindowSampleRateHz),
                 acarsChannelFilter(toml, DEFAULTS.acarsChannelFilter),
                 Path.of(string(toml, "acars.fifo_path", DEFAULTS.acarsFifoPath.toString())),
                 acarsFormat(string(toml, "acars.format", "float32")),
-                (float) number(toml, "acars.gain", DEFAULTS.acarsGain),
-                optionalPath(string(toml, "acars.window_dump_path", null)),
-                AcarsWindowDump.Format.parse(string(toml, "acars.window_dump_format", "cs16")),
-                number(toml, "acars.window_dump_seconds", DEFAULTS.acarsWindowDumpSeconds));
-    }
-
-    /** An unset or empty path means the feature is off, so the record holds null rather than "". */
-    private static Path optionalPath(String value) {
-        return value == null || value.isBlank() ? null : Path.of(value);
+                (float) number(toml, "acars.gain", DEFAULTS.acarsGain));
     }
 
     private static String string(TomlParseResult toml, String key, String fallback) {

@@ -297,8 +297,10 @@ and nothing on this axis is adoptable without measuring it.
 ## Order of work
 
 1. ~~Take the capture.~~ Done: `vdl2_c133500005_s8000000.cs16`, 20 minutes, 8 MSps.
-2. **Generalise the window dump off `AcarsProcessor`** so a VDL2 window can be pulled off the
-   receiver too. Useful independently of this plan. Still open.
+2. ~~Generalise the window dump off `AcarsProcessor`~~ so a VDL2 window can be pulled off the
+   receiver too. Dropped, not done: with A1 adopted the receiver has no window to dump. Both
+   replay harnesses derive whatever window they need from the full-band capture instead, which is
+   what the capture is for.
 3. ~~D1 alone, against A0/D0.~~ Done, +0.27%, shipped.
 4. ~~A3 spike.~~ Done: works only with an oversampled `firpfbch2` bank, and costed out it loses to
    A1 because 900 voice channels would each need the channel filter the bank gives them free today.
@@ -306,6 +308,11 @@ and nothing on this axis is adoptable without measuring it.
 6. ~~D3, then D4.~~ Done, and both closed: decode-neutral, and dearer than what they replace. See
    Axis D above.
 7. **A2** only if the decision lands on a mode-specific raster after all. Still moot.
+
+The wideband window front end has since been removed from the receiver outright. It had survived
+A1's adoption only as a fallback for three debug features defined on a window rather than a
+channel; two of those are gone with it and the third, the raw-I/Q TCP stream, now resamples its own
+window and no longer drags the decode path onto it.
 
 ## Metrics and decision rules
 
