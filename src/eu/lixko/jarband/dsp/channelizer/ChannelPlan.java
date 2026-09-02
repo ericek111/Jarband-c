@@ -11,11 +11,20 @@ public record ChannelPlan(PfbConfig pfb, List<LogicalChannel> channels) {
     private static final double AIRBAND_RASTER_HZ = 25_000.0 / 3.0;
 
     public static ChannelPlan visibleAirband(PfbConfig pfb, List<Double> merge25kHzFrequencies) {
-        return visibleAirband(pfb, merge25kHzFrequencies, List.of());
+        return visibleAirband(pfb, merge25kHzFrequencies, List.of(), false);
     }
 
     public static ChannelPlan visibleAirband(PfbConfig pfb, List<Double> merge25kHzFrequencies,
                                              List<String> skipChannels) {
+        return visibleAirband(pfb, merge25kHzFrequencies, skipChannels, false);
+    }
+
+    /**
+     * @param rasterVoice take the 25 kHz channels from the raster bank instead of averaging three
+     *                    airband bins. Only true for an SDR that has a raster front end.
+     */
+    public static ChannelPlan visibleAirband(PfbConfig pfb, List<Double> merge25kHzFrequencies,
+                                             List<String> skipChannels, boolean rasterVoice) {
         double receiverLowHz = pfb.centerFrequency() - pfb.sampleRate() / 2.0;
         double receiverHighHz = pfb.centerFrequency() + pfb.sampleRate() / 2.0;
         double firstChannelHz = alignUp(Math.max(AIRBAND_LOW_HZ, receiverLowHz), AIRBAND_RASTER_HZ);
@@ -25,11 +34,13 @@ public record ChannelPlan(PfbConfig pfb, List<LogicalChannel> channels) {
             throw new IllegalStateException("SDR passband does not overlap the configured airband range");
         }
 
-        return airband(pfb, firstChannelHz, lastChannelHz, merge25kHzFrequencies, skipChannels);
+        return airband(pfb, firstChannelHz, lastChannelHz, merge25kHzFrequencies, skipChannels,
+                rasterVoice);
     }
 
     private static ChannelPlan airband(PfbConfig pfb, double firstChannelHz, double lastChannelHz,
-                                       List<Double> merge25kHzFrequencies, List<String> skipChannels) {
+                                       List<Double> merge25kHzFrequencies, List<String> skipChannels,
+                                       boolean rasterVoice) {
         var mergeBins = new HashSet<Integer>();
         for (double f : merge25kHzFrequencies) {
             mergeBins.add(binForFrequency(pfb, f));
@@ -38,6 +49,7 @@ public record ChannelPlan(PfbConfig pfb, List<LogicalChannel> channels) {
 
         var channels = new ArrayList<LogicalChannel>();
         int id = 0;
+        int rasterIndex = 0;
         for (double f = firstChannelHz; f <= lastChannelHz + AIRBAND_RASTER_HZ * 0.25; f += AIRBAND_RASTER_HZ) {
             int bin = binForFrequency(pfb, f);
             if (bin < 0 || bin >= pfb.branches()) {
@@ -50,13 +62,25 @@ public record ChannelPlan(PfbConfig pfb, List<LogicalChannel> channels) {
             if (skipNames.contains(name)) {
                 continue;
             }
-            channels.add(new LogicalChannel(id++, f, bins, name));
+            // Raster slots are numbered in plan order, and the front end is built from
+            // rasterVoiceFrequenciesHz(), so the two orderings cannot drift apart.
+            int raster = rasterVoice && bins.length == 3 ? rasterIndex++ : -1;
+            channels.add(new LogicalChannel(id++, f, bins, name, raster));
         }
         return new ChannelPlan(pfb, List.copyOf(channels));
     }
 
     public int size() {
         return channels.size();
+    }
+
+    /** Centres of the raster-fed 25 kHz voice channels, in {@code rasterIndex} order. */
+    public List<Integer> rasterVoiceFrequenciesHz() {
+        return channels.stream()
+                .filter(LogicalChannel::fromRaster)
+                .sorted(java.util.Comparator.comparingInt(LogicalChannel::rasterIndex))
+                .map(c -> (int) Math.round(c.frequencyHz()))
+                .toList();
     }
 
     public static int binForFrequency(PfbConfig pfb, double frequencyHz) {

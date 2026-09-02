@@ -153,8 +153,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private float previousRe;
     private float previousIm;
     private float previousPower;
-    // Four-deep complex history, only read when fractional timing is on: the decision instant then
-    // falls between two samples and a cubic wants a point either side of the interval it lands in.
+    // Four-deep complex history, only read when the sync vertex has a sub-sample remainder: the
+    // decision instant then falls between two samples and a cubic wants a point either side of the
+    // interval it lands in.
     // history[3] is the newest sample, history[2] the one the integer clock would have decided on.
     private final float[] historyRe = new float[4];
     private final float[] historyIm = new float[4];
@@ -409,7 +410,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private void demod(float re, float im, long unixMillis) {
         if (state == State.SEARCHING) {
             syncBufferIndex = (syncBufferIndex + 1) % SYNC_BUFFER_LENGTH;
-            syncBuffer[syncBufferIndex] = (float) Math.atan2(im, re);
+            syncBuffer[syncBufferIndex] = fastAtan2(im, re);
             syncBufferRe[syncBufferIndex] = re;
             syncBufferIm[syncBufferIndex] = im;
             if (++symbolClock < SYNC_SEARCH_STRIDE) {
@@ -467,7 +468,15 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             return;
         }
         symbolClock = 1;
-        framePower = (framePower * framePowerCount + delayedPower) / (framePowerCount + 1);
+        onSymbolInstant(delayedRe, delayedIm, delayedPower, unixMillis);
+    }
+
+    /**
+     * Everything a decision instant triggers once the signal has been read at it: the immediate
+     * decision, the reference it advances, and either the commit or the delay line that defers it.
+     */
+    private void onSymbolInstant(float zRe, float zIm, float power, long unixMillis) {
+        framePower = (framePower * framePowerCount + power) / (framePowerCount + 1);
         framePowerCount++;
         symbols++;
         lastFramePowerDbfs = powerDb(framePower);
@@ -476,16 +485,16 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         // The immediate decision. With no lookahead it is the only one and goes straight out;
         // otherwise it exists to supply the rotations the delayed decision needs to fold this
         // symbol into its neighbours' frames.
-        int symbol = sliceSymbol(delayedRe, delayedIm, leadReference.re, leadReference.im);
+        int symbol = sliceSymbol(zRe, zIm, leadReference.re, leadReference.im);
         float confidence = sliceConfidence;
-        leadReference.advance(symbol, delayedRe, delayedIm, dfddAlpha, dfddRotRe, dfddRotIm);
+        leadReference.advance(symbol, zRe, zIm, dfddAlpha, dfddRotRe, dfddRotIm);
         if (lookahead == 0) {
-            commitSymbol(symbol, delayedRe, delayedIm, 0.0f, 0.0f, confidence, unixMillis);
+            commitSymbol(symbol, zRe, zIm, 0.0f, 0.0f, confidence, unixMillis);
             return;
         }
 
-        ringRe[ringHead] = delayedRe;
-        ringIm[ringHead] = delayedIm;
+        ringRe[ringHead] = zRe;
+        ringIm[ringHead] = zIm;
         ringSymbol[ringHead] = symbol;
         ringMillis[ringHead] = unixMillis;
         ringHead = ringHead + 1 == ringRe.length ? 0 : ringHead + 1;
@@ -765,7 +774,15 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 index -= SYNC_BUFFER_LENGTH;
             }
         }
+        finishAcquire();
+    }
 
+    /**
+     * Reads the carrier offset, the DFDD rotation table and the reference seed off the derotated
+     * preamble the two acquire paths leave in {@code preambleY}. Split out because only the reading
+     * of the sixteen symbols depends on the sample grid; everything derived from them does not.
+     */
+    private void finishAcquire() {
         float lagRe = 0.0f;
         float lagIm = 0.0f;
         for (int i = 1; i < PREAMBLE_SYMBOLS; i++) {
@@ -876,6 +893,32 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         return unixMillisBase + Math.round(elapsedNanos / 1_000_000.0);
     }
 
+    /**
+     * Polynomial atan2 for the preamble search, max error ~1e-5 rad.
+     *
+     * <p>Not an option, because it measured decode-identical: 18102 frames and 24597 acquisitions
+     * on the full reference capture, both exactly unchanged against the library atan2, for about 4%
+     * off the whole chain. The search computes one of these per sample, and it is the only atan2 in
+     * the demodulator that runs at the sample rate rather than the symbol rate. Justified by the
+     * same argument that made the sin/cos LUT precision irrelevant: the trigger compares a sum of
+     * squared phase residuals against a threshold of 4 rad^2 and the decision margin is pi/8, so
+     * 1e-5 rad is 60 dB under anything that can change either.
+     */
+    private static float fastAtan2(float y, float x) {
+        float ax = Math.abs(x);
+        float ay = Math.abs(y);
+        float a = Math.min(ax, ay) / (Math.max(ax, ay) + 1.0e-30f);
+        float s2 = a * a;
+        float r = ((-0.0464964749f * s2 + 0.15931422f) * s2 - 0.327622764f) * s2 * a + a;
+        if (ay > ax) {
+            r = 1.57079637f - r;
+        }
+        if (x < 0.0f) {
+            r = 3.14159274f - r;
+        }
+        return y < 0.0f ? -r : r;
+    }
+
     private static float powerDb(float power) {
         return 10.0f * (float) Math.log10(Math.max(power, 1.0e-20f));
     }
@@ -884,7 +927,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         return 20.0f * (float) Math.log10(magnitude + 0.001f);
     }
 
-    private static float parabolaVertex(float x, int d, float y1, float y2, float y3) {
+    private static float parabolaVertex(float x, float d, float y1, float y2, float y3) {
         float denom = d * 2.0f * d * -d;
         float a = (x * (y2 - y1) + (x - d) * (y1 - y3) + (x - 2 * d) * (y3 - y2)) / denom;
         float b = (x * x * (y1 - y2)

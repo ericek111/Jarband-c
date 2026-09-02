@@ -1,0 +1,71 @@
+diff --git a/output.c b/output.c
+index b5590fa..69a9184 100644
+--- a/output.c
++++ b/output.c
+@@ -391,7 +391,7 @@ static int fmt_msg(acarsmsg_t *msg, int chn, struct timeval tv, char *buf, size_
+ 	oooi_t oooi = {0};
+ 	int len = 0;
+ 
+-	if (R.inmode >= IN_RTL)
++	if (R.channels[chn].Fr)
+ 		len += snprintf(buf + len, bufsz - len, "[#%1d (F:%3.3f L:%+5.1f/%.1f E:%1d) ", chn + 1,
+ 			R.channels[chn].Fr / 1000000.0, msg->lvl, msg->nf, msg->err);
+ 	else
+diff --git a/soundfile.c b/soundfile.c
+index a0e5cab..f24a45c 100644
+--- a/soundfile.c
++++ b/soundfile.c
+@@ -39,10 +39,11 @@ static int usage(void)
+ 		" - either a filename, for any file format supported by libsndfile\n"
+ 		" - or to process raw audio, a filename (optionally prefixed by 'file=') followed by a coma,\n"
+ 		"   and any of the following coma-separated extra arguments:\n"
+-		"   'subtype=', 'channels=', 'endian='; where\n"
++		"   'subtype=', 'channels=', 'endian=', 'freqs='; where\n"
+ 		"   'subtype=' is followed by a number matching a supported libsndfile subtype (required);\n"
+ 		"   'channels=' is followed by a number representing the number of channels in the stream (default: 1);\n"
+-		"   'endian=' is one of 'big', 'little', 'cpu' (default: cpu).\n"
++		"   'endian=' is one of 'big', 'little', 'cpu' (default: cpu);\n"
++		"   'freqs=' is a ';'-separated list of per-channel frequencies in MHz, in stream order.\n"
+ 		"examples:\n"
+ 		"   'file=data.raw,subtype=0x6' to process a single-channel, 32-bit cpu-endian float data\n"
+ 		"   'data.raw,subtype=2,channels=2,endian=little' to process a 2-channel, 16-bit little-endian PCM data\n"
+@@ -56,12 +57,13 @@ static int usage(void)
+ 
+ int initSoundfile(char *optarg)
+ {
+-	char *stype = NULL, *chans = NULL, *endian = NULL, *fname = NULL;
++	char *stype = NULL, *chans = NULL, *endian = NULL, *fname = NULL, *freqs = NULL;
+ 	struct params_s soundp[] = {
+ 		{ .name = "subtype", .valp = &stype, },
+ 		{ .name = "channels", .valp = &chans, },
+ 		{ .name = "endian", .valp = &endian, },
+ 		{ .name = "file", .valp = &fname, },
++		{ .name = "freqs", .valp = &freqs, },
+ 	};
+ 	char *retp, *sep;
+ 	SF_INFO infsnd = {0};
+@@ -157,6 +159,24 @@ int initSoundfile(char *optarg)
+ 		}
+ 	}
+ 
++	/* optional per-channel frequencies, in the stream's channel order, so that outputs
++	   carrying a frequency (json, native, monitor) are labelled as they are for SDR input */
++	if (freqs) {
++		char *tok = freqs;
++		for (n = 0; n < R.nbch && tok && *tok; n++) {
++			char *end;
++			double mhz = strtod(tok, &end);
++			if (end == tok) {
++				fprintf(stderr, ERRPFX "invalid freqs value '%s'\n", tok);
++				return -1;
++			}
++			R.channels[n].Fr = (unsigned int)(mhz < 1000.0 ? mhz * 1e6 : mhz);
++			tok = (*end == ';') ? end + 1 : end;
++		}
++		if (n != R.nbch)
++			fprintf(stderr, ERRPFX "warning: %u freqs for %u channels\n", n, R.nbch);
++	}
++
+ 	return (0);
+ }
+ 

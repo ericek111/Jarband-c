@@ -10,13 +10,16 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import eu.lixko.jarband.capture.NativeSampleBlock;
+import eu.lixko.jarband.dsp.channelizer.RasterChannelizer;
 
 /**
  * Replays a raw CS16 I/Q capture through the VDL2 chain so demodulator settings can be A/B-tested
@@ -45,8 +48,39 @@ public final class Vdl2FileReplay {
     private static final int BATCH_BLOCKS = 16;
     private static final float S16_SCALE = 1.0f / 32768.0f;
 
-    /** One wideband geometry. {@code rateHz / oversample} must be the 105 kHz demod rate. */
-    record Window(String name, int rateHz, int oversample) {}
+    /**
+     * One front end.
+     *
+     * <p>Two shapes. A0, what shipped before the raster, is an {@code msresamp} down to a window
+     * that all channels share, each pulling its own channel out with its own downmix and
+     * decimation: {@code rateHz / oversample} must be the 105 kHz demod rate and {@code rasterM} is
+     * 0. A1, which the recorder runs now, is the 25 kHz raster bank, which hands each channel a
+     * finished 105 kHz stream: {@code rasterM} is the prototype half-length and the other two
+     * fields are unused.
+     */
+    record Window(String name, int rateHz, int oversample, int rasterM) {
+        Window(String name, int rateHz, int oversample) {
+            this(name, rateHz, oversample, 0);
+        }
+
+        /** A raster window; the argument is the prototype half-length. */
+        Window(String name, int rasterM) {
+            this(name, 0, 0, rasterM);
+        }
+
+        int demodRateHz() {
+            return DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE;
+        }
+
+        boolean raster() {
+            return rasterM > 0;
+        }
+
+        /** Windows sharing this share a front end, so an arm never pays for a second bank. */
+        String frontEndKey() {
+            return raster() ? "raster:" + rasterM : "window:" + rateHz + ":" + oversample;
+        }
+    }
 
     record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold,
                DumpVdl2ChannelProcessor.Detector detector) {}
@@ -88,13 +122,34 @@ public final class Vdl2FileReplay {
         List<Window> windows = windows();
         List<Cfg> configs = noChan ? List.of() : configs();
 
+        int[] channelHz = freqs.stream().mapToInt(Integer::intValue).toArray();
+        int maxBatchSamples = BLOCK_SAMPLES * BATCH_BLOCKS;
         List<Vdl2WidebandResampler> resamplers = new ArrayList<>();
-        for (Window w : windows) {
-            if (w.rateHz() % w.oversample() != 0
-                    || w.rateHz() / w.oversample() != DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE) {
-                throw new IllegalArgumentException(w.name() + ": rateHz / oversample must be 105000");
+        List<RasterChannelizer> rasters = new ArrayList<>();
+        // Windows that differ only behind the front end share one. Half the D-axis grid is the same
+        // 25 kHz bin read by different demodulators, and a channelizer bank costs far more than the
+        // demodulators reading it.
+        Map<String, Integer> frontEndOf = new LinkedHashMap<>();
+        int[] windowFrontEnd = new int[windows.size()];
+        for (int wi = 0; wi < windows.size(); wi++) {
+            Window w = windows.get(wi);
+            Integer existing = frontEndOf.get(w.frontEndKey());
+            if (existing != null) {
+                windowFrontEnd[wi] = existing;
+                continue;
             }
-            resamplers.add(new Vdl2WidebandResampler(inputRate, w.rateHz(), inputCenter, windowCenter));
+            if (!w.raster() && (w.rateHz() % w.oversample() != 0
+                    || w.rateHz() / w.oversample() != w.demodRateHz())) {
+                throw new IllegalArgumentException(w.name() + ": rateHz / oversample must be "
+                        + w.demodRateHz());
+            }
+            windowFrontEnd[wi] = resamplers.size();
+            frontEndOf.put(w.frontEndKey(), windowFrontEnd[wi]);
+            resamplers.add(w.raster() ? null
+                    : new Vdl2WidebandResampler(inputRate, w.rateHz(), inputCenter, windowCenter));
+            rasters.add(w.raster() ? new RasterChannelizer(inputRate, inputCenter, channelHz,
+                    w.rasterM(), DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE,
+                    maxBatchSamples) : null);
         }
 
         List<Cell> cells = new ArrayList<>();
@@ -106,19 +161,30 @@ public final class Vdl2FileReplay {
                         Vdl2SymbolSocket.DEFAULT_MAX_SYMBOLS_PER_BATCH, 9, 25);
                 List<DumpVdl2ChannelProcessor> channels = new ArrayList<>();
                 for (int f : freqs) {
-                    channels.add(new DumpVdl2ChannelProcessor(f, windowCenter, w.rateHz(),
-                            w.oversample(), c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
+                    // Behind the raster the stream arrives on channel at the demod rate already, so
+                    // the processor's own downmix and decimation are left idle by giving it a
+                    // centre equal to its frequency and an oversample of 1.
+                    int center = w.raster() ? f : windowCenter;
+                    int rateHz = w.raster() ? w.demodRateHz() : w.rateHz();
+                    int os = w.raster() ? 1 : w.oversample();
+                    channels.add(new DumpVdl2ChannelProcessor(f, center, rateHz, os,
+                            c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
                             c.filter(), c.detector(), sink));
                 }
-                cells.add(new Cell(w.name() + "_" + c.name(), channels, sink, wi));
+                cells.add(new Cell(w.name() + "_" + c.name(), channels, sink, windowFrontEnd[wi]));
             }
         }
 
         System.out.printf(Locale.ROOT, "Replay %s  rate=%.0f center=%.0f -> window centre %d, %d channels%n",
                 file, inputRate, inputCenter, windowCenter, freqs.size());
         for (Window w : windows) {
-            System.out.printf(Locale.ROOT, "  window %-6s %7d Hz, oversample %d%n",
-                    w.name(), w.rateHz(), w.oversample());
+            if (w.raster()) {
+                System.out.printf(Locale.ROOT, "  window %-10s 25 kHz raster, m=%d%n",
+                        w.name(), w.rasterM());
+            } else {
+                System.out.printf(Locale.ROOT, "  window %-10s %7d Hz, oversample %d%n",
+                        w.name(), w.rateHz(), w.oversample());
+            }
         }
         for (int i = 0; i < cells.size(); i++) {
             System.out.printf(Locale.ROOT, "  port %d = %s%n", basePort + i, cells.get(i).name());
@@ -166,25 +232,42 @@ public final class Vdl2FileReplay {
                         MemorySegment.ofArray(floats), complex, firstSampleIndex, capturedNanos);
 
                 if (!noWide) {
-                    // Phase 1: one resample per window. Independent state, so fully parallel; the
+                    // Phase 1: one front end per window. Independent state, so fully parallel; the
                     // input segment is read-only and shared.
                     pending.clear();
-                    for (int wi = 0; wi < resamplers.size(); wi++) {
-                        int index = wi;
-                        pending.add(pool.submit(() ->
-                                windowed[index] = resamplers.get(index).process(block)));
+                    for (int fe = 0; fe < resamplers.size(); fe++) {
+                        int index = fe;
+                        RasterChannelizer raster = rasters.get(index);
+                        pending.add(pool.submit(() -> {
+                            if (raster != null) {
+                                raster.process(block);
+                            } else {
+                                windowed[index] = resamplers.get(index).process(block);
+                            }
+                            return null;
+                        }));
                     }
                     for (Future<?> f : pending) {
                         f.get();
                     }
 
-                    // Phase 2: one task per grid cell, reading its own window's output buffer.
+                    // Phase 2: one task per grid cell. A window cell reads one shared buffer for
+                    // all its channels; a raster cell reads a different buffer per channel.
                     pending.clear();
                     for (Cell cell : cells) {
                         pending.add(pool.submit(() -> {
-                            Vdl2WidebandResampler.Result r = windowed[cell.windowIndex()];
-                            for (DumpVdl2ChannelProcessor p : cell.channels()) {
-                                p.process(r.samples(), r.sampleCount(), r.blockStartNanos());
+                            RasterChannelizer raster = rasters.get(cell.windowIndex());
+                            if (raster != null) {
+                                List<DumpVdl2ChannelProcessor> chans = cell.channels();
+                                for (int ci = 0; ci < chans.size(); ci++) {
+                                    chans.get(ci).process(raster.samples(ci), raster.count(ci),
+                                            raster.blockStartNanos());
+                                }
+                            } else {
+                                Vdl2WidebandResampler.Result r = windowed[cell.windowIndex()];
+                                for (DumpVdl2ChannelProcessor p : cell.channels()) {
+                                    p.process(r.samples(), r.sampleCount(), r.blockStartNanos());
+                                }
                             }
                         }));
                     }
@@ -221,7 +304,14 @@ public final class Vdl2FileReplay {
             }
         }
         for (Vdl2WidebandResampler r : resamplers) {
-            r.close();
+            if (r != null) {
+                r.close();
+            }
+        }
+        for (RasterChannelizer r : rasters) {
+            if (r != null) {
+                r.close();
+            }
         }
         double sig = totalSamples / inputRate;
         System.out.printf(Locale.ROOT, "Done: %.1f s of signal (%,d samples) in %.1f s wall%n",
@@ -240,26 +330,25 @@ public final class Vdl2FileReplay {
      * filter and never binds. 420 kHz / 4 is the default: same decodes, least CPU.
      */
     static List<Window> windows() {
-        return List.of(new Window("os4", 420_000, 4));
+        return List.of(
+                // The two shipped shapes. os4 is the legacy per-mode msresamp window; a1m8 is the
+                // 25 kHz raster bank, which is what the recorder runs now.
+                //
+                // The D3/D4 arms that once lived here -- demodulating the bare 25 kHz bin at 50/21
+                // samples per symbol, and 21 kHz at two -- are gone with the rest of the fractional
+                // machinery. They were decode-neutral and dearer; see RASTER_TEST.md, axis D.
+                new Window("os4", 420_000, 4),
+                new Window("a1m8", 8));
     }
 
     static List<Cfg> configs() {
         Vdl2MatchedFilter.Config filter = Vdl2MatchedFilter.Config.defaults();
         float thr = DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD;
         List<Cfg> c = new ArrayList<>();
-        // Edit freely -- this list is the experiment, not an interface. One cell runs per
-        // thread, so a sweep can be as wide as the machine has cores before it costs any extra
-        // wall time, and finalists are re-run over each half of the capture separately.
-        //
-        // Axis D1 alone, against the shipped A0/D0 baseline. CEILED is the control: it moves the
-        // decision instant by up to a whole sample without interpolating, so a gain that shows up
-        // there is about where the sample grid happens to land, not about keeping the vertex.
-        c.add(new Cfg("d0_rounded", filter, thr,
-                def().withTiming(DumpVdl2ChannelProcessor.Timing.ROUNDED)));
-        c.add(new Cfg("d0_ceiled", filter, thr,
-                def().withTiming(DumpVdl2ChannelProcessor.Timing.CEILED)));
-        c.add(new Cfg("d1_interp", filter, thr,
-                def().withTiming(DumpVdl2ChannelProcessor.Timing.INTERPOLATED)));
+        // Edit freely -- this list is the experiment, not an interface. One cell runs per thread,
+        // so a sweep can be as wide as the machine has cores before it costs any extra wall time,
+        // and finalists are re-run over each half of the capture separately.
+        c.add(new Cfg("default", filter, thr, def()));
         return c;
     }
 

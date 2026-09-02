@@ -7,6 +7,7 @@ open module Jarband {
 	requires xnio.api;
 	exports eu.lixko.jarband.app;
 	exports eu.lixko.jarband.capture;
+	exports eu.lixko.jarband.dsp.acars;
 	exports eu.lixko.jarband.dsp.airband;
 	exports eu.lixko.jarband.dsp.channelizer;
 	exports eu.lixko.jarband.dsp.vdl2;

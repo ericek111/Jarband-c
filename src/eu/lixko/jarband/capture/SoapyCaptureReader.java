@@ -16,7 +16,7 @@ import eu.lixko.jsoapy.soapy.StreamFormat;
 import eu.lixko.jsoapy.util.NativeUtils;
 
 public final class SoapyCaptureReader implements Runnable {
-    private static final int OUTPUT_BLOCK_SAMPLES = 65_280;
+    public static final int OUTPUT_BLOCK_SAMPLES = 65_280;
 
     private final Settings settings;
     private final BlockingQueue<NativeSampleBlock> output;

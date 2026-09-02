@@ -6,6 +6,8 @@ import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 import eu.lixko.jarband.dsp.channelizer.ChannelizedFrame;
 import eu.lixko.jarband.dsp.channelizer.ChannelizedFrameRing;
 import eu.lixko.jarband.dsp.channelizer.LogicalChannel;
+import eu.lixko.jarband.dsp.channelizer.RasterChannelizer;
+import eu.lixko.jarband.dsp.channelizer.RasterVoiceRing;
 
 public final class AirbandFrameProcessor implements AutoCloseable {
     private static final float POWER_ALPHA = 0.005f;
@@ -18,6 +20,13 @@ public final class AirbandFrameProcessor implements AutoCloseable {
     private final float squelchOpenRatio;
     private final float squelchCloseRatio;
     private final ChannelizedFrameRing preroll;
+    /**
+     * Replay buffer for the 25 kHz channels taken from the raster bank, or null when this SDR has
+     * no raster front end and they fall back to averaging three airband bins. Everything about the
+     * squelch is unchanged either way -- these channels still gate, pre-roll and close on the same
+     * frame clock -- only where their samples come from differs.
+     */
+    private final RasterVoiceRing voiceRing;
     private final int prerollFrames;
     private final int openConfirmFrames;
     private final int closeLookaheadFrames;
@@ -30,7 +39,17 @@ public final class AirbandFrameProcessor implements AutoCloseable {
                                  double channelSampleRate, int audioSampleRate,
                                  float squelchOpenDb, float squelchCloseDb,
                                  int openConfirmMillis, int closeLookaheadMillis) {
+        this(plan, preroll, null, prerollFrames, channelSampleRate, audioSampleRate,
+                squelchOpenDb, squelchCloseDb, openConfirmMillis, closeLookaheadMillis);
+    }
+
+    public AirbandFrameProcessor(ChannelPlan plan, ChannelizedFrameRing preroll,
+                                 RasterVoiceRing voiceRing, int prerollFrames,
+                                 double channelSampleRate, int audioSampleRate,
+                                 float squelchOpenDb, float squelchCloseDb,
+                                 int openConfirmMillis, int closeLookaheadMillis) {
         this.plan = plan;
+        this.voiceRing = voiceRing;
         this.status = new ChannelStatus(plan.size());
         this.squelchOpenRatio = dbToPowerRatio(squelchOpenDb);
         this.squelchCloseRatio = dbToPowerRatio(squelchCloseDb);
@@ -39,7 +58,14 @@ public final class AirbandFrameProcessor implements AutoCloseable {
         this.openConfirmFrames = Math.max(1, (int) Math.ceil(channelSampleRate * openConfirmMillis / 1000.0));
         this.closeLookaheadFrames = Math.max(1, (int) Math.ceil(channelSampleRate * closeLookaheadMillis / 1000.0));
         this.channels = new ChannelRuntimeState(plan.size());
-        this.audio = new ChannelAudioPipeline(plan.size(), channelSampleRate, audioSampleRate);
+        // A raster voice channel arrives at 25 kHz, everything else at the bin frame rate, so the
+        // demodulator and the audio resampler are built per channel rather than per band.
+        double[] inputRates = new double[plan.size()];
+        for (LogicalChannel channel : plan.channels()) {
+            inputRates[channel.id()] = channel.fromRaster() && voiceRing != null
+                    ? RasterChannelizer.RASTER_HZ : channelSampleRate;
+        }
+        this.audio = new ChannelAudioPipeline(inputRates, audioSampleRate);
         this.wallClockAnchorMillis = System.currentTimeMillis();
         this.nanoTimeAnchor = System.nanoTime();
     }
@@ -59,6 +85,13 @@ public final class AirbandFrameProcessor implements AutoCloseable {
         // but the band noise floor is intentionally updated at a lower rate.
         for (LogicalChannel channel : plan.channels()) {
             int channelId = channel.id();
+            if (channel.fromRaster() && voiceRing != null) {
+                // Already the filtered channel, and three samples wide per frame, so its power is
+                // measured over all three rather than reconstructed from one bin sum.
+                channels.power[channelId] = voiceRing.power(channel.rasterIndex(), sequence)
+                        + 1.0e-20f;
+                continue;
+            }
             float i = 0.0f;
             float q = 0.0f;
             int[] bins = channel.pfbBins();
@@ -188,12 +221,18 @@ public final class AirbandFrameProcessor implements AutoCloseable {
         if (lastSequenceExclusive <= first) {
             return;
         }
-        // Replay from the shared channelized-spectrum ring. We do not store audio
-        // in the ring; demodulation happens only after a range is proven useful.
-        preroll.replay(channel, first, lastSequenceExclusive, (i, q, capturedNanos) -> {
+        // Replay from the spectrum ring -- bins for an airband channel, the filtered 25 kHz
+        // stream for a raster voice channel. Neither stores audio: demodulation happens only once
+        // a range has been proven useful, which is what lets the pre-roll be this cheap.
+        ChannelizedFrameRing.ReplaySink replay = (i, q, capturedNanos) -> {
             long sampleMillis = unixMillisForNanos(capturedNanos);
             audio.acceptIq(channelId, sampleMillis, i, q, sink);
-        });
+        };
+        if (channel.fromRaster() && voiceRing != null) {
+            voiceRing.replay(channel.rasterIndex(), first, lastSequenceExclusive, replay);
+        } else {
+            preroll.replay(channel, first, lastSequenceExclusive, replay);
+        }
         channels.emittedThroughSequence[channelId] = lastSequenceExclusive - 1;
         channels.nextEmitSequence[channelId] = lastSequenceExclusive;
     }

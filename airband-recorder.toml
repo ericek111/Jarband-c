@@ -76,10 +76,14 @@ recent_channel_limit = 32
 
 [vdl2]
 enabled = true
-# Shared resample window, also used by the raw I/Q benchmark stream (stock dumpvdl2 run on
-# that stream needs --oversample 4 to match). Centred on the midpoint of frequencies_hz and
-# only as wide as their span needs: the channels occupy 300 kHz, so 420 kHz = 4 x 105 kHz
-# covers them with margin.
+# Fallback front end. VDL2 normally takes its channels from the shared 25 kHz raster bank, which
+# costs less than this resample and serves ACARS and the 25 kHz voice channels from the same pass.
+# These settings are used only when debug.vdl2_waterfall or iq_stream_enabled is on, because both
+# are defined on a wideband window and a bank hands out channels rather than a window.
+#
+# Also used by the raw I/Q benchmark stream (stock dumpvdl2 run on that stream needs
+# --oversample 4 to match). Centred on the midpoint of frequencies_hz and only as wide as their
+# span needs: the channels occupy 300 kHz, so 420 kHz = 4 x 105 kHz covers them with margin.
 window_center_hz = 136_825_000
 # must stay oversample * 105000
 window_sample_rate_hz = 420_000
@@ -117,3 +121,67 @@ frequencies_hz = [
   136_900_000,
   136_975_000,
 ]
+
+[acars]
+# Jarband channelizes and AM-envelope-detects only; the MSK demodulator, bit clock, framing, CRC
+# and protocol decoding all live in acarsdec (github.com/f00b4r0/acarsdec), which is fed
+# interleaved 12 kHz audio -- exactly its internal per-channel input -- over a FIFO. No acarsdec
+# patch is needed: raw interleaved samples at a multiple of 12 kHz are one of its stock inputs.
+#   acarsdec --sndfile 'file=<fifo_path>,subtype=0x6,channels=<n>' --output oneline:file:path=-
+# See scripts/acars-audio-stream.md, and scripts/acars_run.sh for a launcher.
+enabled = false
+# Measured against a 20-minute capture of this site's air (2026-09-02): a 25 kHz comb across the
+# whole window decoded traffic on exactly two of eighteen frequencies -- 131.825 (229 messages)
+# and 131.725 (85). 131.850 produced nothing, and neither did anything else in 131.475-131.900.
+# 131.525/131.550 are kept anyway: they are the European SITA secondaries, one capture at one time
+# of day is no proof they are dead, and an idle channel costs only its share of CPU.
+frequencies_hz = [
+  131_525_000,
+  131_550_000,
+  131_725_000,
+  131_825_000,
+  131_850_000,
+]
+# Fallback front end, same pattern as [vdl2]. ACARS normally takes its channels from the shared
+# 25 kHz raster bank at 48 kHz; this window is used only when window_dump_path below is set, since
+# the dump writes the resampled window and a bank does not produce one. Measured equivalent: over
+# 600 s of air the raster arm decoded 100 messages against the window's 96, zero cross-channel
+# ghosts on both, paired dSNR +0.01 +/- 0.04 dB.
+#
+# Must be a multiple of 48000 (4 x acarsdec's 12 kHz). The channels span 325 kHz, so 480 kHz
+# holds them with ~78 kHz of margin from the resampler's band edge.
+window_center_hz = 131_687_500
+window_sample_rate_hz = 480_000
+# Linear-phase FIR channel filter at 48 kHz, just before envelope detection -- the part acarsdec's
+# own front end lacks entirely (it boxcar-integrates and takes the magnitude). The cutoff is the
+# -6 dB point; ACARS occupies roughly +/-3.6 kHz, so the default keeps the signal and starts the
+# stopband below the 12 kHz decimation fold.
+#
+# Measured on 20 minutes of real air (~315 messages), ranking cutoffs by the paired change in
+# acarsdec's own per-message level-minus-noise-floor -- decode counts differ by only a handful
+# between sane settings and cannot resolve this, but the paired margin has a standard error of
+# 0.03 dB. 3600-4500 is a flat optimum worth ~0.45 dB over the old 5500 default, and it collapses
+# quickly below: 3200 is back to baseline, 2800 is worse than 5500, 2400 loses 31 messages. Wider
+# costs steadily (6500: -0.87 dB, 7000: -1.04). Detuning every channel by 500 Hz, to stand in for
+# the +/-350 Hz of transmitter offset seen between aircraft here, changes nothing across the
+# plateau, so the passband needs no extra margin for it.
+#
+# Taps buy nothing: holding the passband edge fixed and sharpening the skirt to 191 or 255 taps
+# moves the same statistic by under 0.05 dB, well inside the run-to-run spread.
+channel_filter_cutoff_hz = 4000
+channel_filter_taps = 63
+# A named pipe, created on startup if missing, relative to the Jarband directory.
+fifo_path = "acars-audio.fifo"
+format = "float32"
+gain = 1.0
+# TEMPORARY tuning capture: writes the 480 kHz window to a file that can be copied off a remote
+# receiver and replayed here with
+#   AcarsFileReplay window=<file> out=/tmp/acars cutoffs=4500,5500,6500
+# Empty path = off; setting it switches ACARS back to the window front end for the run, since the
+# dump is of a window. The rate, center and format are appended to the name, so the replay needs
+# no further arguments. cs16 is 1.92 MB/s (1.7 GiB for 15 min); cf32 is exactly what the chain saw,
+# at twice that. Recording stops itself after window_dump_seconds (0 = until shutdown); the
+# receiver keeps running either way.
+window_dump_path = ""
+window_dump_format = "cs16"
+window_dump_seconds = 900

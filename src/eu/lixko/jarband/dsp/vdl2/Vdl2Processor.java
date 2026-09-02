@@ -29,12 +29,19 @@ public final class Vdl2Processor implements AutoCloseable {
         void accept(MemorySegment samples, int sampleCount);
     }
 
+    /**
+     * The shared-window front end, or null when the channels are fed from the 25 kHz raster bank
+     * instead. The raster is the default: it costs less than this resampler and serves ACARS and
+     * the 25 kHz voice channels from the same pass. The window survives only because the VDL2
+     * waterfall and the raw-I/Q TCP stream are defined on it -- a bank hands out channels, not a
+     * window, so those two debug features keep the old path when they are switched on.
+     */
     private final Vdl2WidebandResampler wideband;
     private final Vdl2SymbolSocket sink;
     private final List<Vdl2ChannelBackend> channels;
     private final IqSink iqSink;
     private final RawIqTcpSink rawIqSink;
-    private final WindowPlan windowPlan;
+    private final WindowPlan windowPlan;   // null in raster mode
 
     public Vdl2Processor(double inputSampleRateHz, double centerFrequencyHz, List<Integer> frequenciesHz,
                          InetSocketAddress output, IqSink iqSink) throws IOException {
@@ -74,6 +81,49 @@ public final class Vdl2Processor implements AutoCloseable {
         System.out.printf(Locale.ROOT, "VDL2 receive channel filter: %s%n",
                 dumpvdl2MatchedFilter.describe());
         System.out.print(windowPlan.describe());
+    }
+
+    /**
+     * Raster mode: the channels are fed from {@link RasterFrontEnd}, which has already delivered
+     * each one as a finished baseband stream, so there is no window, no wideband NCO and no
+     * per-channel downmix. Rejects the two window-only debug sinks rather than silently dropping
+     * them.
+     */
+    public Vdl2Processor(List<Integer> frequenciesHz, InetSocketAddress output,
+                         int demodRateHz, float syncThreshold, float maxPpm,
+                         Vdl2MatchedFilter.Config matchedFilter, int symbolMaxBatchSymbols,
+                         int symbolBurstStartFlushSymbols, int symbolMaxBatchMillis)
+            throws IOException {
+        this.windowPlan = null;
+        this.wideband = null;
+        this.iqSink = null;
+        this.rawIqSink = null;
+        this.sink = new Vdl2SymbolSocket(output, symbolMaxBatchSymbols,
+                symbolBurstStartFlushSymbols, symbolMaxBatchMillis);
+        this.channels = new ArrayList<>(frequenciesHz.size());
+        for (int frequencyHz : frequenciesHz) {
+            // Already on channel and at the demod rate, so the processor's own downmix and
+            // decimation are left idle by a centre equal to the frequency and an oversample of 1.
+            channels.add(new DumpVdl2ChannelProcessor(frequencyHz, frequencyHz, demodRateHz, 1,
+                    syncThreshold, maxPpm, matchedFilter,
+                    DumpVdl2ChannelProcessor.Detector.defaults(), sink));
+        }
+        System.out.printf(Locale.ROOT, "VDL2 receive channel filter: %s (25 kHz raster front end)%n",
+                matchedFilter.describe());
+    }
+
+    /**
+     * Demodulates one block's worth of already-channelized VDL2 streams.
+     *
+     * <p>Takes arrays rather than the bank itself because the bank runs on the channelizer thread,
+     * where it is locked to the airband frame clock that the 25 kHz voice channels need, while the
+     * demodulation stays on this one. The handoff is a copy of seven channels at 105 kHz -- a few
+     * MB/s, against a bank that would otherwise have to run twice.
+     */
+    public synchronized void processChannels(float[][] iq, int[] counts, long blockStartNanos) {
+        for (int c = 0; c < channels.size(); c++) {
+            channels.get(c).process(MemorySegment.ofArray(iq[c]), counts[c], blockStartNanos);
+        }
     }
 
     public synchronized void process(NativeSampleBlock block) {
@@ -153,7 +203,9 @@ public final class Vdl2Processor implements AutoCloseable {
             }
         }
         try {
-            wideband.close();
+            if (wideband != null) {
+                wideband.close();
+            }
         } catch (Exception e) {
             failure = e;
         }

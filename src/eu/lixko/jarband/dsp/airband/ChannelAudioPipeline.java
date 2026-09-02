@@ -6,16 +6,28 @@ final class ChannelAudioPipeline {
 
     private final AirbandAmDemodulator[] demods;
     private final LinearAudioResampler resampler;
-    private final double inputRate;
+    private final double[] inputRates;
     private final float[][] iqBatches;
     private final float[][] audioBatches;
     private final float[][] outputBatches;
     private final int[] iqFill;
 
     public ChannelAudioPipeline(int channels, double inputRate, int outputRate) {
-        this.inputRate = inputRate;
+        this(uniform(inputRate, channels), outputRate);
+    }
+
+    private static double[] uniform(double rate, int channels) {
+        double[] rates = new double[channels];
+        java.util.Arrays.fill(rates, rate);
+        return rates;
+    }
+
+    /** @param inputRates one per channel; 25 kHz raster voice channels differ from the bin rate. */
+    public ChannelAudioPipeline(double[] inputRates, int outputRate) {
+        int channels = inputRates.length;
+        this.inputRates = inputRates;
         this.demods = new AirbandAmDemodulator[channels];
-        this.resampler = new LinearAudioResampler(channels, inputRate, outputRate);
+        this.resampler = new LinearAudioResampler(inputRates, outputRate);
         this.iqBatches = new float[channels][INPUT_BATCH * 2];
         this.audioBatches = new float[channels][INPUT_BATCH];
         this.outputBatches = new float[channels][OUTPUT_BATCH];
@@ -61,7 +73,7 @@ final class ChannelAudioPipeline {
     private AirbandAmDemodulator demodulator(int channel) {
         AirbandAmDemodulator demod = demods[channel];
         if (demod == null) {
-            demod = new AirbandAmDemodulator(inputRate);
+            demod = new AirbandAmDemodulator(inputRates[channel]);
             demods[channel] = demod;
         }
         return demod;
