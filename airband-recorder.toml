@@ -75,18 +75,18 @@ recent_channel_limit = 32
 [vdl2]
 enabled = true
 # Channels come from the shared 25 kHz raster bank: every VDL2 frequency is an exact multiple of
-# 25 kHz, so the bank lands each one on a bin at the 105 kHz demod rate. There is no wideband
+# 25 kHz, so the bank lands each one on a bin at the 42 kHz demod rate. There is no wideband
 # window and nothing to configure about the front end.
-# Preamble sync error threshold. Measured: 2-4 is a flat plateau, but looser is very
-# destructive (12 loses ~38% of frames) because a false sync makes the demodulator
-# deaf to real bursts until the burst tracker rejects the header.
-sync_threshold = 4.0
+# Preamble sync error threshold: how well the 16 preamble symbols must fit a straight phase ramp.
+# Strict wins, because a false sync makes the demodulator deaf to real bursts until the burst
+# tracker rejects the header. Too strict and real preambles are rejected instead.
+sync_threshold = 0.8
 max_ppm = 0.0
-# Linear-phase FIR channel filter on the decimated 105 kHz stream -- the main source of the
-# gain over dumpvdl2. The cutoff sits just inside the ~8.4 kHz VDL2 band on purpose, trading a
-# little ISI for less noise; 7000-7500 Hz is a flat optimum and this is its upper edge, so err
-# wide, not narrow -- too narrow collapses into ISI. Fewer than ~47 taps costs a few percent.
-channel_filter_cutoff_hz = 7500
+# Linear-phase FIR channel filter on the demodulator's own stream -- the main source of the gain
+# over dumpvdl2. The cutoff sits just inside the ~8.4 kHz VDL2 band on purpose, trading a little ISI
+# for less noise; err wide rather than narrow, since too narrow collapses into ISI. The tap count is
+# a span in symbols, so it has to be re-swept if the demod rate changes.
+channel_filter_cutoff_hz = 7100
 channel_filter_taps = 63
 
 # 9 symbols gives dumpvdl2 the 25-bit VDL2 header as soon as possible.
