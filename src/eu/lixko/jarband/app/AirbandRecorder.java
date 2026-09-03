@@ -801,7 +801,7 @@ public final class AirbandRecorder {
     }
 
     private static final class Vdl2Worker implements Runnable {
-        /** Headroom over the ~857 samples per channel a full capture block produces at 105 kHz. */
+        /** Headroom over the per-channel samples a full capture block produces at the demod rate. */
         private static final int RASTER_BLOCK_CAPACITY = 2_048;
 
         private final Vdl2Processor processor;

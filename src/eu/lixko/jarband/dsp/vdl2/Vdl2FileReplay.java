@@ -53,23 +53,29 @@ public final class Vdl2FileReplay {
      *
      * <p>Two shapes. A0, what shipped before the raster, is an {@code msresamp} down to a window
      * that all channels share, each pulling its own channel out with its own downmix and
-     * decimation: {@code rateHz / oversample} must be the 105 kHz demod rate and {@code rasterM} is
-     * 0. A1, which the recorder runs now, is the 25 kHz raster bank, which hands each channel a
-     * finished 105 kHz stream: {@code rasterM} is the prototype half-length and the other two
-     * fields are unused.
+     * decimation: {@code rateHz / oversample} must be a whole number of samples per symbol and
+     * {@code rasterM} is 0. A1, which the recorder runs now, is the 25 kHz raster bank, which hands
+     * each channel a finished stream at the demodulator's own rate: {@code rasterM} is the
+     * prototype half-length and the other two fields are unused.
      */
-    record Window(String name, int rateHz, int oversample, int rasterM) {
+    record Window(String name, int rateHz, int oversample, int rasterM, int samplesPerSymbol) {
         Window(String name, int rateHz, int oversample) {
-            this(name, rateHz, oversample, 0);
+            this(name, rateHz, oversample, 0,
+                    rateHz / oversample / DumpVdl2ChannelProcessor.SYMBOL_RATE);
         }
 
         /** A raster window; the argument is the prototype half-length. */
         Window(String name, int rasterM) {
-            this(name, 0, 0, rasterM);
+            this(name, 0, 0, rasterM, DumpVdl2ChannelProcessor.SAMPLES_PER_SYMBOL);
+        }
+
+        /** A raster window delivering its channels at a chosen samples-per-symbol. */
+        static Window raster(String name, int rasterM, int samplesPerSymbol) {
+            return new Window(name, 0, 0, rasterM, samplesPerSymbol);
         }
 
         int demodRateHz() {
-            return DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE;
+            return DumpVdl2ChannelProcessor.SYMBOL_RATE * samplesPerSymbol;
         }
 
         boolean raster() {
@@ -78,12 +84,19 @@ public final class Vdl2FileReplay {
 
         /** Windows sharing this share a front end, so an arm never pays for a second bank. */
         String frontEndKey() {
-            return raster() ? "raster:" + rasterM : "window:" + rateHz + ":" + oversample;
+            return raster() ? "raster:" + rasterM + ":" + samplesPerSymbol
+                    : "window:" + rateHz + ":" + oversample;
         }
     }
 
     record Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold,
-               DumpVdl2ChannelProcessor.Detector detector) {}
+               DumpVdl2ChannelProcessor.Detector detector, int syncSearchStride) {
+        /** With the default preamble-search stride for the window's rate. */
+        Cfg(String name, Vdl2MatchedFilter.Config filter, float syncThreshold,
+            DumpVdl2ChannelProcessor.Detector detector) {
+            this(name, filter, syncThreshold, detector, 0);
+        }
+    }
 
     /** One grid cell: a set of channel processors on one window, feeding one decoder. */
     private record Cell(String name, List<DumpVdl2ChannelProcessor> channels, Vdl2SymbolSocket sink,
@@ -148,8 +161,7 @@ public final class Vdl2FileReplay {
             resamplers.add(w.raster() ? null
                     : new Vdl2WidebandResampler(inputRate, w.rateHz(), inputCenter, windowCenter));
             rasters.add(w.raster() ? new RasterChannelizer(inputRate, inputCenter, channelHz,
-                    w.rasterM(), DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE,
-                    maxBatchSamples) : null);
+                    w.rasterM(), w.demodRateHz(), maxBatchSamples) : null);
         }
 
         List<Cell> cells = new ArrayList<>();
@@ -169,7 +181,8 @@ public final class Vdl2FileReplay {
                     int os = w.raster() ? 1 : w.oversample();
                     channels.add(new DumpVdl2ChannelProcessor(f, center, rateHz, os,
                             c.syncThreshold(), DumpVdl2ChannelProcessor.DEFAULT_MAX_PPM,
-                            c.filter(), c.detector(), sink));
+                            c.filter(), c.detector(), w.samplesPerSymbol(), c.syncSearchStride(),
+                            sink));
                 }
                 cells.add(new Cell(w.name() + "_" + c.name(), channels, sink, windowFrontEnd[wi]));
             }
@@ -322,21 +335,17 @@ public final class Vdl2FileReplay {
      * Wideband geometries under test. Normally just the shipped one -- add rows to re-open the
      * grid, at one wideband resample each.
      *
-     * <p>Oversampling was measured across 420 kHz/4 up to 1050 kHz/10, crossed with several
-     * channel-filter cutoffs, and it changes nothing: the spread across geometries is inside
-     * run-to-run noise and the cutoff ranking is identical in every window. The decimating FIR
-     * ahead of the /oversample drop keeps a fixed 63 taps, so its transition band scales with the
-     * window rate, but even at oversample 10 its passband edge stays well outside the channel
-     * filter and never binds. 420 kHz / 4 is the default: same decodes, least CPU.
+     * <p>A raster window also carries the demodulator's own rate, as samples per symbol; use
+     * {@code Window.raster} to re-open that axis.
+     *
+     * <p>Oversampling is decode-neutral: the spread across geometries is inside run-to-run noise
+     * and the channel-filter ranking is identical in every window, so the default is the cheapest
+     * one that works.
      */
     static List<Window> windows() {
         return List.of(
-                // The two shipped shapes. os4 is the legacy per-mode msresamp window; a1m8 is the
-                // 25 kHz raster bank, which is what the recorder runs now.
-                //
-                // The D3/D4 arms that once lived here -- demodulating the bare 25 kHz bin at 50/21
-                // samples per symbol, and 21 kHz at two -- are gone with the rest of the fractional
-                // machinery. They were decode-neutral and dearer; see RASTER_TEST.md, axis D.
+                // The two shipped shapes: os4 is the legacy per-mode msresamp window, a1m8 the
+                // 25 kHz raster bank the recorder runs.
                 new Window("os4", 420_000, 4),
                 new Window("a1m8", 8));
     }
@@ -346,8 +355,7 @@ public final class Vdl2FileReplay {
         float thr = DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD;
         List<Cfg> c = new ArrayList<>();
         // Edit freely -- this list is the experiment, not an interface. One cell runs per thread,
-        // so a sweep can be as wide as the machine has cores before it costs any extra wall time,
-        // and finalists are re-run over each half of the capture separately.
+        // so a sweep can be as wide as the machine has cores before it costs extra wall time.
         c.add(new Cfg("default", filter, thr, def()));
         return c;
     }

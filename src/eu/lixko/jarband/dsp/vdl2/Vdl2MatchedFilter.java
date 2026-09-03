@@ -4,27 +4,25 @@ import java.util.Locale;
 
 /**
  * Receive channel filter for the dumpvdl2-style D8PSK demodulator: a short linear-phase
- * windowed-sinc low-pass on the decimated 105 kHz stream, just before the symbol phase decision.
+ * windowed-sinc low-pass on the demodulator's own stream, just before the symbol phase decision.
  * dumpvdl2 channelises with only a 2-pole Chebyshev IIR, whose non-linear phase and gentle
  * roll-off leak out-of-band noise into that decision, so this filter is where essentially all of
  * the decode-rate gain over dumpvdl2 comes from.
  *
  * <p>It is not, and must not become, a matched filter: the transmit chain is full raised-cosine,
  * Nyquist at the transmitter, so an RRC receive filter multiplies RC*RRC, breaks the Nyquist
- * property and injects heavy ISI. Measured on real signal it more than halved decode yield.
+ * property and injects heavy ISI.
  *
- * <p>The cutoff does sit inside the signal band, which is not a mistake. It belongs just past the
- * signal edge while each symbol is referenced against one preceding sample, but an averaged
- * reference (see {@code DumpVdl2ChannelProcessor#DEFAULT_DFDD_ALPHA}) is far less noise-limited,
- * and narrow filtering correlates noise between a symbol and the neighbours its reference is built
- * from, so part of it cancels. Cutoff and reference are coupled -- re-measure one after the other.
+ * <p>The cutoff sits inside the signal band on purpose. It belongs just past the signal edge while
+ * each symbol is referenced against one preceding sample, but an averaged reference (see
+ * {@code DumpVdl2ChannelProcessor#DEFAULT_DFDD_ALPHA}) is far less noise-limited, and narrow
+ * filtering correlates noise between a symbol and the neighbours its reference is built from, so
+ * part of it cancels. Cutoff and reference are coupled -- re-measure one after the other. The
+ * optimum is a plateau and the default is its centre: erring wide costs a little, erring narrow
+ * past the knee collapses into ISI.
  *
- * <p>The optimum is a plateau, measured at 6875-7375 Hz under the two-sided reference, and the
- * default is its centre. Erring wide costs a little; erring narrow past the knee -- somewhere below
- * 6875, with 6500 already down 1.7% -- collapses into ISI. The argmax inside the plateau is not
- * stable: it lands at 7000 on one half of the reference capture and 7250 on the other, a few frames
- * either way, so the centre is the only defensible point in it. Taps below ~47 lose a few percent;
- * 63 matches 95 and costs almost nothing.
+ * <p>The tap count is a span in symbols, so it is a property of the sample rate and must be
+ * re-swept whenever {@link DumpVdl2ChannelProcessor#SAMPLES_PER_SYMBOL} moves.
  */
 public final class Vdl2MatchedFilter {
 

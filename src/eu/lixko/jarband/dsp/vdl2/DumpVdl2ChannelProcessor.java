@@ -5,24 +5,30 @@ import java.lang.foreign.ValueLayout;
 
 public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     public static final int SYMBOL_RATE = 10_500;
-    public static final int SAMPLES_PER_SYMBOL = 10;
+    /**
+     * Default samples per symbol at the demodulator's input, and so its own sample rate. Decodes
+     * are flat above four and the per-sample stages -- channel filter, preamble search -- are not,
+     * so the rate is a cost knob. Below four the interpolator binds.
+     */
+    public static final int SAMPLES_PER_SYMBOL = 4;
     public static final int DEMOD_SAMPLE_RATE = SYMBOL_RATE * SAMPLES_PER_SYMBOL;
 
     private static final int PREAMBLE_SYMBOLS = 16;
-    private static final int SYNC_BUFFER_LENGTH = PREAMBLE_SYMBOLS * SAMPLES_PER_SYMBOL;
-    // Preamble sync is attempted every 3rd sample. Measured optimal: a shorter stride makes the
-    // parabola-vertex timing fit ill-conditioned, a longer one loses timing resolution.
-    private static final int SYNC_SEARCH_STRIDE = 3;
-    public static final float DEFAULT_SYNC_THRESHOLD = 4.0f;
+    // Preamble search interval, rounded to whole samples at the demodulator's rate. Shorter makes
+    // the parabola-vertex timing fit ill-conditioned, longer loses timing resolution.
+    private static final double SYNC_SEARCH_STRIDE_SYMBOLS = 0.30;
+    // Preamble phase-residual acceptance. Strict is right: the demodulator stops searching once it
+    // syncs, so a false acquisition is deafness, not merely wasted work. Too strict and real
+    // preambles are rejected.
+    public static final float DEFAULT_SYNC_THRESHOLD = 0.8f;
     public static final float DEFAULT_MAX_PPM = 0.0f;
     public static final Vdl2MatchedFilter.Config DEFAULT_MATCHED_FILTER = Vdl2MatchedFilter.Config.defaults();
     /**
      * Forgetting factor of the decision-feedback phase reference (DFDD). 0 reproduces plain
      * differential detection, where each symbol's reference is the single preceding sample.
      *
-     * <p>The optimum is broad, and it shifts upward as the rest of the detector improves: anything
-     * that makes the reference survive longer makes more memory affordable. Re-measure it if the
-     * front end changes. Past the optimum, error propagation takes over sharply.
+     * <p>The optimum is broad and shifts upward as the rest of the detector improves. Past it,
+     * error propagation takes over sharply.
      *
      * @see Reference
      */
@@ -30,10 +36,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     /**
      * Forgetting factor of the anticausal reference, and its gain relative to the causal one.
      *
-     * <p>The backward half is the weaker of the two: it is built from first-pass decisions, which
-     * were themselves made against a one-sided reference. It measures that way -- decodes peak with
-     * it carrying about half the forward half's mass, and overweighting it loses. The window length
-     * itself is a broad plateau over 0.70-0.80.
+     * <p>The backward half is the weaker of the two, being built from first-pass decisions that
+     * were themselves made against a one-sided reference, so it carries about half the forward
+     * half's mass. Overweighting it loses.
      *
      * @see #decideOldest
      */
@@ -42,21 +47,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     /**
      * Symbols of decision delay, and so how far the anticausal reference reaches.
      *
-     * <p>The measured curve rises and then falls: 2 -> 7646, 4 -> 7679, 6 -> 7694, 8 -> 7692,
-     * 12 -> 7707, 16 -> 7706, 24 -> 7686, 32 -> 7637, 64 -> 7530, 128 -> 7311. Reaching further is
-     * actively harmful, which is worth understanding before anyone raises it. The gain saturates
-     * because the backward weights decay as {@code backAlpha^(d-1)}, so past a dozen symbols there
-     * is almost nothing left to collect -- but the cost keeps growing, because the burst-length
-     * tracker runs on committed decisions and therefore learns the frame has ended this many
-     * symbols late. The demodulator stops searching while it is synced, so every extra symbol of
-     * delay is extra deafness on every acquisition, real or false.
-     *
-     * <p>That tension is also why this beats buffering the whole burst and re-deciding it (7706 vs
-     * 7700), despite having strictly less information: whole-burst buffering had to delimit the
-     * burst from the immediate decisions to avoid exactly this deafness, which meant a header the
-     * immediate decisions got wrong truncated the frame. Committing at a fixed short delay gets the
-     * better delimitation and the shorter occlusion at once, and costs ~1.5 ms of latency and a few
-     * hundred bytes rather than ~780 ms and 160 kB per channel.
+     * <p>Reaching further is actively harmful. The gain saturates, because the backward weights
+     * decay as {@code backAlpha^(d-1)}, while the cost keeps growing: the burst-length tracker runs
+     * on committed decisions and so learns the frame ended this many symbols late, and the
+     * demodulator is deaf to new preambles while synced. That is also why this beats buffering the
+     * whole burst and re-deciding it, despite having strictly less information.
      */
     public static final int DEFAULT_LOOKAHEAD = 16;
     /**
@@ -68,11 +63,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * Taps for the linear-phase polyphase FIR that replaces dumpvdl2's 2-pole Chebyshev as the
      * anti-alias filter ahead of the /oversample decimation. 0 selects the legacy 2-pole.
      *
-     * <p>The 2-pole only reaches ~44 dB at 100 kHz, and 100 kHz folds to -5 kHz under /10
-     * decimation -- i.e. straight into the passband. VDL2 channels are commonly spaced 100 kHz
-     * apart, so a strong neighbour aliases on top of a weak wanted signal. A decimating FIR is
-     * evaluated only at the output rate, so ~63 taps costs about the same as the 2-pole running
-     * on every input sample, while giving ~80 dB alias rejection and linear phase.
+     * <p>The 2-pole rolls off gently enough that a neighbour channel folds straight into the
+     * passband under decimation. A decimating FIR is evaluated only at the output rate, so it costs
+     * about the same as the 2-pole running on every input sample, with ~80 dB alias rejection and
+     * linear phase.
      */
     private static final int DECIMATION_FIR_TAPS = 63;
     private static final float DECIMATION_FIR_STOPBAND_DB = 80.0f;
@@ -99,6 +93,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private static final float[] COS_LUT = cosLut();
 
     private final int frequencyHz;
+    private final int samplesPerSymbol;
+    private final int demodRateHz;
+    private final int syncBufferLength;
+    private final int syncSearchStride;
     private final int centerFrequencyHz;
     private final int sourceRateHz;
     private final int oversample;
@@ -113,11 +111,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final ComplexFir matchedFilter; // null only in benchmarks (taps = 0)
     private final ComplexFirDecimator decimator;
     private final Vdl2BurstLengthTracker burstTracker = new Vdl2BurstLengthTracker();
-    private final float[] syncBuffer = new float[SYNC_BUFFER_LENGTH];
+    private final float[] syncBuffer;
     // Complex history alongside the phase history: the DFDD reference has to be seeded with a
     // real phasor (magnitude included), and a unit-magnitude seed would swamp the first symbols.
-    private final float[] syncBufferRe = new float[SYNC_BUFFER_LENGTH];
-    private final float[] syncBufferIm = new float[SYNC_BUFFER_LENGTH];
+    private final float[] syncBufferRe;
+    private final float[] syncBufferIm;
     private final float[] dfddRotRe = new float[ARITY];
     private final float[] dfddRotIm = new float[ARITY];
     private final float[] syncError = new float[PREAMBLE_SYMBOLS];
@@ -213,18 +211,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      *                   one; 0 makes the delayed decision reproduce the immediate one exactly
      */
     /**
-     * Shipped symbol timing. Interpolating to the sync parabola's vertex measured +0.27% decoded
-     * frames over rounding it away (18054 -> 18102 on the 20 minute reference capture), holding on
-     * both halves separately (+0.14%, +0.40%) with preamble acquisitions unchanged, so it won by
-     * decoding bursts it already heard rather than by hearing more.
-     *
-     * <p>That is a real win but a tenth of what a worst-case eye-loss argument predicts for one
-     * sample of timing quantisation at ten samples per symbol, and the reason is visible in the
-     * {@link Timing#CEILED} control: deliberately moving the instant by up to a whole sample only
-     * costs 2.4%, so a tenth of a sample was never going to be worth much. The lever is small
-     * because the quantisation is small, not because the interpolation fails.
+     * Shipped symbol timing: interpolating to the sync parabola's vertex decodes more of the bursts
+     * already heard than rounding it away does, and the lever grows as the sample rate drops,
+     * because a whole sample is then a larger part of a symbol. {@link Timing#INTERPOLATED_EDGE}
+     * rather than {@link Timing#INTERPOLATED}, because at four samples per symbol the vertex often
+     * lands on the newest sample, which plain {@code INTERPOLATED} rounds away.
      */
-    public static final Timing DEFAULT_TIMING = Timing.INTERPOLATED;
+    public static final Timing DEFAULT_TIMING = Timing.INTERPOLATED_EDGE;
 
     /** Symbol timing quantisation. @see Detector#timing */
     public enum Timing {
@@ -233,18 +226,24 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         /**
          * Control arm for {@link #INTERPOLATED}: the vertex is taken to the next whole sample up
          * instead of the nearest one, so the decision instant moves by up to a sample but is still
-         * read straight off the sample grid. Any gain {@link #INTERPOLATED} shows over
-         * {@link #ROUNDED} has to survive this arm to be about interpolation rather than about
-         * where the grid happens to land.
+         * read straight off the sample grid.
          */
         CEILED,
         /** The vertex is kept whole: whole-sample clock plus a cubic at the remainder. */
-        INTERPOLATED
+        INTERPOLATED,
+        /**
+         * As {@link #INTERPOLATED}, but a vertex landing within one sample of the newest one keeps
+         * its sub-sample instant instead of being rounded away: it is re-expressed against the
+         * previous sample -- the same instant, a remainder in (0, 1] instead of (-1, 0] -- which
+         * moves the cubic into the outer interval of its four points but leaves every read on a
+         * sample that has been written, preamble tail included.
+         */
+        INTERPOLATED_EDGE
     }
 
     public record Detector(float alpha, int lookahead, float backAlpha, float backWeight,
                           Timing timing) {
-        /** Integer symbol timing, as shipped. */
+        /** With the default symbol timing. */
         public Detector(float alpha, int lookahead, float backAlpha, float backWeight) {
             this(alpha, lookahead, backAlpha, backWeight, DEFAULT_TIMING);
         }
@@ -264,7 +263,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             }
         }
 
-        /** Plain streaming DFDD: immediate decisions, no backward reference, timing as shipped. */
+        /** Plain streaming DFDD: immediate decisions, no backward reference, default timing. */
         public static Detector streaming(float alpha) {
             return new Detector(alpha, 0, 0.0f, 0.0f, DEFAULT_TIMING);
         }
@@ -284,7 +283,35 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                                     int oversample, float syncThreshold, float maxPpm,
                                     Vdl2MatchedFilter.Config matchedFilterConfig, Detector detector,
                                     Vdl2SymbolSink sink) {
+        this(frequencyHz, centerFrequencyHz, sourceRateHz, oversample, syncThreshold, maxPpm,
+                matchedFilterConfig, detector, SAMPLES_PER_SYMBOL, 0, sink);
+    }
+
+    /**
+     * As above, with the demodulator's own sample rate given as samples per symbol.
+     *
+     * @param samplesPerSymbol samples per symbol at the demodulator's input; the input rate must
+     *                         then be {@code SYMBOL_RATE * samplesPerSymbol * oversample}
+     * @param syncSearchStride samples between preamble-search trials, or 0 for the default stride
+     *                         at this rate
+     */
+    public DumpVdl2ChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz,
+                                    int oversample, float syncThreshold, float maxPpm,
+                                    Vdl2MatchedFilter.Config matchedFilterConfig, Detector detector,
+                                    int samplesPerSymbol, int syncSearchStride,
+                                    Vdl2SymbolSink sink) {
+        if (samplesPerSymbol < 3) {
+            throw new IllegalArgumentException("samplesPerSymbol must be at least 3");
+        }
         float dfddAlpha = detector.alpha();
+        this.samplesPerSymbol = samplesPerSymbol;
+        this.demodRateHz = SYMBOL_RATE * samplesPerSymbol;
+        this.syncBufferLength = PREAMBLE_SYMBOLS * samplesPerSymbol;
+        this.syncSearchStride = syncSearchStride > 0 ? syncSearchStride
+                : Math.max(1, (int) Math.round(SYNC_SEARCH_STRIDE_SYMBOLS * samplesPerSymbol));
+        this.syncBuffer = new float[syncBufferLength];
+        this.syncBufferRe = new float[syncBufferLength];
+        this.syncBufferIm = new float[syncBufferLength];
         this.detector = detector;
         this.lookahead = detector.lookahead();
         // One slot per symbol still in flight, plus the one being decided.
@@ -297,8 +324,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
         if (oversample <= 0 || sourceRateHz % oversample != 0
-                || sourceRateHz / oversample != DEMOD_SAMPLE_RATE) {
-            throw new IllegalArgumentException("dumpvdl2 backend requires sourceRateHz / oversample = 105000");
+                || sourceRateHz / oversample != demodRateHz) {
+            throw new IllegalArgumentException("dumpvdl2 backend requires sourceRateHz / oversample = "
+                    + demodRateHz);
         }
         if (!(syncThreshold > 0.0f)) {
             throw new IllegalArgumentException("syncThreshold must be positive");
@@ -324,12 +352,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         this.sink = sink;
         Vdl2MatchedFilter.Config mfConfig = matchedFilterConfig == null
                 ? DEFAULT_MATCHED_FILTER : matchedFilterConfig;
-        float[] mfTaps = Vdl2MatchedFilter.design(mfConfig, DEMOD_SAMPLE_RATE);
+        float[] mfTaps = Vdl2MatchedFilter.design(mfConfig, demodRateHz);
         this.matchedFilter = mfTaps.length > 0 ? new ComplexFir(mfTaps) : null;
-        // Cutoff at half the decimated rate: the transition band then straddles 52.5 kHz, leaving
-        // the final passband flat while the first alias image (105 kHz +/- passband) is in stopband.
+        // Cutoff at half the decimated rate: the transition band then straddles half the demod
+        // rate, leaving the final passband flat while the first alias image is in stopband.
         this.decimator = new ComplexFirDecimator(designKaiserLowpass(
-                (float) DEMOD_SAMPLE_RATE / 2.0f / sourceRateHz,
+                (float) demodRateHz / 2.0f / sourceRateHz,
                 DECIMATION_FIR_TAPS, DECIMATION_FIR_STOPBAND_DB));
         resetDemod();
     }
@@ -409,11 +437,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     private void demod(float re, float im, long unixMillis) {
         if (state == State.SEARCHING) {
-            syncBufferIndex = (syncBufferIndex + 1) % SYNC_BUFFER_LENGTH;
+            syncBufferIndex = (syncBufferIndex + 1) % syncBufferLength;
             syncBuffer[syncBufferIndex] = fastAtan2(im, re);
             syncBufferRe[syncBufferIndex] = re;
             syncBufferIm[syncBufferIndex] = im;
-            if (++symbolClock < SYNC_SEARCH_STRIDE) {
+            if (++symbolClock < syncSearchStride) {
                 return;
             }
             symbolClock = 0;
@@ -464,7 +492,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             delayedPower = delayedRe * delayedRe + delayedIm * delayedIm;
         }
 
-        if (++symbolClock < SAMPLES_PER_SYMBOL + 1) {
+        if (++symbolClock < samplesPerSymbol + 1) {
             return;
         }
         symbolClock = 1;
@@ -509,14 +537,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * Decides the symbol at the tail of the delay line, which by now has {@code lookahead} symbols
      * of future behind it, and commits it.
      *
-     * <p>The streaming detector can only build its reference out of the past, which costs it twice.
-     * The noise on the reference is averaged over one side only, and a residual carrier offset
-     * leaves the reference permanently lagging the signal by a fixed phase -- roughly
-     * {@code alpha/(1-alpha)} times the per-symbol offset error, which at the shipped alpha is three
-     * times it, eating decision margin that is only {@code pi/8} wide to begin with. Referencing a
-     * symbol against a symmetric window of its neighbours fixes both: the noise averages over twice
-     * as many symbols, and the lag of the forward half cancels against the lead of the backward
-     * half.
+     * <p>The streaming detector can only build its reference out of the past, which costs it twice:
+     * the noise on the reference is averaged over one side only, and a residual carrier offset
+     * leaves the reference lagging the signal by roughly {@code alpha/(1-alpha)} times the
+     * per-symbol offset error, eating decision margin only {@code pi/8} wide. A symmetric window of
+     * neighbours fixes both -- twice as many symbols averaged, and the lag of the forward half
+     * cancels against the lead of the backward half.
      *
      * <p>Mirror image of {@link Reference#advance}: that rotates the accumulated past forward by
      * each decided increment, this rotates the accumulated future backward by it, walking
@@ -524,11 +550,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * decided is excluded, which puts its neighbours at {@code alpha^(d-1)} for distance d on both
      * sides, so the window really is symmetric.
      *
-     * <p>Both halves are decision-directed, so they can only rotate neighbours into this symbol's
-     * frame as well as those neighbours were decoded -- one wrong decision misrotates everything
-     * past it. That is what bounds the window, and why the reach is a fixed handful of symbols
-     * rather than the whole burst: past a few symbols the weights have decayed to nothing anyway,
-     * so buffering further would add latency and no accuracy.
+     * <p>Both halves are decision-directed, so one wrong decision misrotates everything past it.
+     * That is what bounds the window to a handful of symbols rather than the whole burst.
      */
     private void decideOldest() {
         int capacity = ringRe.length;
@@ -597,12 +620,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private boolean gotSync() {
         float errorMean = 0.0f;
         float unwrap = 0.0f;
-        float previousError = syncBuffer[(syncBufferIndex + SAMPLES_PER_SYMBOL) % SYNC_BUFFER_LENGTH]
+        float previousError = syncBuffer[(syncBufferIndex + samplesPerSymbol) % syncBufferLength]
                 - PREAMBLE_PHASE[0];
         syncError[0] = previousError;
         errorMean += previousError;
         for (int i = 1; i < PREAMBLE_SYMBOLS; i++) {
-            float currentError = syncBuffer[(syncBufferIndex + (i + 1) * SAMPLES_PER_SYMBOL) % SYNC_BUFFER_LENGTH]
+            float currentError = syncBuffer[(syncBufferIndex + (i + 1) * samplesPerSymbol) % syncBufferLength]
                     - PREAMBLE_PHASE[i];
             float diff = currentError - previousError;
             previousError = currentError;
@@ -632,27 +655,33 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         bestSyncError = Math.min(bestSyncError, phaseError[0]);
 
         if (phaseError[1] < syncThreshold && phaseError[0] > phaseError[1]) {
-            float vertexX = parabolaVertex(symbolClock, SYNC_SEARCH_STRIDE, phaseError[2], phaseError[1], phaseError[0]);
-            // The vertex is a sub-sample estimate of where the preamble really sits. Rounding it
-            // away quantises every decision instant in the burst to one sample, 1/10 of a symbol
-            // here; splitting it into a whole-sample clock plus a remainder keeps it. Ceiling
-            // rather than rounding puts the remainder in (-1, 0], so the interpolated point always
-            // lands in the middle interval of the four-point cubic below, never in an edge one.
+            float vertexX = parabolaVertex(symbolClock, syncSearchStride, phaseError[2], phaseError[1], phaseError[0]);
+            // The vertex is a sub-sample estimate of where the preamble really sits; splitting it
+            // into a whole-sample clock plus a remainder keeps it instead of quantising every
+            // decision instant in the burst. Ceiling rather than rounding puts the remainder in
+            // (-1, 0], so the interpolated point lands in the middle interval of the cubic below.
             if (detector.timing() != Timing.ROUNDED && Float.isFinite(vertexX)) {
                 int whole = (int) Math.ceil(vertexX);
+                float mu = vertexX - whole;
+                if (whole == 0 && detector.timing() == Timing.INTERPOLATED_EDGE) {
+                    // Same instant, expressed against the previous sample so the interpolation
+                    // partner the preamble tail needs is one that has actually been written.
+                    whole = -1;
+                    mu = vertexX + 1.0f;
+                }
                 symbolClock = -whole;
-                timingMu = detector.timing() == Timing.INTERPOLATED ? vertexX - whole : 0.0f;
+                timingMu = detector.timing() == Timing.CEILED ? 0.0f : mu;
             } else {
                 symbolClock = -Math.round(vertexX);
                 timingMu = 0.0f;
             }
             int syncPoint = syncBufferIndex - symbolClock;
             if (syncPoint < 0) {
-                syncPoint += SYNC_BUFFER_LENGTH;
+                syncPoint += syncBufferLength;
             }
             // The interpolated preamble reads one sample past syncPoint. That sample is only stale
             // if the vertex extrapolated forward past the newest one, which the clock being <= 0
-            // reports; fall back to integer timing for the whole burst rather than mixing the two.
+            // reports.
             if (symbolClock < 1) {
                 timingMu = 0.0f;
             }
@@ -678,7 +707,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      */
     private void primeHistory() {
         for (int k = 0; k < 4; k++) {
-            int idx = Math.floorMod(syncBufferIndex - 3 + k, SYNC_BUFFER_LENGTH);
+            int idx = Math.floorMod(syncBufferIndex - 3 + k, syncBufferLength);
             historyRe[k] = syncBufferRe[idx];
             historyIm[k] = syncBufferIm[idx];
         }
@@ -725,20 +754,18 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      *
      * <p>Derotating by the known phases leaves a tone at the carrier offset, which falls out with
      * no phase unwrapping anywhere: sum the lag-1 products and take the argument, then refine by
-     * comparing the two halves across their eight-symbol lever arm. The detector's own estimate
-     * (unwrap the phase errors, least-squares a slope) is cheap enough for every sync trial but
-     * fragile and unweighted; this runs once per burst and can afford to be done properly.
+     * comparing the two halves across their eight-symbol lever arm. The detector's own estimate is
+     * cheap enough for every sync trial but fragile; this runs once per burst.
      *
      * <p>The reference is seeded by advancing every preamble symbol into the last one's frame and
-     * summing -- a coherent 16-fold combination rather than one sample, which matters because the
-     * symbols right after sync are the frame header. It is left unnormalised because
-     * {@link Reference} combines by addition, so magnitude is weight. The seed needs an
-     * offset estimate this good: the oldest symbol is advanced by fifteen times the estimate, so a
-     * poor one decoheres the sum instead of sharpening it.
+     * summing -- a coherent 16-fold combination rather than one sample, left unnormalised because
+     * {@link Reference} combines by addition, so magnitude is weight. The oldest symbol is advanced
+     * by fifteen offset steps, so a poor offset estimate decoheres the sum instead of sharpening
+     * it.
      */
     private void acquireFromPreamble(int syncPoint) {
-        int index = Math.floorMod(syncPoint - (PREAMBLE_SYMBOLS - 1) * SAMPLES_PER_SYMBOL,
-                SYNC_BUFFER_LENGTH);
+        int index = Math.floorMod(syncPoint - (PREAMBLE_SYMBOLS - 1) * samplesPerSymbol,
+                syncBufferLength);
         float w0 = 0.0f;
         float w1 = 0.0f;
         float w2 = 1.0f;
@@ -757,9 +784,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 // Same interpolation as the data symbols. The carrier estimate and the reference
                 // seed both come off these samples, so reading them on the integer grid while the
                 // data is read off the vertex would leave a fixed offset between the two.
-                int i0 = Math.floorMod(index - 2, SYNC_BUFFER_LENGTH);
-                int i1 = Math.floorMod(index - 1, SYNC_BUFFER_LENGTH);
-                int i3 = Math.floorMod(index + 1, SYNC_BUFFER_LENGTH);
+                int i0 = Math.floorMod(index - 2, syncBufferLength);
+                int i1 = Math.floorMod(index - 1, syncBufferLength);
+                int i3 = Math.floorMod(index + 1, syncBufferLength);
                 re = w0 * syncBufferRe[i0] + w1 * syncBufferRe[i1]
                         + w2 * syncBufferRe[index] + w3 * syncBufferRe[i3];
                 im = w0 * syncBufferIm[i0] + w1 * syncBufferIm[i1]
@@ -769,9 +796,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             float sine = PREAMBLE_SIN[i];
             preambleY[i * 2] = re * cosine + im * sine;
             preambleY[i * 2 + 1] = im * cosine - re * sine;
-            index += SAMPLES_PER_SYMBOL;
-            if (index >= SYNC_BUFFER_LENGTH) {
-                index -= SYNC_BUFFER_LENGTH;
+            index += samplesPerSymbol;
+            if (index >= syncBufferLength) {
+                index -= syncBufferLength;
             }
         }
         finishAcquire();
@@ -868,8 +895,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
      * bounds alpha well below 1.
      *
      * <p>Deliberately not a carrier loop: nothing here feeds back into {@code phaseDelta}. A
-     * decision-directed frequency loop was measured on this signal and lost decodes, because a
-     * wrong decision steers it and the error then persists for the rest of the burst.
+     * decision-directed frequency loop loses decodes, because a wrong decision steers it and the
+     * error then persists for the rest of the burst.
      *
      * <p>Two of these run at once when the detector looks ahead -- one on the immediate decisions,
      * one on the committed ones -- which is the only reason this is a type rather than two fields.
@@ -896,13 +923,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     /**
      * Polynomial atan2 for the preamble search, max error ~1e-5 rad.
      *
-     * <p>Not an option, because it measured decode-identical: 18102 frames and 24597 acquisitions
-     * on the full reference capture, both exactly unchanged against the library atan2, for about 4%
-     * off the whole chain. The search computes one of these per sample, and it is the only atan2 in
-     * the demodulator that runs at the sample rate rather than the symbol rate. Justified by the
-     * same argument that made the sin/cos LUT precision irrelevant: the trigger compares a sum of
-     * squared phase residuals against a threshold of 4 rad^2 and the decision margin is pi/8, so
-     * 1e-5 rad is 60 dB under anything that can change either.
+     * <p>Not an option, because it is decode-identical to the library atan2 and saves a few percent
+     * of the chain: this is the only atan2 running at the sample rate rather than the symbol rate,
+     * and its error is far below both the sync threshold and the {@code pi/8} decision margin.
      */
     private static float fastAtan2(float y, float x) {
         float ax = Math.abs(x);
@@ -1056,9 +1079,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         return sum;
     }
 
-    // Symmetric linear-phase complex FIR (same real taps applied to I and Q) running at the
-    // 105 kHz demod rate. accept() pushes a sample and returns the filtered real part; imag()
-    // returns the imaginary part computed by the same call.
+    // Symmetric linear-phase complex FIR (same real taps applied to I and Q) running at the demod
+    // rate. accept() pushes a sample and returns the filtered real part; imag() returns the
+    // imaginary part computed by the same call.
     private static final class ComplexFir {
         private final float[] taps;
         private final float[] histRe;

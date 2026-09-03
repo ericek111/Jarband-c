@@ -49,8 +49,8 @@ public final class Vdl2Processor implements AutoCloseable {
      *
      * <p>Takes arrays rather than the bank itself because the bank runs on the channelizer thread,
      * where it is locked to the airband frame clock that the 25 kHz voice channels need, while the
-     * demodulation stays on this one. The handoff is a copy of seven channels at 105 kHz -- a few
-     * MB/s, against a bank that would otherwise have to run twice.
+     * demodulation stays on this one. The handoff is a copy of seven channels at the demod rate --
+     * a few MB/s, against a bank that would otherwise have to run twice.
      */
     public synchronized void processChannels(float[][] iq, int[] counts, long blockStartNanos) {
         for (int c = 0; c < channels.size(); c++) {

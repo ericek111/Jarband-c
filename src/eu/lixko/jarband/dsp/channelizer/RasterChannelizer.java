@@ -20,7 +20,7 @@ import eu.lixko.jarband.fft.LiquidDsp;
  * than the handful inside one window.
  *
  * <p>What it does pay is one small rational resample per channel, because 25 kHz is not a multiple
- * of either decoder's rate: VDL2's demodulator wants 105 kHz (x21/5) and ACARS's chain wants 48 kHz
+ * of either decoder's rate: VDL2's demodulator wants 42 kHz (x42/25) and ACARS's chain wants 48 kHz
  * ahead of its final decimation (x48/25). Both are cheap -- they run at 25 kHz, not at 8 MHz.
  *
  * <p>The output is per channel, unlike a window, which all channels share. Callers read each
@@ -73,7 +73,7 @@ public final class RasterChannelizer implements AutoCloseable {
 
     /**
      * As above, but with a rate per channel, because one bank serves consumers that want different
-     * ones: VDL2 wants 105 kHz (x21/5), ACARS 48 kHz (x48/25), and a 25 kHz voice channel wants the
+     * ones: VDL2 wants 42 kHz (x42/25), ACARS 48 kHz (x48/25), and a 25 kHz voice channel wants the
      * bin itself. The bank is the expensive part and is shared; only the small per-channel resample
      * differs, so there is no reason to run two banks over the same spectrum.
      *

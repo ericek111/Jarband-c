@@ -25,10 +25,10 @@ import java.util.Random;
  */
 public final class Vdl2DemodBench {
 
-    static final int CHANNEL_RATE = 1_050_000;
-    static final int OVERSAMPLE = 10;                 // -> 105 kHz demod rate
-    static final int SPS_CH = CHANNEL_RATE / DumpVdl2ChannelProcessor.SYMBOL_RATE; // 100
-    static final int SPS_DEMOD = DumpVdl2ChannelProcessor.SAMPLES_PER_SYMBOL;       // 10
+    static final int OVERSAMPLE = 10;
+    static final int CHANNEL_RATE = DumpVdl2ChannelProcessor.DEMOD_SAMPLE_RATE * OVERSAMPLE;
+    static final int SPS_CH = CHANNEL_RATE / DumpVdl2ChannelProcessor.SYMBOL_RATE;
+    static final int SPS_DEMOD = DumpVdl2ChannelProcessor.SAMPLES_PER_SYMBOL;
     static final int FREQ = 136_990_000;
 
     static final int[] GRAY_CODE = { 0, 1, 3, 2, 6, 7, 5, 4 };

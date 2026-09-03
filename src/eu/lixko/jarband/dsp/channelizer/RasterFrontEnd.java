@@ -18,7 +18,7 @@ import eu.lixko.jarband.capture.NativeSampleBlock;
  *
  * <p>Consumers want different rates and the bank does not care: the expensive part is the bank, and
  * what follows is one small resample per channel running at 25 kHz rather than at 8 MSps. VDL2 asks
- * for 105 kHz (x21/5), ACARS for 48 kHz ahead of its own final decimation (x48/25), and a 25 kHz
+ * for 42 kHz (x42/25), ACARS for 48 kHz ahead of its own final decimation (x48/25), and a 25 kHz
  * voice channel asks for the bin itself and pays nothing at all.
  *
  * <p>Channels are laid out VDL2, then ACARS, then voice, so each consumer reads a contiguous run
