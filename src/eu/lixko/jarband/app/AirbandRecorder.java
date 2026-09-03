@@ -795,13 +795,26 @@ public final class AirbandRecorder {
             this.counts = null;
         }
 
+        /**
+         * Copies one channel in, widening the carrier if the block is larger than the pool was
+         * sized for. Truncating instead would put a hole in a stream both decoders read as
+         * continuous, and a carrier that has grown once is pooled at its new size.
+         */
+        void copyIn(int channel, MemorySegment source, int samples) {
+            if (iq[channel].length < samples * 2) {
+                iq[channel] = new float[samples * 2];
+            }
+            counts[channel] = samples;
+            MemorySegment.copy(source, ValueLayout.JAVA_FLOAT, 0, iq[channel], 0, samples * 2);
+        }
+
         boolean isPoison() {
             return counts == null;
         }
     }
 
     private static final class Vdl2Worker implements Runnable {
-        /** Headroom over the per-channel samples a full capture block produces at the demod rate. */
+        /** Initial carrier size: headroom over the per-channel samples a capture block produces. */
         private static final int RASTER_BLOCK_CAPACITY = 2_048;
 
         private final Vdl2Processor processor;
@@ -837,10 +850,7 @@ public final class AirbandRecorder {
             }
             carrier.blockStartNanos = front.blockStartNanos();
             for (int c = 0; c < channels; c++) {
-                int count = Math.min(front.vdl2SampleCount(c), RASTER_BLOCK_CAPACITY);
-                carrier.counts[c] = count;
-                MemorySegment.copy(front.vdl2Samples(c), ValueLayout.JAVA_FLOAT, 0,
-                        carrier.iq[c], 0, count * 2);
+                carrier.copyIn(c, front.vdl2Samples(c), front.vdl2SampleCount(c));
             }
             if (!channelQueue.offer(carrier)) {
                 freeBlocks.offer(carrier);
@@ -908,7 +918,7 @@ public final class AirbandRecorder {
      * acarsdec's bit clock and noise-floor tracking.
      */
     private static final class AcarsWorker implements Runnable {
-        /** Headroom over the ~392 samples per channel a full capture block gives at 48 kHz. */
+        /** Initial carrier size: headroom over the samples per channel a capture block gives at 48 kHz. */
         private static final int RASTER_BLOCK_CAPACITY = 1_024;
 
         private final AcarsProcessor processor;
@@ -940,10 +950,7 @@ public final class AirbandRecorder {
                 ChannelBlock carrier = freeBlocks.take();
                 carrier.blockStartNanos = front.blockStartNanos();
                 for (int c = 0; c < channels; c++) {
-                    int count = Math.min(front.acarsSampleCount(c), RASTER_BLOCK_CAPACITY);
-                    carrier.counts[c] = count;
-                    MemorySegment.copy(front.acarsSamples(c), ValueLayout.JAVA_FLOAT, 0,
-                            carrier.iq[c], 0, count * 2);
+                    carrier.copyIn(c, front.acarsSamples(c), front.acarsSampleCount(c));
                 }
                 channelQueue.put(carrier);
             } catch (InterruptedException e) {

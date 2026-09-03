@@ -28,8 +28,6 @@ public final class AcarsChannelProcessor {
     private static final int STAGE1_TAPS = 67;
     private static final double STOPBAND_DB = 80.0;
     private static final int PHASE_MASK = 0x00ff_ffff;
-    private static final float[] SIN_LUT = sinLut();
-    private static final float[] COS_LUT = cosLut();
 
     private final int frequencyHz;
     private final boolean offsetTuning;
@@ -88,8 +86,10 @@ public final class AcarsChannelProcessor {
             if (offsetTuning) {
                 int lutIndex = downmixPhase >>> 16;
                 float lutFraction = (downmixPhase & 0xffff) / 65536.0f;
-                float sine = SIN_LUT[lutIndex] + (SIN_LUT[lutIndex + 1] - SIN_LUT[lutIndex]) * lutFraction;
-                float cosine = COS_LUT[lutIndex] + (COS_LUT[lutIndex + 1] - COS_LUT[lutIndex]) * lutFraction;
+                float sine = AcarsFir.SIN_LUT[lutIndex]
+                        + (AcarsFir.SIN_LUT[lutIndex + 1] - AcarsFir.SIN_LUT[lutIndex]) * lutFraction;
+                float cosine = AcarsFir.COS_LUT[lutIndex]
+                        + (AcarsFir.COS_LUT[lutIndex + 1] - AcarsFir.COS_LUT[lutIndex]) * lutFraction;
                 float mixedRe = re * cosine - im * sine;
                 float mixedIm = im * cosine + re * sine;
                 re = mixedRe;
@@ -143,21 +143,5 @@ public final class AcarsChannelProcessor {
     }
 
     public record Levels(int frequencyHz, float rmsDbfs, float peakDbfs) {
-    }
-
-    private static float[] sinLut() {
-        float[] lut = new float[257];
-        for (int i = 0; i < lut.length; i++) {
-            lut[i] = (float) Math.sin(2.0 * Math.PI * i / 256.0);
-        }
-        return lut;
-    }
-
-    private static float[] cosLut() {
-        float[] lut = new float[257];
-        for (int i = 0; i < lut.length; i++) {
-            lut[i] = (float) Math.cos(2.0 * Math.PI * i / 256.0);
-        }
-        return lut;
     }
 }

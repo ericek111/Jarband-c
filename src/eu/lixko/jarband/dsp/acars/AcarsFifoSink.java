@@ -4,9 +4,11 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Writes interleaved channel audio to a FIFO for acarsdec's libsndfile raw input, e.g.
@@ -46,6 +48,8 @@ public final class AcarsFifoSink implements AcarsAudioSink, Runnable {
     private static final int QUEUE_CAPACITY = 256;
     /** How long {@link #close} lets the writer drain; a FIFO with no reader must not hang shutdown. */
     private static final long CLOSE_DRAIN_MILLIS = 2_000;
+    /** Pause before reopening after a failure, so a path that fails instantly cannot spin. */
+    private static final long REOPEN_BACKOFF_MILLIS = 500;
     private static final float S16_SCALE = 32767.0f;
     private static final byte[] POISON = new byte[0];
 
@@ -58,11 +62,13 @@ public final class AcarsFifoSink implements AcarsAudioSink, Runnable {
 
     private volatile boolean connected;
     private volatile boolean running = true;
-    private volatile long blocksWritten;
-    private volatile long blocksDropped;
-    private volatile long samplesWritten;
-    private volatile long reopens;
-    private volatile long writeFailures;
+    // Counted from three threads at once -- the producer drops, the writer writes, the status
+    // thread resets -- so they are adders, not plain longs.
+    private final LongAdder blocksWritten = new LongAdder();
+    private final LongAdder blocksDropped = new LongAdder();
+    private final LongAdder samplesWritten = new LongAdder();
+    private final LongAdder opens = new LongAdder();
+    private final LongAdder writeFailures = new LongAdder();
 
     public AcarsFifoSink(Path path, Format format, float gain, int channels) throws IOException {
         this.path = path;
@@ -93,7 +99,7 @@ public final class AcarsFifoSink implements AcarsAudioSink, Runnable {
             return;
         }
         if (!connected) {
-            blocksDropped++;
+            blocksDropped.increment();
             return;
         }
         byte[] bytes = new byte[count * channels * format.bytesPerSample];
@@ -118,50 +124,68 @@ public final class AcarsFifoSink implements AcarsAudioSink, Runnable {
         }
         if (!queue.offer(bytes)) {
             queue.poll();
-            blocksDropped++;
+            blocksDropped.increment();
             queue.offer(bytes);
         }
     }
 
     public Counters countersAndReset() {
-        Counters counters = new Counters(blocksWritten, blocksDropped, samplesWritten,
-                reopens, writeFailures, connected);
-        blocksWritten = 0;
-        blocksDropped = 0;
-        samplesWritten = 0;
-        reopens = 0;
-        writeFailures = 0;
-        return counters;
+        return new Counters(blocksWritten.sumThenReset(), blocksDropped.sumThenReset(),
+                samplesWritten.sumThenReset(), opens.sumThenReset(),
+                writeFailures.sumThenReset(), connected);
     }
 
     @Override
     public void run() {
         while (running) {
-            // Blocks until a decoder opens the read end; nothing is buffered in the meantime.
-            try (OutputStream out = Files.newOutputStream(path)) {
+            // WRITE alone, never CREATE: if the FIFO has been removed under us, this must fail and
+            // wait rather than create a regular file and fill the disk at 192 kB/s. ensureFifo puts
+            // a real FIFO back when that is what went wrong.
+            try (OutputStream out = Files.newOutputStream(path, StandardOpenOption.WRITE)) {
                 connected = true;
-                reopens++;
+                opens.increment();
                 System.out.printf("ACARS audio FIFO connected: %s%n", path);
-                while (running) {
+                // Not "while (running)": close() clears it before queueing the poison pill, and
+                // stopping on the flag would abandon everything still queued behind that pill.
+                while (true) {
                     byte[] block = queue.take();
                     if (block == POISON) {
                         return;
                     }
                     out.write(block);
-                    blocksWritten++;
-                    samplesWritten += (long) block.length / (format.bytesPerSample * channels);
+                    blocksWritten.increment();
+                    samplesWritten.add((long) block.length / (format.bytesPerSample * channels));
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             } catch (IOException e) {
                 connected = false;
-                writeFailures++;
+                writeFailures.increment();
                 System.out.printf("ACARS audio FIFO disconnected (%s), waiting for a reader%n",
                         e.getMessage());
+                if (!recover()) {
+                    return;
+                }
             } finally {
                 connected = false;
             }
+        }
+    }
+
+    /** Restores the FIFO if it went missing and pauses, so a hard failure cannot become a hot loop. */
+    private boolean recover() {
+        try {
+            ensureFifo(path);
+        } catch (IOException e) {
+            System.err.println("ACARS audio FIFO cannot be restored: " + e.getMessage());
+        }
+        try {
+            Thread.sleep(REOPEN_BACKOFF_MILLIS);
+            return true;
+        } catch (InterruptedException interrupt) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -170,6 +194,7 @@ public final class AcarsFifoSink implements AcarsAudioSink, Runnable {
         running = false;
         // Drain rather than discard: a file replay can queue its whole run in a few dozen blocks,
         // and dropping them on shutdown would silently truncate the audio the decoder is judged on.
+        // The writer stops at the pill, not at the flag, so everything queued ahead of it is written.
         if (!queue.offer(POISON)) {
             queue.poll();
             queue.offer(POISON);
@@ -212,7 +237,8 @@ public final class AcarsFifoSink implements AcarsAudioSink, Runnable {
         }
     }
 
+    /** @param opens successful opens of the FIFO, the first one included */
     public record Counters(long blocksWritten, long blocksDropped, long samplesWritten,
-                           long reopens, long writeFailures, boolean connected) {
+                           long opens, long writeFailures, boolean connected) {
     }
 }

@@ -195,14 +195,20 @@ public final class AcarsFileReplay {
             if (skipBytes > 0) {
                 channel.position(skipBytes);
             }
+            raw.clear();
             while (totalSamples < limitSamples) {
-                raw.clear();
+                // The buffer is compacted, not cleared: a short read that splits a complex sample
+                // must leave the odd bytes in place, or every sample after it swaps I and Q.
                 int read = channel.read(raw);
-                if (read <= 0) {
+                if (read <= 0 && raw.position() < bytesPerSample) {
                     break;
                 }
                 raw.flip();
                 int samples = raw.remaining() / bytesPerSample;
+                if (samples == 0) {
+                    raw.compact();
+                    continue;
+                }
                 if (totalSamples + samples > limitSamples) {
                     samples = (int) (limitSamples - totalSamples);
                 }
@@ -239,6 +245,8 @@ public final class AcarsFileReplay {
                     }
                 }
                 totalSamples += samples;
+                raw.position(samples * bytesPerSample);
+                raw.compact();
             }
         } finally {
             for (Arm arm : arms) {
@@ -265,12 +273,14 @@ public final class AcarsFileReplay {
         private final Path path;
         private final OutputStream out;
         final int channels;
+        final AcarsChannelBuffer pending;
         float[][] scratch;
         private byte[] bytes = new byte[0];
 
         FileArm(Path path, int channels) throws IOException {
             this.path = path;
             this.channels = channels;
+            this.pending = new AcarsChannelBuffer(channels);
             this.scratch = new float[channels][];
             this.out = new BufferedOutputStream(Files.newOutputStream(path), 1 << 16);
         }
@@ -288,7 +298,13 @@ public final class AcarsFileReplay {
             }
         }
 
-        void write(int count) throws IOException {
+        /** Interleaves as much as every channel can supply; the rest waits for the next block. */
+        void writePending() throws IOException {
+            int count = pending.ready();
+            if (count <= 0) {
+                return;
+            }
+            float[][] buffers = pending.buffers();
             int needed = count * channels * 4;
             if (bytes.length < needed) {
                 bytes = new byte[needed];
@@ -296,7 +312,7 @@ public final class AcarsFileReplay {
             int offset = 0;
             for (int n = 0; n < count; n++) {
                 for (int c = 0; c < channels; c++) {
-                    int bits = Float.floatToRawIntBits(scratch[c][n]);
+                    int bits = Float.floatToRawIntBits(buffers[c][n]);
                     bytes[offset] = (byte) bits;
                     bytes[offset + 1] = (byte) (bits >>> 8);
                     bytes[offset + 2] = (byte) (bits >>> 16);
@@ -305,6 +321,7 @@ public final class AcarsFileReplay {
                 }
             }
             out.write(bytes, 0, needed);
+            pending.consume(count);
         }
 
         @Override
@@ -348,20 +365,21 @@ public final class AcarsFileReplay {
                 return;
             }
             raster.process(samples, sampleCount, 0L);
-            int minCount = Integer.MAX_VALUE;
+            int maxCount = 0;
             for (int c = 0; c < channels; c++) {
-                minCount = Math.min(minCount, raster.count(c));
+                maxCount = Math.max(maxCount, raster.count(c));
             }
-            if (minCount <= 0) {
+            if (maxCount <= 0) {
                 return;
             }
-            ensureScratch(processors.get(0).maxOutputSamples(minCount));
-            int produced = Integer.MAX_VALUE;
+            // Each channel is consumed to its own count: the bank resamples them independently, and
+            // levelling them down here would throw away whatever a channel ran ahead by.
+            ensureScratch(processors.get(0).maxOutputSamples(maxCount));
             for (int c = 0; c < channels; c++) {
-                produced = Math.min(produced,
-                        processors.get(c).process(raster.samples(c), minCount, scratch[c]));
+                pending.append(c, scratch[c], processors.get(c)
+                        .process(raster.samples(c), raster.count(c), scratch[c]));
             }
-            write(produced);
+            writePending();
         }
 
         @Override
@@ -388,11 +406,11 @@ public final class AcarsFileReplay {
                 return;
             }
             ensureScratch(processors.get(0).maxOutputSamples(sampleCount));
-            int produced = Integer.MAX_VALUE;
             for (int c = 0; c < channels; c++) {
-                produced = Math.min(produced, processors.get(c).process(samples, sampleCount, scratch[c]));
+                pending.append(c, scratch[c],
+                        processors.get(c).process(samples, sampleCount, scratch[c]));
             }
-            write(produced);
+            writePending();
         }
     }
 
@@ -412,23 +430,25 @@ public final class AcarsFileReplay {
                 return;
             }
             ensureScratch(processors.get(0).maxOutputSamples(sampleCount));
-            int produced = Integer.MAX_VALUE;
             for (int c = 0; c < channels; c++) {
-                produced = Math.min(produced, processors.get(c).process(samples, sampleCount, scratch[c]));
+                pending.append(c, scratch[c],
+                        processors.get(c).process(samples, sampleCount, scratch[c]));
             }
-            write(produced);
+            writePending();
         }
     }
 
     /** Streams the chain into a live acarsdec over the FIFO, exercising the production sink. */
     private static final class FifoArm implements Arm {
         private final AcarsFifoSink sink;
+        private final AcarsChannelBuffer pending;
         private final List<AcarsChannelProcessor> processors = new ArrayList<>();
         private float[][] scratch;
 
         FifoArm(AcarsFifoSink sink, List<Integer> freqs, int windowCenterHz, int windowRateHz,
                 AcarsChannelFilter filter) {
             this.sink = sink;
+            this.pending = new AcarsChannelBuffer(freqs.size());
             this.scratch = new float[freqs.size()][];
             for (int f : freqs) {
                 processors.add(new AcarsChannelProcessor(f, windowCenterHz, windowRateHz, filter));
@@ -451,11 +471,15 @@ public final class AcarsFileReplay {
                     scratch[c] = new float[capacity];
                 }
             }
-            int produced = Integer.MAX_VALUE;
             for (int c = 0; c < processors.size(); c++) {
-                produced = Math.min(produced, processors.get(c).process(samples, sampleCount, scratch[c]));
+                pending.append(c, scratch[c],
+                        processors.get(c).process(samples, sampleCount, scratch[c]));
             }
-            sink.accept(scratch, produced);
+            int ready = pending.ready();
+            if (ready > 0) {
+                sink.accept(pending.buffers(), ready);
+                pending.consume(ready);
+            }
         }
 
         @Override

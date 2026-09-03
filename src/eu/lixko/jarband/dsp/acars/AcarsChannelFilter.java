@@ -13,14 +13,11 @@ import java.util.Locale;
  * stopband either way.
  *
  * <p>This is not a matched filter and must not become one -- see the VDL2 notes, where an RRC
- * receive filter more than halved decode yield against a Nyquist transmit pulse.
+ * receive filter loses heavily against a Nyquist transmit pulse.
  *
- * <p>The cutoff below is measured, not assumed: on 20 minutes of real air (~315 messages) the
- * optimum is a flat 3600-4500 Hz plateau, and as in VDL2 it sits inside the nominal signal band.
- * Decode counts cannot resolve it -- sane settings differ by a handful of messages -- so the
- * ranking is by the paired change in acarsdec's own per-message level minus noise floor, which
- * has a standard error of 0.03 dB over that many messages. See the [acars] notes in
- * airband-recorder.toml for the curve and for why the tap count is not worth raising.
+ * <p>The optimum is a plateau and the default sits in it, inside the nominal signal band as in
+ * VDL2. Decode counts cannot resolve settings this close together, so the ranking is by the paired
+ * change in acarsdec's own per-message level minus noise floor.
  */
 public record AcarsChannelFilter(float cutoffHz, int taps) {
 

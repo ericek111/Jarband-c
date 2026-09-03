@@ -9,6 +9,23 @@ package eu.lixko.jarband.dsp.acars;
  */
 final class AcarsFir {
 
+    /**
+     * Quarter-degree sine and cosine for the channel downmix, one entry past a full turn so the
+     * interpolation between {@code i} and {@code i + 1} never wraps. Shared by every channel: the
+     * tables are read-only and the phase accumulator lives in the caller.
+     */
+    static final float[] SIN_LUT = trigLut(true);
+    static final float[] COS_LUT = trigLut(false);
+
+    private static float[] trigLut(boolean sine) {
+        float[] lut = new float[257];
+        for (int i = 0; i < lut.length; i++) {
+            double phase = 2.0 * Math.PI * i / 256.0;
+            lut[i] = (float) (sine ? Math.sin(phase) : Math.cos(phase));
+        }
+        return lut;
+    }
+
     /** Windowed-sinc low-pass, DC-normalised. {@code normalizedCutoff} is fc/fs in (0, 0.5). */
     static float[] designLowpass(double normalizedCutoff, int taps, double stopbandDb) {
         float[] h = new float[taps];

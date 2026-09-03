@@ -16,12 +16,11 @@ import java.util.concurrent.TimeUnit;
  * shape {@link AcarsFileReplay} reads back.
  *
  * <p>The receiver no longer produces a window -- ACARS takes its channels from the 25 kHz raster
- * bank -- so this is now a harness class only, used by the replay to derive a window from a
- * full-band capture and to name the result. It stays because the window arms are still the
- * reference a front-end change is measured against, and because a window is far cheaper to move
- * off a remote receiver than the SDR stream: 480 kHz is 1.9 MB/s as cs16 against 32 MB/s for the
- * 8 MHz I/Q. What such a file fixes in place is the resample itself -- window center, width and
- * msresamp quality cannot be re-tuned from it, only everything after them.
+ * bank -- so this is a harness class only, used by the replay to derive a window from a full-band
+ * capture and to name the result. It stays because the window arms are still the reference a
+ * front-end change is measured against, and because a window is far cheaper to move off a remote
+ * receiver than the SDR stream. What such a file fixes in place is the resample itself: window
+ * center, width and msresamp quality cannot be re-tuned from it, only everything after them.
  *
  * <p>The file name carries the parameters in the same shape as the VDL2 reference captures
  * ({@code acars_c131687500_s480000.cs16}), so a replay never has to be told them by hand.
@@ -78,9 +77,10 @@ public final class AcarsWindowDump implements AutoCloseable, Runnable {
     private final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
     private final Thread writer;
 
-    private long samplesWritten;
-    private long clippedSamples;
-    private boolean complete;
+    // Written on the ACARS thread, read by the status thread.
+    private volatile long samplesWritten;
+    private volatile long clippedSamples;
+    private volatile boolean complete;
     private volatile boolean running = true;
     private volatile String failure;
 

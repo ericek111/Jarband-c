@@ -12,15 +12,14 @@ import java.util.Locale;
  *
  * <p>Every ACARS channel is an exact multiple of 25 kHz, so the bank lands each one on a bin and
  * hands it over at 48 kHz -- four times acarsdec's rate, leaving this chain one integer /4 and no
- * wideband work of its own. It used to resample the whole SDR stream to a 480 kHz window of its
- * own, a second full-rate pass over spectrum the VDL2 front end was already resampling; the bank
- * replaced both, measured neutral (over 600 s of air, 100 messages against the window's 96, no
- * cross-channel ghosts either way, paired dSNR +0.01 +/- 0.04 dB).
+ * wideband work of its own. The bank replaced a 480 kHz window of this chain's own, which was a
+ * second full-rate pass over spectrum the VDL2 front end was already resampling.
  */
 public final class AcarsProcessor implements AutoCloseable {
 
     private final List<AcarsChannelProcessor> channels;
     private final AcarsAudioSink sink;
+    private final AcarsChannelBuffer pending;
     private final float[][] scratch;
     private int scratchCapacity;
 
@@ -39,21 +38,31 @@ public final class AcarsProcessor implements AutoCloseable {
         for (int frequencyHz : frequenciesHz) {
             channels.add(new AcarsChannelProcessor(frequencyHz, frequencyHz, sourceRateHz, filter));
         }
+        this.pending = new AcarsChannelBuffer(channels.size());
         this.scratch = new float[channels.size()][];
         System.out.printf(Locale.ROOT,
                 "ACARS: %d channels off the 25 kHz raster at %,d Hz, channel filter %s%n",
                 channels.size(), sourceRateHz, filter.describe());
     }
 
-    /** Envelope-detects one block's worth of already-channelized ACARS streams. */
+    /**
+     * Envelope-detects one block's worth of already-channelized ACARS streams. Channels decimate
+     * independently, so what one block leaves over on a channel is carried into the next rather
+     * than dropped: the sink interleaves, and a dropped sample would offset that channel against
+     * the others permanently.
+     */
     public synchronized void processChannels(float[][] iq, int[] counts, int maxSamples) {
         ensureScratch(channels.get(0).maxOutputSamples(maxSamples));
-        int produced = Integer.MAX_VALUE;
         for (int c = 0; c < channels.size(); c++) {
-            produced = Math.min(produced, channels.get(c)
-                    .process(MemorySegment.ofArray(iq[c]), counts[c], scratch[c]));
+            int produced = channels.get(c)
+                    .process(MemorySegment.ofArray(iq[c]), counts[c], scratch[c]);
+            pending.append(c, scratch[c], produced);
         }
-        sink.accept(scratch, produced);
+        int ready = pending.ready();
+        if (ready > 0) {
+            sink.accept(pending.buffers(), ready);
+            pending.consume(ready);
+        }
     }
 
     public synchronized String statusAndReset() {
@@ -62,9 +71,9 @@ public final class AcarsProcessor implements AutoCloseable {
         if (sink instanceof AcarsFifoSink fifo) {
             AcarsFifoSink.Counters counters = fifo.countersAndReset();
             status.append(String.format(Locale.ROOT,
-                    " %,d blocks, %,d samples/ch, dropped %,d, reopens %,d, failures %,d, %s",
+                    " %,d blocks, %,d samples/ch, dropped %,d, opens %,d, failures %,d, %s",
                     counters.blocksWritten(), counters.samplesWritten(), counters.blocksDropped(),
-                    counters.reopens(), counters.writeFailures(),
+                    counters.opens(), counters.writeFailures(),
                     counters.connected() ? "connected" : "no reader"));
         }
         for (AcarsChannelProcessor channel : channels) {

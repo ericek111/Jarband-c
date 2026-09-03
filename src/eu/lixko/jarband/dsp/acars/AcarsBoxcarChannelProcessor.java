@@ -19,8 +19,6 @@ final class AcarsBoxcarChannelProcessor {
     private final boolean offsetTuning;
     private final int downmixDelta;
     private final int decimation;
-    private final float[] sinLut;
-    private final float[] cosLut;
 
     private int downmixPhase;
     private int counter;
@@ -28,16 +26,17 @@ final class AcarsBoxcarChannelProcessor {
     private float sumIm;
 
     AcarsBoxcarChannelProcessor(int frequencyHz, int centerFrequencyHz, int sourceRateHz) {
+        // The boxcar length is acarsdec's rateMult, which only exists for an exact multiple. A
+        // truncating division would leave the baseline arm quietly integrating over the wrong
+        // window, which is worse than not having a baseline at all.
+        if (sourceRateHz % AcarsChannelProcessor.AUDIO_RATE_HZ != 0) {
+            throw new IllegalArgumentException("boxcar source rate must be a multiple of "
+                    + AcarsChannelProcessor.AUDIO_RATE_HZ + " Hz, got " + sourceRateHz);
+        }
         this.offsetTuning = centerFrequencyHz != frequencyHz;
         this.downmixDelta = (int) (((double) centerFrequencyHz - (double) frequencyHz)
                 / (double) sourceRateHz * 256.0 * 65536.0);
         this.decimation = sourceRateHz / AcarsChannelProcessor.AUDIO_RATE_HZ;
-        this.sinLut = new float[257];
-        this.cosLut = new float[257];
-        for (int i = 0; i < 257; i++) {
-            sinLut[i] = (float) Math.sin(2.0 * Math.PI * i / 256.0);
-            cosLut[i] = (float) Math.cos(2.0 * Math.PI * i / 256.0);
-        }
     }
 
     int process(MemorySegment samples, int sampleCount, float[] out) {
@@ -48,8 +47,10 @@ final class AcarsBoxcarChannelProcessor {
             if (offsetTuning) {
                 int lutIndex = downmixPhase >>> 16;
                 float lutFraction = (downmixPhase & 0xffff) / 65536.0f;
-                float sine = sinLut[lutIndex] + (sinLut[lutIndex + 1] - sinLut[lutIndex]) * lutFraction;
-                float cosine = cosLut[lutIndex] + (cosLut[lutIndex + 1] - cosLut[lutIndex]) * lutFraction;
+                float sine = AcarsFir.SIN_LUT[lutIndex]
+                        + (AcarsFir.SIN_LUT[lutIndex + 1] - AcarsFir.SIN_LUT[lutIndex]) * lutFraction;
+                float cosine = AcarsFir.COS_LUT[lutIndex]
+                        + (AcarsFir.COS_LUT[lutIndex + 1] - AcarsFir.COS_LUT[lutIndex]) * lutFraction;
                 float mixedRe = re * cosine - im * sine;
                 float mixedIm = im * cosine + re * sine;
                 re = mixedRe;
