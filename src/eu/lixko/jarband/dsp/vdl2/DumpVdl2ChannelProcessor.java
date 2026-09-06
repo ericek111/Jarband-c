@@ -47,11 +47,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     /**
      * Symbols of decision delay, and so how far the anticausal reference reaches.
      *
-     * <p>Reaching further is actively harmful. The gain saturates, because the backward weights
-     * decay as {@code backAlpha^(d-1)}, while the cost keeps growing: the burst-length tracker runs
-     * on committed decisions and so learns the frame ended this many symbols late, and the
-     * demodulator is deaf to new preambles while synced. That is also why this beats buffering the
-     * whole burst and re-deciding it, despite having strictly less information.
+     * <p>The backward weights decay as {@code backAlpha^(d-1)}, so the gain saturates while cost
+     * and latency keep growing. The burst-length tracker learns the frame ended this many symbols
+     * late; sample recovery searches that interval after reset without increasing the decision
+     * window. Longer lookahead still increases both reference work and the retained sample history.
      */
     public static final int DEFAULT_LOOKAHEAD = 16;
     /**
@@ -129,11 +128,17 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final float[] ringIm;
     private final int[] ringSymbol;
     private final long[] ringMillis;
+    private final float[] recoveryRe;
+    private final float[] recoveryIm;
+    private final long[] recoveryMillis;
+    private int recoveryPosition;
+    private boolean recoveryRequested;
 
     private State state;
     private int downmixPhase;
     private int decimationCounter;
     private int syncBufferIndex;
+    private int syncSampleCount;
     private int symbolClock;
     private int symbolsSinceSync;
     private int noiseFloorCount;
@@ -241,8 +246,13 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         INTERPOLATED_EDGE
     }
 
+    /** recoverDelayedSamples replays the decision-delay interval into a fresh preamble search. */
     public record Detector(float alpha, int lookahead, float backAlpha, float backWeight,
-                          Timing timing) {
+                          Timing timing, boolean recoverDelayedSamples) {
+        public Detector(float alpha, int lookahead, float backAlpha, float backWeight, Timing timing) {
+            this(alpha, lookahead, backAlpha, backWeight, timing, true);
+        }
+
         /** With the default symbol timing. */
         public Detector(float alpha, int lookahead, float backAlpha, float backWeight) {
             this(alpha, lookahead, backAlpha, backWeight, DEFAULT_TIMING);
@@ -270,7 +280,12 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
         /** This detector with a different treatment of the sync parabola's sub-sample vertex. */
         public Detector withTiming(Timing t) {
-            return new Detector(alpha, lookahead, backAlpha, backWeight, t);
+            return new Detector(alpha, lookahead, backAlpha, backWeight, t, recoverDelayedSamples);
+        }
+
+        /** A control for capture comparisons of search recovery after a delayed burst end. */
+        public Detector withRecovery(boolean enabled) {
+            return new Detector(alpha, lookahead, backAlpha, backWeight, timing, enabled);
         }
 
         public static Detector defaults() {
@@ -320,6 +335,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         this.ringIm = new float[ring];
         this.ringSymbol = new int[ring];
         this.ringMillis = new long[ring];
+        int recoverySamples = detector.recoverDelayedSamples() && lookahead > 0
+                ? Math.addExact(Math.multiplyExact(lookahead, samplesPerSymbol), 1) : 0;
+        this.recoveryRe = new float[recoverySamples];
+        this.recoveryIm = new float[recoverySamples];
+        this.recoveryMillis = new long[recoverySamples];
         if (sourceRateHz <= 0) {
             throw new IllegalArgumentException("sourceRateHz must be positive");
         }
@@ -425,7 +445,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 demodRe = matchedFilter.accept(lpRe, lpIm);
                 demodIm = matchedFilter.imag();
             }
-            demod(demodRe, demodIm, unixMillisForNanos(nanos));
+            acceptDemodSample(demodRe, demodIm, unixMillisForNanos(nanos));
         }
     }
 
@@ -452,12 +472,41 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         resetRequested = true;
     }
 
+    private void acceptDemodSample(float re, float im, long unixMillis) {
+        if (state == State.SYNCED && recoveryRe.length > 0) {
+            recoveryRe[recoveryPosition] = re;
+            recoveryIm[recoveryPosition] = im;
+            recoveryMillis[recoveryPosition] = unixMillis;
+            if (++recoveryPosition == recoveryRe.length) {
+                recoveryPosition = 0;
+            }
+        }
+        demod(re, im, unixMillis);
+        if (recoveryRequested) {
+            recoveryRequested = false;
+            // The oldest pending symbol has just ended the burst. Search the samples consumed
+            // after it, without re-running either filter or changing their timestamps. A fresh
+            // acquisition needs a preamble plus lookahead before it can commit, so this replay
+            // (lookahead symbols plus the one-sample decision delay) cannot itself end another burst.
+            int index = recoveryPosition;
+            for (int n = 0; n < recoveryRe.length; n++) {
+                demod(recoveryRe[index], recoveryIm[index], recoveryMillis[index]);
+                if (++index == recoveryRe.length) {
+                    index = 0;
+                }
+            }
+        }
+    }
+
     private void demod(float re, float im, long unixMillis) {
         if (state == State.SEARCHING) {
             syncBufferIndex = (syncBufferIndex + 1) % syncBufferLength;
             syncBuffer[syncBufferIndex] = fastAtan2(im, re);
             syncBufferRe[syncBufferIndex] = re;
             syncBufferIm[syncBufferIndex] = im;
+            if (syncSampleCount < syncBufferLength) {
+                syncSampleCount++;
+            }
             if (++symbolClock < syncSearchStride) {
                 return;
             }
@@ -470,7 +519,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                         + (1.0f - NF_LP) * Math.min(magnitudeLp, noiseFloorMagnitude)
                         + 0.0001f;
             }
-            if (gotSync()) {
+            if (syncSampleCount == syncBufferLength && gotSync()) {
                 state = State.SYNCED;
                 symbolsSinceSync = 0;
                 lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
@@ -621,6 +670,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         if (burstTracker.acceptSymbol(symbolBits) || ++symbolsSinceSync > MAX_BURST_SYMBOLS) {
             sink.endBurst(frequencyHz);
             resetDemod();
+            recoveryRequested = recoveryRe.length > 0;
         }
     }
 
@@ -723,6 +773,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     private void resetDemod() {
         state = State.SEARCHING;
+        syncSampleCount = 0;
+        recoveryRequested = false;
         ringHead = 0;
         ringCount = 0;
         symbolClock = 0;

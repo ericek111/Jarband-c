@@ -37,7 +37,7 @@ import eu.lixko.jarband.dsp.channelizer.RasterChannelizer;
  * Sweeps can be as wide as the machine has cores at no extra wall time.
  *
  * <p>Usage:
- * {@code java ... Vdl2FileReplay file=capture.cs16 rate=8000000 center=133500005 [seconds=60] [baseport=45510]}
+ * {@code java ... Vdl2FileReplay file=capture.cs16 rate=8000000 center=133500005 [seconds=60] [baseport=45510] [recovery=on|off|compare]}
  */
 public final class Vdl2FileReplay {
 
@@ -103,12 +103,14 @@ public final class Vdl2FileReplay {
                         int windowIndex) {}
 
     public static void main(String[] args) throws Exception {
+        String recovery = argStr(args, "recovery", "on");
+        List<Cfg> selectedConfigs = configs(recovery);
         // Cell names, one per line, in port order. The A/B script needs them before the replay
         // starts -- it has a decoder to launch per cell -- and asking for them beats keeping a copy
         // of the grid in the shell.
         if (argStr(args, "list", "0").equals("1")) {
             for (Window w : windows()) {
-                for (Cfg c : configs()) {
+                for (Cfg c : selectedConfigs) {
                     System.out.println(w.name() + "_" + c.name());
                 }
             }
@@ -133,7 +135,7 @@ public final class Vdl2FileReplay {
         boolean noChan = argStr(args, "nochan", "0").equals("1");
         boolean noWide = argStr(args, "nowide", "0").equals("1");
         List<Window> windows = windows();
-        List<Cfg> configs = noChan ? List.of() : configs();
+        List<Cfg> configs = noChan ? List.of() : selectedConfigs;
 
         int[] channelHz = freqs.stream().mapToInt(Integer::intValue).toArray();
         int maxBatchSamples = BLOCK_SAMPLES * BATCH_BLOCKS;
@@ -351,12 +353,24 @@ public final class Vdl2FileReplay {
     }
 
     static List<Cfg> configs() {
+        return configs("on");
+    }
+
+    static List<Cfg> configs(String recovery) {
+        if (!recovery.equals("on") && !recovery.equals("off") && !recovery.equals("compare")) {
+            throw new IllegalArgumentException("recovery must be on, off, or compare");
+        }
         Vdl2MatchedFilter.Config filter = Vdl2MatchedFilter.Config.defaults();
         float thr = DumpVdl2ChannelProcessor.DEFAULT_SYNC_THRESHOLD;
         List<Cfg> c = new ArrayList<>();
         // Edit freely -- this list is the experiment, not an interface. One cell runs per thread,
         // so a sweep can be as wide as the machine has cores before it costs extra wall time.
-        c.add(new Cfg("default", filter, thr, def()));
+        if (!recovery.equals("on")) {
+            c.add(new Cfg("no_recovery", filter, thr, def().withRecovery(false)));
+        }
+        if (!recovery.equals("off")) {
+            c.add(new Cfg("default", filter, thr, def()));
+        }
         return c;
     }
 
