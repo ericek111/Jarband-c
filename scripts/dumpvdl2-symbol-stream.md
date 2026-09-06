@@ -32,5 +32,15 @@ The dumpvdl2-side input should:
 6. When `v->bs->end - v->bs->start >= v->requested_bits`, call `decode_vdl2_burst(v)`.
 7. On `DEC_IDLE`, reset the channel decoder state the same way demod.c does after a bad burst.
 
+Jarband flushes buffered symbols when its local length tracker completes or rejects a burst,
+and on demodulator close. Batch size limits are applied after appending each symbol; the first
+batch uses the separate burst-header limit. Each batch is sent in one write containing its
+header and symbols. The batch age limit is measured in signal time and checked on symbol arrival,
+not by a wall-clock timer; burst-end flushing delivers the tail even when no next burst arrives.
+
+The field labelled `reserved` above carries flags: bit 0 marks the start of a burst. Burst end
+does not require another wire flag because dumpvdl2 derives completion from the encoded length.
+The active stream version remains 1, with reliability transmission disabled.
+
 That patch belongs in dumpvdl2, not Jarband, because it needs access to
 `vdl2_channel_t`, `bitstream_t`, and `decode_vdl2_burst()`.

@@ -384,6 +384,9 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         for (int n = 0; n < sampleCount; n++) {
             if (resetRequested) {
                 resetRequested = false;
+                if (state == State.SYNCED) {
+                    sink.endBurst(frequencyHz);
+                }
                 resetDemod();
             }
             float re = samples.getAtIndex(ValueLayout.JAVA_FLOAT, n * 2L);
@@ -429,6 +432,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
 
     @Override
     public void close() {
+        if (state == State.SYNCED) {
+            sink.endBurst(frequencyHz);
+            resetDemod();
+        }
     }
 
     public void decoderIdle() {
@@ -613,6 +620,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         // The tracker runs on committed decisions, so the burst is delimited by the better of the
         // two -- a header the immediate decision got wrong no longer truncates the frame.
         if (burstTracker.acceptSymbol(symbolBits) || ++symbolsSinceSync > MAX_BURST_SYMBOLS) {
+            sink.endBurst(frequencyHz);
             resetDemod();
         }
     }

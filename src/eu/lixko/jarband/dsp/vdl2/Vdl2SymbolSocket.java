@@ -70,11 +70,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         if (burstStart && batch.count > 0) {
             flush(frequencyHz, batch);
         }
-        boolean waitingForBurstHeader = (batch.flags & FLAG_BURST_START) != 0
-                && batch.count < burstStartFlushSymbols;
-        if (batch.count > 0 && !waitingForBurstHeader
-                && (batch.count == maxSymbolsPerBatch
-                || unixMillis - batch.firstUnixMillis >= maxBatchMillis)) {
+        if (batch.count > 0 && unixMillis - batch.firstUnixMillis >= maxBatchMillis) {
             flush(frequencyHz, batch);
         }
         if (batch.count == 0) {
@@ -88,13 +84,23 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         batch.noiseFloorDbfs = noiseFloorDbfs;
         batch.ppmError = ppmError;
         if (true) {
-            batch.symbols[batch.count++] = (byte) (symbolBits & 0x07);
+            batch.packetBytes[HEADER_BYTES + batch.count++] = (byte) (symbolBits & 0x07);
         } else { // disabled the reliability reporting for now
             // JV2S v2 byte: reliability (5 bits) in the high bits, D8PSK symbol (3 bits) in the low
-            batch.symbols[batch.count++] = (byte) (((reliability & 0x1f) << 3) | (symbolBits & 0x07));
+            batch.packetBytes[HEADER_BYTES + batch.count++] = (byte) (((reliability & 0x1f) << 3) | (symbolBits & 0x07));
         }
 
-        if ((batch.flags & FLAG_BURST_START) != 0 && batch.count >= burstStartFlushSymbols) {
+        int limit = (batch.flags & FLAG_BURST_START) != 0
+                ? burstStartFlushSymbols : maxSymbolsPerBatch;
+        if (batch.count >= limit) {
+            flush(frequencyHz, batch);
+        }
+    }
+
+    @Override
+    public synchronized void endBurst(int frequencyHz) {
+        Batch batch = batches.get(frequencyHz);
+        if (batch != null) {
             flush(frequencyHz, batch);
         }
     }
@@ -130,8 +136,7 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
         header.putShort((short) batch.count);
         header.putInt(batch.flags);
         try {
-            output.write(batch.headerBytes);
-            output.write(batch.symbols, 0, batch.count);
+            output.write(batch.packetBytes, 0, HEADER_BYTES + batch.count);
             batchesSent++;
             symbolsSent += batch.count;
         } catch (IOException e) {
@@ -268,9 +273,8 @@ public final class Vdl2SymbolSocket implements Vdl2SymbolSink, Closeable {
     }
 
     private static final class Batch {
-        final byte[] symbols = new byte[SYMBOL_BUFFER_CAPACITY];
-        final byte[] headerBytes = new byte[HEADER_BYTES];
-        final ByteBuffer header = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN);
+        final byte[] packetBytes = new byte[HEADER_BYTES + SYMBOL_BUFFER_CAPACITY];
+        final ByteBuffer header = ByteBuffer.wrap(packetBytes, 0, HEADER_BYTES).order(ByteOrder.BIG_ENDIAN);
         long firstUnixMillis;
         float framePowerDbfs;
         float noiseFloorDbfs;

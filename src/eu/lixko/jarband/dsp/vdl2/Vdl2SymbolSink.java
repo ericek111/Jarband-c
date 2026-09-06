@@ -8,4 +8,8 @@ public interface Vdl2SymbolSink {
      */
     void accept(int frequencyHz, long unixMillis, int symbolBits, int reliability,
                 float framePowerDbfs, float noiseFloorDbfs, float ppmError, boolean burstStart);
+
+    /** Flushes all committed symbols when a burst completes or is abandoned. */
+    default void endBurst(int frequencyHz) {
+    }
 }
