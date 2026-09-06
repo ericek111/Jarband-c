@@ -110,6 +110,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private final Vdl2SymbolSink sink;
     private final ComplexFir matchedFilter; // null only in benchmarks (taps = 0)
     private final ComplexFirDecimator decimator;
+    private final ComplexDelay decimationDelay;
     private final Vdl2BurstLengthTracker burstTracker = new Vdl2BurstLengthTracker();
     private final float[] syncBuffer;
     // Complex history alongside the phase history: the DFDD reference has to be seeded with a
@@ -148,18 +149,18 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private float seedIm;
     private int ringHead;
     private int ringCount;
-    private float previousRe;
-    private float previousIm;
-    private float previousPower;
-    // Four-deep complex history, only read when the sync vertex has a sub-sample remainder: the
-    // decision instant then falls between two samples and a cubic wants a point either side of the
-    // interval it lands in.
+    // Four-deep complex history supplies both integer and interpolated decision instants. With a
+    // sub-sample remainder a cubic wants a point either side of the interval it lands in.
     // history[3] is the newest sample, history[2] the one the integer clock would have decided on.
     private final float[] historyRe = new float[4];
     private final float[] historyIm = new float[4];
     // Sub-sample part of the sync parabola's vertex, in samples, in (-1, 0]. Zero means the vertex
     // fell on a sample and the interpolator degenerates to picking history[2] exactly.
     private float timingMu;
+    private float timingW0;
+    private float timingW1;
+    private float timingW2 = 1.0f;
+    private float timingW3;
     private float ppmError;
     private float magnitudeLp;
     private float noiseFloorMagnitude = 2.0f;
@@ -170,7 +171,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private float bestSyncError = Float.POSITIVE_INFINITY;
     private float lastFramePowerDbfs = Float.NaN;
     private float lastNoiseFloorDbfs = Float.NaN;
-    private float lastSearchPowerDbfs = Float.NaN;
     private String lastHeaderSymbols = "";
     private long unixMillisBase = System.currentTimeMillis();
     private long nanosBase = System.nanoTime();
@@ -356,9 +356,11 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         this.matchedFilter = mfTaps.length > 0 ? new ComplexFir(mfTaps) : null;
         // Cutoff at half the decimated rate: the transition band then straddles half the demod
         // rate, leaving the final passband flat while the first alias image is in stopband.
-        this.decimator = new ComplexFirDecimator(designKaiserLowpass(
+        this.decimator = oversample == 1 ? null : new ComplexFirDecimator(designKaiserLowpass(
                 (float) demodRateHz / 2.0f / sourceRateHz,
                 DECIMATION_FIR_TAPS, DECIMATION_FIR_STOPBAND_DB));
+        // At unity rate the FIR is an impulse at its centre. Preserve its group delay.
+        this.decimationDelay = oversample == 1 ? new ComplexDelay(DECIMATION_FIR_TAPS / 2) : null;
         resetDemod();
     }
 
@@ -402,27 +404,35 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 im = mixedIm;
                 downmixPhase = (downmixPhase + downmixDelta) & PHASE_MASK;
             }
-            decimator.push(re, im);
-            if (++decimationCounter == oversample) {
-                decimationCounter = 0;
-                long nanos = blockStartNanos + Math.round((n + 1) / (double) sourceRateHz * 1_000_000_000.0);
-                float lpRe = decimator.compute();
-                float lpIm = decimator.imag();
-                float demodRe = lpRe;
-                float demodIm = lpIm;
-                if (matchedFilter != null) {
-                    demodRe = matchedFilter.accept(lpRe, lpIm);
-                    demodIm = matchedFilter.imag();
+            float lpRe;
+            float lpIm;
+            if (decimator != null) {
+                decimator.push(re, im);
+                if (++decimationCounter < oversample) {
+                    continue;
                 }
-                demod(demodRe, demodIm, unixMillisForNanos(nanos));
+                decimationCounter = 0;
+                lpRe = decimator.compute();
+                lpIm = decimator.imag();
+            } else {
+                lpRe = decimationDelay.accept(re, im);
+                lpIm = decimationDelay.imag();
             }
+            long nanos = blockStartNanos + Math.round((n + 1) / (double) sourceRateHz * 1_000_000_000.0);
+            float demodRe = lpRe;
+            float demodIm = lpIm;
+            if (matchedFilter != null) {
+                demodRe = matchedFilter.accept(lpRe, lpIm);
+                demodIm = matchedFilter.imag();
+            }
+            demod(demodRe, demodIm, unixMillisForNanos(nanos));
         }
     }
 
     @Override
     public Vdl2DemodStats statusAndReset() {
         Vdl2DemodStats stats = new Vdl2DemodStats(syncs, symbols, lastFramePowerDbfs,
-                lastNoiseFloorDbfs, lastSearchPowerDbfs, ppmError, lastSyncError,
+                noiseDb(noiseFloorMagnitude), noiseDb(magnitudeLp), ppmError, lastSyncError,
                 Float.isFinite(bestSyncError) ? bestSyncError : Float.NaN, lastHeaderSymbols);
         syncs = 0;
         symbols = 0;
@@ -454,8 +464,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             symbolClock = 0;
             float magnitude = (float) Math.sqrt(re * re + im * im);
             magnitudeLp = magnitudeLp * MAG_LP + magnitude * (1.0f - MAG_LP);
-            lastSearchPowerDbfs = noiseDb(magnitudeLp);
-            lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
             if (++noiseFloorCount == 1000) {
                 noiseFloorCount = 0;
                 noiseFloorMagnitude = NF_LP * noiseFloorMagnitude
@@ -465,6 +473,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             if (gotSync()) {
                 state = State.SYNCED;
                 symbolsSinceSync = 0;
+                lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
                 syncs++;
             }
             return;
@@ -481,28 +490,19 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         historyIm[1] = historyIm[2];
         historyIm[2] = historyIm[3];
         historyIm[3] = im;
-        float delayedRe = previousRe;
-        float delayedIm = previousIm;
-        float delayedPower = previousPower;
-        previousRe = re;
-        previousIm = im;
-        previousPower = re * re + im * im;
-        if (timingMu != 0.0f) {
-            // The wanted instant is history[2] + mu, i.e. inside [history[1], history[2]].
-            float x = 2.0f + timingMu;
-            float w0 = -(x - 1.0f) * (x - 2.0f) * (x - 3.0f) / 6.0f;
-            float w1 = x * (x - 2.0f) * (x - 3.0f) / 2.0f;
-            float w2 = -x * (x - 1.0f) * (x - 3.0f) / 2.0f;
-            float w3 = x * (x - 1.0f) * (x - 2.0f) / 6.0f;
-            delayedRe = w0 * historyRe[0] + w1 * historyRe[1] + w2 * historyRe[2] + w3 * historyRe[3];
-            delayedIm = w0 * historyIm[0] + w1 * historyIm[1] + w2 * historyIm[2] + w3 * historyIm[3];
-            delayedPower = delayedRe * delayedRe + delayedIm * delayedIm;
-        }
-
         if (++symbolClock < samplesPerSymbol + 1) {
             return;
         }
         symbolClock = 1;
+        float delayedRe = historyRe[2];
+        float delayedIm = historyIm[2];
+        if (timingMu != 0.0f) {
+            delayedRe = timingW0 * historyRe[0] + timingW1 * historyRe[1]
+                    + timingW2 * historyRe[2] + timingW3 * historyRe[3];
+            delayedIm = timingW0 * historyIm[0] + timingW1 * historyIm[1]
+                    + timingW2 * historyIm[2] + timingW3 * historyIm[3];
+        }
+        float delayedPower = delayedRe * delayedRe + delayedIm * delayedIm;
         onSymbolInstant(delayedRe, delayedIm, delayedPower, unixMillis);
     }
 
@@ -515,7 +515,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         framePowerCount++;
         symbols++;
         lastFramePowerDbfs = powerDb(framePower);
-        lastNoiseFloorDbfs = noiseDb(noiseFloorMagnitude);
 
         // The immediate decision. With no lookahead it is the only one and goes straight out;
         // otherwise it exists to supply the rotations the delayed decision needs to fold this
@@ -693,6 +692,7 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             if (symbolClock < 1) {
                 timingMu = 0.0f;
             }
+            updateTimingWeights();
             primeHistory();
             acquireFromPreamble(syncPoint);
             ppmError = SYMBOL_RATE * phaseDelta / (TWO_PI * frequencyHz) * 1.0e6f;
@@ -736,6 +736,14 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         burstTracker.reset();
     }
 
+    private void updateTimingWeights() {
+        float x = 2.0f + timingMu;
+        timingW0 = -(x - 1.0f) * (x - 2.0f) * (x - 3.0f) / 6.0f;
+        timingW1 = x * (x - 2.0f) * (x - 3.0f) / 2.0f;
+        timingW2 = -x * (x - 1.0f) * (x - 3.0f) / 2.0f;
+        timingW3 = x * (x - 1.0f) * (x - 2.0f) / 6.0f;
+    }
+
     /**
      * Decides one symbol against an arbitrary phase reference: {@code arg(z * conj(reference))} is
      * the differential phase, in one atan2 rather than two.
@@ -774,17 +782,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     private void acquireFromPreamble(int syncPoint) {
         int index = Math.floorMod(syncPoint - (PREAMBLE_SYMBOLS - 1) * samplesPerSymbol,
                 syncBufferLength);
-        float w0 = 0.0f;
-        float w1 = 0.0f;
-        float w2 = 1.0f;
-        float w3 = 0.0f;
-        if (timingMu != 0.0f) {
-            float x = 2.0f + timingMu;
-            w0 = -(x - 1.0f) * (x - 2.0f) * (x - 3.0f) / 6.0f;
-            w1 = x * (x - 2.0f) * (x - 3.0f) / 2.0f;
-            w2 = -x * (x - 1.0f) * (x - 3.0f) / 2.0f;
-            w3 = x * (x - 1.0f) * (x - 2.0f) / 6.0f;
-        }
         for (int i = 0; i < PREAMBLE_SYMBOLS; i++) {
             float re = syncBufferRe[index];
             float im = syncBufferIm[index];
@@ -795,10 +792,10 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
                 int i0 = Math.floorMod(index - 2, syncBufferLength);
                 int i1 = Math.floorMod(index - 1, syncBufferLength);
                 int i3 = Math.floorMod(index + 1, syncBufferLength);
-                re = w0 * syncBufferRe[i0] + w1 * syncBufferRe[i1]
-                        + w2 * syncBufferRe[index] + w3 * syncBufferRe[i3];
-                im = w0 * syncBufferIm[i0] + w1 * syncBufferIm[i1]
-                        + w2 * syncBufferIm[index] + w3 * syncBufferIm[i3];
+                re = timingW0 * syncBufferRe[i0] + timingW1 * syncBufferRe[i1]
+                        + timingW2 * syncBufferRe[index] + timingW3 * syncBufferRe[i3];
+                im = timingW0 * syncBufferIm[i0] + timingW1 * syncBufferIm[i1]
+                        + timingW2 * syncBufferIm[index] + timingW3 * syncBufferIm[i3];
             }
             float cosine = PREAMBLE_COS[i];
             float sine = PREAMBLE_SIN[i];
@@ -1085,6 +1082,33 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             sum += taps[i] * hist[from + i];
         }
         return sum;
+    }
+
+    private static final class ComplexDelay {
+        private final float[] re;
+        private final float[] im;
+        private int position;
+        private float outImag;
+
+        ComplexDelay(int samples) {
+            re = new float[samples];
+            im = new float[samples];
+        }
+
+        float accept(float inputRe, float inputIm) {
+            float outputRe = re[position];
+            outImag = im[position];
+            re[position] = inputRe;
+            im[position] = inputIm;
+            if (++position == re.length) {
+                position = 0;
+            }
+            return outputRe;
+        }
+
+        float imag() {
+            return outImag;
+        }
     }
 
     // Symmetric linear-phase complex FIR (same real taps applied to I and Q) running at the demod

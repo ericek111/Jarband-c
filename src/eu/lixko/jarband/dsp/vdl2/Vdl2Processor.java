@@ -34,8 +34,8 @@ public final class Vdl2Processor implements AutoCloseable {
                 symbolBurstStartFlushSymbols, symbolMaxBatchMillis);
         this.channels = new ArrayList<>(frequenciesHz.size());
         for (int frequencyHz : frequenciesHz) {
-            // Already on channel and at the demod rate, so the processor's own downmix and
-            // decimation are left idle by a centre equal to the frequency and an oversample of 1.
+            // Already on channel and at the demod rate. Unity-rate decimation is a delay line
+            // preserving the old FIR's group delay, and the downmixer is bypassed.
             channels.add(new DumpVdl2ChannelProcessor(frequencyHz, frequencyHz, demodRateHz, 1,
                     syncThreshold, maxPpm, matchedFilter,
                     DumpVdl2ChannelProcessor.Detector.defaults(), sink));
