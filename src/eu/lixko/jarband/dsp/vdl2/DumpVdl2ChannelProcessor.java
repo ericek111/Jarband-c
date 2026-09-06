@@ -1119,23 +1119,6 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         SYNCED
     }
 
-    /**
-     * Dot product of reversed taps against a duplicated history buffer. Writing every sample twice
-     * (at i and i+n) makes the newest-n window a contiguous run, so this is a straight stride-1
-     * loop over two arrays with no circular-wrap branch -- which the JIT can auto-vectorise.
-     *
-     * <p>Deliberately plain Java rather than the Vector API: {@code jdk.incubator.vector} is not
-     * resolved when the shaded jar is launched from the classpath, so using it explicitly would
-     * make the demodulator throw NoClassDefFoundError unless every launch passes --add-modules.
-     */
-    private static float dotRe(float[] taps, float[] hist, int from, int n) {
-        float sum = 0.0f;
-        for (int i = 0; i < n; i++) {
-            sum += taps[i] * hist[from + i];
-        }
-        return sum;
-    }
-
     private static final class ComplexDelay {
         private final float[] re;
         private final float[] im;
@@ -1166,6 +1149,8 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
     // Symmetric linear-phase complex FIR (same real taps applied to I and Q) running at the demod
     // rate. accept() pushes a sample and returns the filtered real part; imag() returns the
     // imaginary part computed by the same call.
+    // Duplicated histories make the tap window contiguous. Both FIRs share each coefficient load
+    // between I and Q, preserving the original multiply/add order within each accumulator.
     private static final class ComplexFir {
         private final float[] taps;
         private final float[] histRe;
@@ -1189,8 +1174,16 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
             if (++pos == length) {
                 pos = 0;
             }
-            outImag = dotRe(taps, histIm, pos, length);
-            return dotRe(taps, histRe, pos, length);
+            float sumRe = 0.0f;
+            float sumIm = 0.0f;
+            for (int i = 0; i < length; i++) {
+                float tap = taps[i];
+                int index = pos + i;
+                sumRe += tap * histRe[index];
+                sumIm += tap * histIm[index];
+            }
+            outImag = sumIm;
+            return sumRe;
         }
 
         float imag() {
@@ -1234,8 +1227,16 @@ public final class DumpVdl2ChannelProcessor implements Vdl2ChannelBackend {
         }
 
         float compute() {
-            outImag = dotRe(taps, histIm, pos, length);
-            return dotRe(taps, histRe, pos, length);
+            float sumRe = 0.0f;
+            float sumIm = 0.0f;
+            for (int i = 0; i < length; i++) {
+                float tap = taps[i];
+                int index = pos + i;
+                sumRe += tap * histRe[index];
+                sumIm += tap * histIm[index];
+            }
+            outImag = sumIm;
+            return sumRe;
         }
 
         float imag() {
