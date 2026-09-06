@@ -16,11 +16,15 @@ import java.util.Random;
  *
  * <p>Method: synthesise a VDL2 burst (16-symbol preamble + differentially encoded
  * D8PSK payload), pulse-shape it (RRC or full RC, alpha=0.6), upsample to the
- * 1.05 MHz channel rate, add complex AWGN, and feed it through the processor. The
+ * channel rate, add complex AWGN, and feed it through the processor. The
  * first payload symbols carry a valid header encoding a large transmission length,
  * so the burst-length tracker admits the whole payload for measurement.
  *
- * <p>Run: {@code java eu.lixko.jarband.dsp.vdl2.Vdl2DemodBench tx=RRC trials=500 payload=250}
+ * <p>This measures demodulation only: the random payload has no RS or AVLC encoding. Missing
+ * symbols are reported separately and included in payload loss; acquisitions after the first
+ * burst cannot supply its missing tail.
+ *
+ * <p>Run: {@code java eu.lixko.jarband.dsp.vdl2.Vdl2DemodBench tx=RC trials=500 payload=250}
  * ({@code tx=RRC|RC}, {@code foff=1} adds a small carrier offset).
  */
 public final class Vdl2DemodBench {
@@ -62,10 +66,14 @@ public final class Vdl2DemodBench {
     public static void main(String[] args) {
         int trials = argInt(args, "trials", 500);
         int payload = argInt(args, "payload", 250);
-        TxPulse tx = TxPulse.valueOf(argStr(args, "tx", "RRC"));
+        TxPulse tx = TxPulse.valueOf(argStr(args, "tx", "RC"));
         float txAlpha = 0.6f;
         long seed = argInt(args, "seed", 12345);
         boolean foff = argStr(args, "foff", "0").equals("1");
+        if (trials < 1 || payload < 9 || payload > (SYNTH_DATALEN + HEADER_BITS) / 3) {
+            throw new IllegalArgumentException("trials must be positive; payload must be 9.."
+                    + (SYNTH_DATALEN + HEADER_BITS) / 3);
+        }
 
         List<RxConfig> configs = new ArrayList<>();
         configs.add(new RxConfig("filter disabled", new Vdl2MatchedFilter.Config(9500f, 0)));
@@ -76,37 +84,34 @@ public final class Vdl2DemodBench {
 
         System.out.printf(Locale.ROOT, "# VDL2 demod bench (production demod): tx=%s a=%.2f trials=%d payload=%d foff=%s%n",
                 tx, txAlpha, trials, payload, foff);
-        System.out.printf(Locale.ROOT, "# symbol-error-rate (%%) vs Es/N0(dB); sync-detect rate shown for 6/8/10 dB%n");
-        System.out.printf(Locale.ROOT, "%-22s", "config");
-        for (float e : esn0s) {
-            System.out.printf(Locale.ROOT, " %7.0f", e);
-        }
-        System.out.println("   sync@6/8/10dB");
+        System.out.println("# SER uses received first-burst symbols; loss includes missing symbols and missed bursts.");
+        System.out.println("# acquired/complete/header-exact are percentages of all trials; complete does not imply error-free.");
+        System.out.printf(Locale.ROOT, "%-22s %5s %9s %9s %9s %9s %9s %12s%n",
+                "config", "Es/N0", "SER%", "missing%", "loss%", "acquired%", "complete%", "header-exact%");
 
         for (RxConfig cfg : configs) {
-            System.out.printf(Locale.ROOT, "%-22s", cfg.name());
-            StringBuilder sync = new StringBuilder();
             for (int ei = 0; ei < esn0s.length; ei++) {
                 Result r = run(cfg.filter(), tx, txAlpha, esn0s[ei], trials, payload, foff, seed + ei * 101L);
-                System.out.printf(Locale.ROOT, " %7.3f", r.symbols > 0 ? 100.0 * r.errors / r.symbols : Double.NaN);
-                if (ei < 3) {
-                    sync.append(String.format(Locale.ROOT, " %.0f%%", 100.0 * r.syncRate));
-                }
+                long expectedSymbols = (long) trials * payload;
+                System.out.printf(Locale.ROOT, "%-22s %5.0f %9.3f %9.3f %9.3f %9.1f %9.1f %12.1f%n",
+                        cfg.name(), esn0s[ei], r.symbols > 0 ? 100.0 * r.errors / r.symbols : Double.NaN,
+                        100.0 * r.missing / expectedSymbols, 100.0 * (r.errors + r.missing) / expectedSymbols,
+                        100.0 * r.syncRate, 100.0 * r.completeRate, 100.0 * r.exactHeaderRate);
             }
-            System.out.println("  " + sync);
         }
     }
 
-    record Result(long errors, long symbols, double syncRate) {}
+    record Result(long errors, long symbols, long missing, double syncRate,
+                  double completeRate, double exactHeaderRate) {}
 
     static Result run(Vdl2MatchedFilter.Config filter, TxPulse tx, float alpha, float esn0Db,
                       int trials, int payload, boolean foff, long seed) {
         Random rng = new Random(seed);
         float[] txTaps = tx == TxPulse.RRC ? rrc(alpha, SPS_CH, 12) : rc(alpha, SPS_CH, 12);
-        long errors = 0, symbols = 0, syncs = 0;
+        long errors = 0, symbols = 0, missing = 0, syncs = 0, complete = 0, exactHeaders = 0;
 
-        try (Arena arena = Arena.ofConfined()) {
-            for (int t = 0; t < trials; t++) {
+        for (int t = 0; t < trials; t++) {
+            try (Arena arena = Arena.ofConfined()) {
                 int[] expected = new int[payload];   // transmitted symbolBits
                 int[] m = new int[payload];          // differential indices
                 buildPayload(expected, m, rng);
@@ -127,19 +132,33 @@ public final class Vdl2DemodBench {
 
                 int f = sink.firstBurst;
                 if (f < 0) {
+                    missing += payload;
                     continue;                        // no sync
                 }
                 syncs++;
-                int cmp = Math.min(payload, sink.bits.size() - f);
+                int end = sink.firstBurstEnd >= 0 ? sink.firstBurstEnd : sink.bits.size();
+                int cmp = Math.min(payload, end - f);
+                missing += payload - cmp;
+                if (cmp == payload) {
+                    complete++;
+                }
+                boolean exactHeader = cmp >= 9;
                 for (int j = 0; j < cmp; j++) {
                     if (sink.bits.get(f + j) != expected[j]) {
                         errors++;
+                        if (j < 9) {
+                            exactHeader = false;
+                        }
                     }
+                }
+                if (exactHeader) {
+                    exactHeaders++;
                 }
                 symbols += cmp;
             }
         }
-        return new Result(errors, symbols, trials > 0 ? (double) syncs / trials : 0.0);
+        return new Result(errors, symbols, missing, (double) syncs / trials,
+                (double) complete / trials, (double) exactHeaders / trials);
     }
 
     // Fill expected symbolBits: symbols 0..8 encode a valid large-datalen header, the rest random.
@@ -340,14 +359,26 @@ public final class Vdl2DemodBench {
     static final class RecordingSink implements Vdl2SymbolSink {
         final List<Integer> bits = new ArrayList<>();
         int firstBurst = -1;
+        int firstBurstEnd = -1;
 
         @Override
         public void accept(int frequencyHz, long unixMillis, int symbolBits, int reliability,
                            float framePowerDbfs, float noiseFloorDbfs, float ppmError, boolean burstStart) {
-            if (burstStart && firstBurst < 0) {
-                firstBurst = bits.size();
+            if (burstStart) {
+                if (firstBurst < 0) {
+                    firstBurst = bits.size();
+                } else if (firstBurstEnd < 0) {
+                    firstBurstEnd = bits.size();
+                }
             }
             bits.add(symbolBits);
+        }
+
+        @Override
+        public void endBurst(int frequencyHz) {
+            if (firstBurst >= 0 && firstBurstEnd < 0) {
+                firstBurstEnd = bits.size();
+            }
         }
     }
 
