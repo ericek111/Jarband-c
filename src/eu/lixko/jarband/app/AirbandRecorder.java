@@ -14,6 +14,7 @@ import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
 import eu.lixko.jarband.FFT;
+import eu.lixko.jarband.capture.NativeBlockPool;
 import eu.lixko.jarband.capture.NativeSampleBlock;
 import eu.lixko.jarband.capture.SoapyCaptureReader;
 import eu.lixko.jarband.dsp.airband.AirbandFrameProcessor;
@@ -343,6 +344,9 @@ public final class AirbandRecorder {
         private final RasterFrontEnd rasterFrontEnd;
         private final RasterVoiceRing voiceRing;
         private final AirbandFrameProcessor frameProcessor;
+        private final NativeBlockPool captureBlocks =
+                new NativeBlockPool(SoapyCaptureReader.DEFAULT_POOL_BLOCKS,
+                        SoapyCaptureReader.OUTPUT_BLOCK_SAMPLES);
         private ChannelizerWorker channelizer;
         private Thread captureThread;
         private Thread channelizerThread;
@@ -367,7 +371,7 @@ public final class AirbandRecorder {
             this.status = frameProcessor.status();
             this.capture = new SoapyCaptureReader(new SoapyCaptureReader.Settings(
                     sdr.args(), sdr.sampleRateHz(), sdr.centerFrequencyHz(), sdr.gains(),
-                    sdr.streamArgs(), sdr.deviceSettings()), captureQueue);
+                    sdr.streamArgs(), sdr.deviceSettings()), captureQueue, captureBlocks);
         }
 
         void start(AirbandFrameProcessor.AudioSink sink, DebugWindow debug,
@@ -427,6 +431,7 @@ public final class AirbandRecorder {
                 rasterFrontEnd.close();
             }
             frameProcessor.close();
+            captureBlocks.close();
         }
 
         private static void interruptAndJoin(Thread thread) {
@@ -631,42 +636,46 @@ public final class AirbandRecorder {
                     if (block.isPoison()) {
                         break;
                     }
-                    captureStats.accept(block);
-                    if (waterfallFft != null) {
-                        waterfallFill = updateWaterfall(block, waterfallFft, debug.waterfall(), waterfallFill);
-                    }
-                    // The bank runs here, on the thread that owns the airband frame clock, because
-                    // the 25 kHz voice channels have to line up with it frame for frame. VDL2 and
-                    // ACARS each take a copy and run on their own threads as before. Each decides
-                    // for itself whether it wants channels or the raw block, because the two are
-                    // independent: either can be on the window for its own debug feature while the
-                    // other is on the bank.
-                    if (rasterFrontEnd != null) {
-                        rasterFrontEnd.process(block);
-                    }
-                    if (vdl2Worker != null) {
-                        vdl2Worker.submitChannels(rasterFrontEnd);
-                    }
-                    if (acarsWorker != null) {
-                        acarsWorker.submitChannels(rasterFrontEnd);
-                    }
-                    if (iqStreamWorker != null) {
-                        iqStreamWorker.submit(block);
-                    }
-                    int frames = analyzer.framesIn(block);
-                    for (int i = 0; i < frames; i++) {
-                        ChannelizedFrame channelized = analyzer.execute(block, i, preroll);
-                        if (voiceRing != null) {
-                            // Exactly SAMPLES_PER_FRAME raster samples per airband frame: both banks
-                            // divide the same input rate, 960 branches against 320.
-                            voiceRing.append(channelized.sequence(), rasterFrontEnd,
-                                    i * RasterVoiceRing.SAMPLES_PER_FRAME,
-                                    channelized.capturedNanos());
+                    try {
+                        captureStats.accept(block);
+                        if (waterfallFft != null) {
+                            waterfallFill = updateWaterfall(block, waterfallFft, debug.waterfall(), waterfallFill);
                         }
-                        if (debug.channelSpectrum() != null) {
-                            debug.channelSpectrum().accept(channelized);
+                        // The bank runs here, on the thread that owns the airband frame clock, because
+                        // the 25 kHz voice channels have to line up with it frame for frame. VDL2 and
+                        // ACARS each take a copy and run on their own threads as before. Each decides
+                        // for itself whether it wants channels or the raw block, because the two are
+                        // independent: either can be on the window for its own debug feature while the
+                        // other is on the bank.
+                        if (rasterFrontEnd != null) {
+                            rasterFrontEnd.process(block);
                         }
-                        output.put(channelized);
+                        if (vdl2Worker != null) {
+                            vdl2Worker.submitChannels(rasterFrontEnd);
+                        }
+                        if (acarsWorker != null) {
+                            acarsWorker.submitChannels(rasterFrontEnd);
+                        }
+                        if (iqStreamWorker != null) {
+                            iqStreamWorker.submit(block.retain());
+                        }
+                        int frames = analyzer.framesIn(block);
+                        for (int i = 0; i < frames; i++) {
+                            ChannelizedFrame channelized = analyzer.execute(block, i, preroll);
+                            if (voiceRing != null) {
+                                // Exactly SAMPLES_PER_FRAME raster samples per airband frame: both banks
+                                // divide the same input rate, 960 branches against 320.
+                                voiceRing.append(channelized.sequence(), rasterFrontEnd,
+                                        i * RasterVoiceRing.SAMPLES_PER_FRAME,
+                                        channelized.capturedNanos());
+                            }
+                            if (debug.channelSpectrum() != null) {
+                                debug.channelSpectrum().accept(channelized);
+                            }
+                            output.put(channelized);
+                        }
+                    } finally {
+                        block.release();
                     }
                 }
             } catch (InterruptedException e) {
@@ -705,6 +714,7 @@ public final class AirbandRecorder {
         private final ArrayBlockingQueue<NativeSampleBlock> queue =
                 new ArrayBlockingQueue<>(IQ_TCP_STREAM_QUEUE_CAPACITY);
         private volatile Throwable failure;
+        private volatile boolean stopped;
         private long droppedBlocks;
 
         IqTcpStreamWorker(IqTcpStreamer streamer) {
@@ -712,12 +722,16 @@ public final class AirbandRecorder {
         }
 
         void submit(NativeSampleBlock block) {
-            if (failure != null) {
+            if (failure != null || stopped) {
+                block.release();
                 return;
             }
             if (!queue.offer(block)) {
                 do {
-                    queue.poll();
+                    NativeSampleBlock stale = queue.poll();
+                    if (stale != null) {
+                        stale.release();
+                    }
                     droppedBlocks++;
                 } while (!queue.offer(block));
                 if ((droppedBlocks & 0x3f) == 0) {
@@ -728,8 +742,12 @@ public final class AirbandRecorder {
         }
 
         void stop() {
+            stopped = true;
             while (!queue.offer(NativeSampleBlock.POISON)) {
-                queue.poll();
+                NativeSampleBlock stale = queue.poll();
+                if (stale != null) {
+                    stale.release();
+                }
             }
         }
 
@@ -762,7 +780,11 @@ public final class AirbandRecorder {
                     if (block.isPoison()) {
                         break;
                     }
-                    streamer.process(block);
+                    try {
+                        streamer.process(block);
+                    } finally {
+                        block.release();
+                    }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

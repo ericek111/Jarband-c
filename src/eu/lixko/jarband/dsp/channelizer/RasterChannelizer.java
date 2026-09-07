@@ -56,6 +56,7 @@ public final class RasterChannelizer implements AutoCloseable {
      */
     private final float binGain;
     private long blockStartNanos;
+    private final long frameBytes;
 
     /**
      * @param sourceRateHz     SDR sample rate; must be a whole number of {@link #RASTER_HZ} bins
@@ -107,7 +108,7 @@ public final class RasterChannelizer implements AutoCloseable {
         }
         this.analyzer = LiquidDsp.firpfbch_crcf_create_kaiser(
                 LiquidDsp.LIQUID_ANALYZER, branches, semiLength, STOPBAND_DB);
-        long frameBytes = (long) branches * 2L * Float.BYTES;
+        this.frameBytes = (long) branches * 2L * Float.BYTES;
         this.frameIn = arena.allocate(frameBytes, ValueLayout.JAVA_FLOAT.byteAlignment());
         this.frameOut = arena.allocate(frameBytes, ValueLayout.JAVA_FLOAT.byteAlignment());
         this.carry = arena.allocate(frameBytes, ValueLayout.JAVA_FLOAT.byteAlignment());
@@ -166,8 +167,12 @@ public final class RasterChannelizer implements AutoCloseable {
             binCount = analyzeFrame(carry, binCount);
         }
         while (inputSamples - consumed >= branches) {
-            frameIn.copyFrom(in.asSlice((long) consumed * 2L * Float.BYTES, frameIn.byteSize()));
-            binCount = analyzeFrame(frameIn, binCount);
+            MemorySegment frame = in.asSlice((long) consumed * 2L * Float.BYTES, frameBytes);
+            if (!frame.isNative()) {
+                frameIn.copyFrom(frame);
+                frame = frameIn;
+            }
+            binCount = analyzeFrame(frame, binCount);
             consumed += branches;
         }
         int tail = inputSamples - consumed;

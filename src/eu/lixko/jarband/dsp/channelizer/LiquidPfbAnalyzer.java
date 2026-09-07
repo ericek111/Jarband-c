@@ -13,6 +13,7 @@ public final class LiquidPfbAnalyzer implements AutoCloseable {
     private final MemorySegment analyzer;
     private final MemorySegment input;
     private final MemorySegment output;
+    private final long frameBytes;
 
     public LiquidPfbAnalyzer(PfbConfig config) {
         this.config = config;
@@ -21,8 +22,9 @@ public final class LiquidPfbAnalyzer implements AutoCloseable {
                 config.branches(),
                 config.semiLength(),
                 config.stopbandAttenuation());
-        this.input = arena.allocate((long) config.branches() * 2L * Float.BYTES, ValueLayout.JAVA_FLOAT.byteAlignment());
-        this.output = arena.allocate((long) config.branches() * 2L * Float.BYTES, ValueLayout.JAVA_FLOAT.byteAlignment());
+        this.frameBytes = (long) config.branches() * 2L * Float.BYTES;
+        this.input = arena.allocate(frameBytes, ValueLayout.JAVA_FLOAT.byteAlignment());
+        this.output = arena.allocate(frameBytes, ValueLayout.JAVA_FLOAT.byteAlignment());
     }
 
     public int framesIn(NativeSampleBlock block) {
@@ -31,9 +33,12 @@ public final class LiquidPfbAnalyzer implements AutoCloseable {
 
     public ChannelizedFrame execute(NativeSampleBlock block, int frameIndex, ChannelizedFrameRing ring) {
         long sampleOffset = (long) frameIndex * config.branches();
-        MemorySegment source = block.samples().asSlice(sampleOffset * 2L * Float.BYTES, input.byteSize());
-        input.copyFrom(source);
-        int rc = LiquidDsp.firpfbch_crcf_analyzer_execute(analyzer, input, output);
+        MemorySegment source = block.samples().asSlice(sampleOffset * 2L * Float.BYTES, frameBytes);
+        if (!source.isNative()) {
+            input.copyFrom(source);
+            source = input;
+        }
+        int rc = LiquidDsp.firpfbch_crcf_analyzer_execute(analyzer, source, output);
         if (rc != 0) {
             throw new IllegalStateException("firpfbch_crcf_analyzer_execute failed: " + rc);
         }

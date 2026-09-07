@@ -22,6 +22,11 @@ public final class NativeBlockPool implements AutoCloseable {
         return free.take();
     }
 
+    public NativeSampleBlock block(MemorySegment segment, int sampleCount, long firstSampleIndex,
+                                   long capturedNanos) {
+        return new NativeSampleBlock(segment, sampleCount, firstSampleIndex, capturedNanos, this);
+    }
+
     public void release(MemorySegment segment) {
         if (segment != null && segment.byteSize() == blockBytes) {
             free.offer(segment);

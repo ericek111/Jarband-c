@@ -17,19 +17,27 @@ import eu.lixko.jsoapy.util.NativeUtils;
 
 public final class SoapyCaptureReader implements Runnable {
     public static final int OUTPUT_BLOCK_SAMPLES = 65_280;
+    public static final int DEFAULT_POOL_BLOCKS = 16;
 
     private final Settings settings;
     private final BlockingQueue<NativeSampleBlock> output;
+    private final NativeBlockPool blockPool;
     private volatile boolean running = true;
     private long droppedBlocks;
-    private float[] pendingSamples = new float[OUTPUT_BLOCK_SAMPLES * 2];
+    private MemorySegment pendingSamples;
     private int pendingSampleCount;
     private long pendingFirstSampleIndex;
     private long pendingCapturedNanos;
 
     public SoapyCaptureReader(Settings settings, BlockingQueue<NativeSampleBlock> output) {
+        this(settings, output, new NativeBlockPool(DEFAULT_POOL_BLOCKS, OUTPUT_BLOCK_SAMPLES));
+    }
+
+    public SoapyCaptureReader(Settings settings, BlockingQueue<NativeSampleBlock> output,
+                              NativeBlockPool blockPool) {
         this.settings = settings;
         this.output = output;
+        this.blockPool = blockPool;
     }
 
     public void stop() {
@@ -76,11 +84,18 @@ public final class SoapyCaptureReader implements Runnable {
                     stream.releaseReadBuffer();
                 }
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } finally {
             if (pendingSampleCount > 0) {
                 emitPendingBlock(true);
             }
-            output.offer(NativeSampleBlock.POISON);
+            while (!output.offer(NativeSampleBlock.POISON)) {
+                NativeSampleBlock dropped = output.poll();
+                if (dropped != null) {
+                    dropped.release();
+                }
+            }
         }
     }
 
@@ -116,15 +131,16 @@ public final class SoapyCaptureReader implements Runnable {
         }
     }
 
-    private void appendConverted(MemorySegment samples, int sampleCount, long firstSampleIndex, long capturedNanos) {
+    private void appendConverted(MemorySegment samples, int sampleCount, long firstSampleIndex,
+                                 long capturedNanos) throws InterruptedException {
         int consumed = 0;
         while (consumed < sampleCount) {
             if (pendingSampleCount == 0) {
+                pendingSamples = blockPool.acquire();
                 pendingFirstSampleIndex = firstSampleIndex + consumed;
             }
             int copied = Math.min(OUTPUT_BLOCK_SAMPLES - pendingSampleCount, sampleCount - consumed);
-            MemorySegment target = MemorySegment.ofArray(pendingSamples);
-            target.asSlice((long) pendingSampleCount * 2L * Float.BYTES,
+            pendingSamples.asSlice((long) pendingSampleCount * 2L * Float.BYTES,
                     (long) copied * 2L * Float.BYTES)
                     .copyFrom(samples.asSlice((long) consumed * 2L * Float.BYTES,
                             (long) copied * 2L * Float.BYTES));
@@ -138,28 +154,23 @@ public final class SoapyCaptureReader implements Runnable {
     }
 
     private void emitPendingBlock(boolean partial) {
-        float[] blockSamples;
-        if (!partial && pendingSampleCount == OUTPUT_BLOCK_SAMPLES) {
-            blockSamples = pendingSamples;
-            pendingSamples = new float[OUTPUT_BLOCK_SAMPLES * 2];
-        } else {
-            blockSamples = java.util.Arrays.copyOf(pendingSamples, pendingSampleCount * 2);
-        }
-        NativeSampleBlock block = new NativeSampleBlock(
-                MemorySegment.ofArray(blockSamples),
-                pendingSampleCount,
-                pendingFirstSampleIndex,
-                pendingCapturedNanos);
+        NativeSampleBlock block = blockPool.block(pendingSamples, pendingSampleCount,
+                pendingFirstSampleIndex, pendingCapturedNanos);
         if (!output.offer(block)) {
-            output.poll();
+            NativeSampleBlock dropped = output.poll();
+            if (dropped != null) {
+                dropped.release();
+            }
             droppedBlocks++;
             if (!output.offer(block)) {
                 droppedBlocks++;
+                block.release();
             }
         }
         if (droppedBlocks > 0 && (droppedBlocks & 0x3f) == 0) {
             System.out.printf("Capture dropped %,d stale aggregated blocks because processing is behind%n", droppedBlocks);
         }
+        pendingSamples = null;
         pendingSampleCount = 0;
     }
 
