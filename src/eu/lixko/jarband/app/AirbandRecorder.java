@@ -7,6 +7,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -600,6 +604,10 @@ public final class AirbandRecorder {
         private final IqTcpStreamWorker iqStreamWorker;
         private final RasterFrontEnd rasterFrontEnd;
         private final RasterVoiceRing voiceRing;
+        /** One thread, so the bank's buffers stay single-owner and blocks keep their order. */
+        private final ExecutorService rasterExecutor = Executors.newSingleThreadExecutor(
+                r -> Thread.ofPlatform().name("jarband-raster").daemon(true).unstarted(r));
+        private final ChannelizedFrame[] pending;
         private volatile Throwable failure;
 
         ChannelizerWorker(ArrayBlockingQueue<NativeSampleBlock> input,
@@ -624,6 +632,8 @@ public final class AirbandRecorder {
             this.vdl2Worker = vdl2Worker;
             this.acarsWorker = acarsWorker;
             this.iqStreamWorker = iqStreamWorker;
+            this.pending = new ChannelizedFrame[
+                    SoapyCaptureReader.OUTPUT_BLOCK_SAMPLES / pfb.branches() + 1];
         }
 
         @Override
@@ -641,38 +651,27 @@ public final class AirbandRecorder {
                         if (waterfallFft != null) {
                             waterfallFill = updateWaterfall(block, waterfallFft, debug.waterfall(), waterfallFill);
                         }
-                        // The bank runs here, on the thread that owns the airband frame clock, because
-                        // the 25 kHz voice channels have to line up with it frame for frame. VDL2 and
-                        // ACARS each take a copy and run on their own threads as before. Each decides
-                        // for itself whether it wants channels or the raw block, because the two are
-                        // independent: either can be on the window for its own debug feature while the
-                        // other is on the bank.
-                        if (rasterFrontEnd != null) {
-                            rasterFrontEnd.process(block);
-                        }
-                        if (vdl2Worker != null) {
-                            vdl2Worker.submitChannels(rasterFrontEnd);
-                        }
-                        if (acarsWorker != null) {
-                            acarsWorker.submitChannels(rasterFrontEnd);
-                        }
+                        // The 25 kHz bank runs on its own thread, in parallel with the airband bank
+                        // below rather than in front of it: the two are independent banks over the same
+                        // block, and running both here put a second full-band polyphase filter on the
+                        // one thread that has to keep the airband frame clock.
+                        int frames = analyzer.framesIn(block);
+                        Future<?> raster = submitRaster(block, frames);
                         if (iqStreamWorker != null) {
                             iqStreamWorker.submit(block.retain());
                         }
-                        int frames = analyzer.framesIn(block);
                         for (int i = 0; i < frames; i++) {
-                            ChannelizedFrame channelized = analyzer.execute(block, i, preroll);
-                            if (voiceRing != null) {
-                                // Exactly SAMPLES_PER_FRAME raster samples per airband frame: both banks
-                                // divide the same input rate, 960 branches against 320.
-                                voiceRing.append(channelized.sequence(), rasterFrontEnd,
-                                        i * RasterVoiceRing.SAMPLES_PER_FRAME,
-                                        channelized.capturedNanos());
-                            }
+                            pending[i] = analyzer.execute(block, i, preroll);
+                        }
+                        // The voice ring is written by the raster thread and read by the audio thread
+                        // off these frames, so the frames go out only once that block's samples are in.
+                        await(raster);
+                        for (int i = 0; i < frames; i++) {
                             if (debug.channelSpectrum() != null) {
-                                debug.channelSpectrum().accept(channelized);
+                                debug.channelSpectrum().accept(pending[i]);
                             }
-                            output.put(channelized);
+                            output.put(pending[i]);
+                            pending[i] = null;
                         }
                     } finally {
                         block.release();
@@ -683,6 +682,7 @@ public final class AirbandRecorder {
             } catch (Throwable t) {
                 failure = t;
             } finally {
+                rasterExecutor.shutdownNow();
                 if (vdl2Worker != null) {
                     vdl2Worker.stop();
                 }
@@ -693,6 +693,50 @@ public final class AirbandRecorder {
                     iqStreamWorker.stop();
                 }
                 signalDone();
+            }
+        }
+
+        /**
+         * Runs the 25 kHz bank over one block on the raster thread, files its voice samples, and
+         * hands the mode workers their channels. Everything that reads the bank's output for a
+         * block happens in here, so the bank's buffers are only ever touched by one thread.
+         *
+         * <p>The frame sequences this block will occupy are known before the airband bank runs --
+         * frames are appended to the preroll ring in order, one per execute -- so the voice ring
+         * can be filled from here without waiting for the frames themselves.
+         */
+        private Future<?> submitRaster(NativeSampleBlock block, int frames) {
+            if (rasterFrontEnd == null) {
+                return null;
+            }
+            long baseSequence = preroll.nextSequence();
+            return rasterExecutor.submit(() -> {
+                rasterFrontEnd.process(block);
+                if (voiceRing != null) {
+                    // Exactly SAMPLES_PER_FRAME raster samples per airband frame: both banks
+                    // divide the same input rate, 960 branches against 320.
+                    for (int i = 0; i < frames; i++) {
+                        voiceRing.append(baseSequence + i, rasterFrontEnd,
+                                i * RasterVoiceRing.SAMPLES_PER_FRAME, block.capturedNanos());
+                    }
+                }
+                if (vdl2Worker != null) {
+                    vdl2Worker.submitChannels(rasterFrontEnd);
+                }
+                if (acarsWorker != null) {
+                    acarsWorker.submitChannels(rasterFrontEnd);
+                }
+            });
+        }
+
+        private void await(Future<?> raster) throws InterruptedException {
+            if (raster == null) {
+                return;
+            }
+            try {
+                raster.get();
+            } catch (ExecutionException e) {
+                throw new IllegalStateException("Raster thread failed", e.getCause());
             }
         }
 

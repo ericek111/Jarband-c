@@ -35,6 +35,11 @@ public final class ChannelizedFrameRing {
         return nextSequence - size;
     }
 
+    /** Sequence the next {@link #append} will assign. */
+    public long nextSequence() {
+        return nextSequence;
+    }
+
     public void replay(LogicalChannel channel, long firstSequence, long lastSequenceExclusive, ReplaySink sink) {
         long first = Math.max(firstSequence, oldestSequence());
         long last = Math.min(lastSequenceExclusive, nextSequence);
