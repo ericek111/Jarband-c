@@ -10,6 +10,7 @@ open module Jarband {
 	exports eu.lixko.jarband.dsp.acars;
 	exports eu.lixko.jarband.dsp.airband;
 	exports eu.lixko.jarband.dsp.channelizer;
+	exports eu.lixko.jarband.dsp.fir;
 	exports eu.lixko.jarband.dsp.vdl2;
 	exports eu.lixko.jarband.recording;
 	exports eu.lixko.jarband.web;

@@ -1,11 +1,14 @@
 package eu.lixko.jarband.dsp.acars;
 
+import eu.lixko.jarband.dsp.fir.FirDesign;
+
 /**
- * Kaiser-windowed low-pass design plus the decimating complex FIR the ACARS channel chain runs on.
+ * The downmix tables and the decimating complex FIR the ACARS channel chain runs on.
  *
- * <p>Deliberately a copy of the equivalent private helpers in the VDL2 demodulator rather than a
- * shared extraction: those constants are tuned against a measured decode-rate curve and are not to
- * be perturbed by a refactor done for a different mode.
+ * <p>The window design itself moved to {@link FirDesign} when the VOR analyser needed the same
+ * prototype; what stays here is this chain's own. The VDL2 demodulator keeps its equivalent
+ * helpers private on purpose: its constants are tuned against a measured decode-rate curve and are
+ * not to be perturbed by a refactor done for a different mode.
  */
 final class AcarsFir {
 
@@ -28,58 +31,12 @@ final class AcarsFir {
 
     /** Windowed-sinc low-pass, DC-normalised. {@code normalizedCutoff} is fc/fs in (0, 0.5). */
     static float[] designLowpass(double normalizedCutoff, int taps, double stopbandDb) {
-        float[] h = new float[taps];
-        int m = taps - 1;
-        double beta = kaiserBeta(stopbandDb);
-        double i0beta = besselI0(beta);
-        double sum = 0.0;
-        for (int i = 0; i < taps; i++) {
-            double x = i - m / 2.0;
-            double sinc = (Math.abs(x) < 1e-9) ? 2.0 * normalizedCutoff
-                    : Math.sin(2.0 * Math.PI * normalizedCutoff * x) / (Math.PI * x);
-            double r = 2.0 * i / m - 1.0;
-            double window = besselI0(beta * Math.sqrt(Math.max(0.0, 1.0 - r * r))) / i0beta;
-            h[i] = (float) (sinc * window);
-            sum += h[i];
-        }
-        if (Math.abs(sum) > 1e-12) {
-            for (int i = 0; i < taps; i++) {
-                h[i] /= (float) sum;
-            }
-        }
-        return h;
+        return FirDesign.lowpass(normalizedCutoff, taps, stopbandDb);
     }
 
-    /**
-     * Odd tap count meeting a transition width and stopband attenuation, by the Kaiser estimate.
-     * Odd keeps the group delay a whole number of samples, which matters only for tidiness here.
-     */
+    /** @see FirDesign#tapsFor */
     static int tapsFor(double transitionWidth, double stopbandDb) {
-        int taps = (int) Math.ceil((stopbandDb - 8.0) / (2.285 * 2.0 * Math.PI * transitionWidth));
-        return (taps & 1) == 1 ? taps : taps + 1;
-    }
-
-    private static double kaiserBeta(double stopbandDb) {
-        if (stopbandDb > 50.0) {
-            return 0.1102 * (stopbandDb - 8.7);
-        }
-        if (stopbandDb >= 21.0) {
-            return 0.5842 * Math.pow(stopbandDb - 21.0, 0.4) + 0.07886 * (stopbandDb - 21.0);
-        }
-        return 0.0;
-    }
-
-    private static double besselI0(double x) {
-        double sum = 1.0;
-        double term = 1.0;
-        for (int k = 1; k < 40; k++) {
-            term *= (x / (2.0 * k)) * (x / (2.0 * k));
-            sum += term;
-            if (term < 1e-14 * sum) {
-                break;
-            }
-        }
-        return sum;
+        return FirDesign.tapsFor(transitionWidth, stopbandDb);
     }
 
     /**
