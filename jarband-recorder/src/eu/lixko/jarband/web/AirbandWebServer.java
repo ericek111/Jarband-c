@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -21,6 +22,7 @@ import io.undertow.Undertow;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
+import io.undertow.util.Methods;
 import io.undertow.util.StatusCodes;
 import io.undertow.websockets.WebSocketConnectionCallback;
 import io.undertow.websockets.core.AbstractReceiveListener;
@@ -38,6 +40,7 @@ public final class AirbandWebServer implements AutoCloseable {
     private final Undertow undertow;
     private final LiveAudioHub hub;
     private final HistoricalRecordings history;
+    private final RecordingMarks marks;
     private final Path outputDir;
     private final int recentChannelLimit;
     private final int opusSampleRateHz;
@@ -59,10 +62,12 @@ public final class AirbandWebServer implements AutoCloseable {
         } catch (IOException e) {
             System.err.println("Airband web: failed to seed last activity from recording DBs: " + e.getMessage());
         }
+        this.marks = new RecordingMarks(outputDir.resolve("marks.jsonl"));
         this.recentChannelLimit = recentChannelLimit;
         HttpHandler routes = Handlers.path()
                 .addExactPath("/airband/ws", Handlers.websocket(new Callback()))
                 .addExactPath("/airband/api/recording-files", this::recordingFilesResource)
+                .addExactPath("/airband/api/marks", this::marksResource)
                 .addPrefixPath("/airband/recordings", this::recordingResource)
                 .addPrefixPath("/airband", this::staticResource)
                 .addExactPath("/", exchange -> redirect(exchange, "/airband/"));
@@ -124,6 +129,38 @@ public final class AirbandWebServer implements AutoCloseable {
         }
         json.append("]}");
         writeJson(exchange, json.toString());
+    }
+
+    private void marksResource(HttpServerExchange exchange) {
+        if (exchange.getRequestMethod().equals(Methods.GET)) {
+            writeJson(exchange, marks.listJson());
+        } else if (exchange.getRequestMethod().equals(Methods.POST)) {
+            exchange.getRequestReceiver().receiveFullString((ex, body) -> {
+                try {
+                    writeJson(ex, marks.add(body).toJson());
+                } catch (IllegalArgumentException e) {
+                    writeError(ex, StatusCodes.BAD_REQUEST, e.getMessage());
+                } catch (IOException e) {
+                    writeError(ex, StatusCodes.INTERNAL_SERVER_ERROR, "Failed to save the mark: " + e.getMessage());
+                }
+            }, StandardCharsets.UTF_8);
+        } else if (exchange.getRequestMethod().equals(Methods.DELETE)) {
+            Deque<String> ids = exchange.getQueryParameters().get("id");
+            try {
+                long id = Long.parseLong(ids == null ? "" : ids.getFirst());
+                if (marks.delete(id)) {
+                    writeJson(exchange, "{\"deleted\":" + id + "}");
+                } else {
+                    writeError(exchange, StatusCodes.NOT_FOUND, "No mark " + id);
+                }
+            } catch (NumberFormatException e) {
+                writeError(exchange, StatusCodes.BAD_REQUEST, "A mark id is needed");
+            } catch (IOException e) {
+                writeError(exchange, StatusCodes.INTERNAL_SERVER_ERROR, "Failed to delete the mark: " + e.getMessage());
+            }
+        } else {
+            exchange.setStatusCode(StatusCodes.METHOD_NOT_ALLOWED);
+        }
     }
 
     private void recordingResource(HttpServerExchange exchange) throws IOException {
@@ -239,6 +276,11 @@ public final class AirbandWebServer implements AutoCloseable {
     private static void writeJson(HttpServerExchange exchange, String json) {
         exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json; charset=utf-8");
         exchange.getResponseSender().send(json);
+    }
+
+    private static void writeError(HttpServerExchange exchange, int status, String message) {
+        exchange.setStatusCode(status);
+        writeJson(exchange, "{\"error\":\"" + LiveAudioHub.escape(message == null ? "" : message) + "\"}");
     }
 
     private static String contentType(String path) {

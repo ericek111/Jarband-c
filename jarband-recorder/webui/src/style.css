@@ -481,6 +481,78 @@ button.live {
   color: #7cf0a8;
 }
 
+.mark-form {
+  display: flex;
+  gap: 8px;
+  flex: 1 1 280px;
+}
+
+.mark-form input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.mark-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) auto minmax(0, 2fr) auto;
+  gap: 12px;
+  align-items: center;
+  border: 1px solid #27313d;
+  border-radius: 8px;
+  padding: 11px 13px;
+  background: #131820;
+}
+
+.mark-row:hover {
+  border-color: #66819d;
+  background: #18202a;
+}
+
+.mark-channels {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mark-channel {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  align-items: baseline;
+}
+
+.mark-channel strong {
+  color: #e8edf2;
+  font-size: 15px;
+}
+
+.mark-time {
+  color: #aab6c2;
+  white-space: nowrap;
+}
+
+.mark-note {
+  color: #e8edf2;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 680px) {
+  .mark-row {
+    grid-template-columns: 1fr auto;
+  }
+
+  .mark-time,
+  .mark-note {
+    grid-column: 1;
+  }
+
+  .mark-row .utterance-actions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
 .pager {
   display: flex;
   align-items: center;

@@ -58,3 +58,12 @@ export type PlaybackMode = {
   originAudioTime: number;
   speed: number;
 };
+
+/** A moment in the recordings a listener marked, shared by all channels in one file on the server. */
+export type RecordingMark = {
+  id: number;
+  millis: number;
+  channels: string[];
+  note: string;
+  createdMillis: number;
+};

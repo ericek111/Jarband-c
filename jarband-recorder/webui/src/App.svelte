@@ -15,9 +15,12 @@
     rememberHistoryRecordingFile,
     type HistoryPacketWindowRequest
   } from './lib/historyHttp';
+  import { addMark, deleteMark, fetchMarks } from './lib/marks';
   import { RowPlaybackHighlighter, utteranceKey } from './lib/rowPlayback';
   import { opusPacketsToWav } from './lib/wav';
-  import type { Channel, OpusPacket, PlaybackMode, RecordingBytes, ServerMessage, Utterance } from './lib/types';
+  import type {
+    Channel, OpusPacket, PlaybackMode, RecordingBytes, RecordingMark, ServerMessage, Utterance
+  } from './lib/types';
   import { connectSocket, send } from './lib/ws';
 
   const historyPageSize = 20;
@@ -28,6 +31,8 @@
   const playbackFetchWindowMillis = 30_000;
   const halfHourMillis = 30 * 60 * 1000;
   const playbackVolumeStorageKey = 'jarband.playbackVolume';
+  /** Playing a mark starts this much earlier, so the transmission that prompted it is heard too. */
+  const markLeadMillis = 10_000;
 
   type ScheduledHistoryFrame = {
     channel: string;
@@ -103,6 +108,11 @@
   let rangeCacheBytes = 0;
   let lastRangeCacheStatsAt = 0;
   let channelsOpen = false;
+  let marks: RecordingMark[] = [];
+  let marksLoaded = false;
+  let marksOpen = false;
+  let markNote = '';
+  let savingMark = false;
 
   const audio = new AudioEngine();
   const rowHighlighter = new RowPlaybackHighlighter(rows => playingRows = rows);
@@ -126,6 +136,10 @@
     .filter(channel => channel.active || now - channel.lastActivityMillis <= recentWindowMillis)
     .sort((a, b) => a.frequencyHz - b.frequencyHz);
   $: timelineSpanMillis = Math.max(minTimelineWindowMillis, timelineToMillis - timelineFromMillis);
+  $: channelsByName = new Map(channelList.map(channel => [channel.name, channel]));
+  // A mark goes on the channels in the history filter, or on the live ones when nothing is filtered.
+  $: markChannels = [...(selected.size > 0 ? selected : live)].sort();
+  $: if (marksOpen) void loadMarks();
   $: activeTimelineChannels = channelList
     .filter(channel => selected.has(channel.name) && channel.active && channel.lastActivityMillis > 0)
     .map(channel => ({ name: channel.name, startMillis: channel.lastActivityMillis }));
@@ -402,6 +416,61 @@
     syncSocketSubscriptions();
     const halfWindow = defaultTimelineWindowMillis / 2;
     setHistoryWindow(utterance.startMillis - halfWindow, utterance.startMillis + halfWindow);
+  }
+
+  async function loadMarks() {
+    try {
+      marks = sortedMarks(await fetchMarks());
+      marksLoaded = true;
+    } catch (error) {
+      status = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async function saveMark(event: SubmitEvent) {
+    event.preventDefault();
+    const channels = markChannels;
+    if (!channels.length || savingMark) return;
+    const millis = selected.size > 0 ? currentTimelinePlayhead() : Date.now();
+    savingMark = true;
+    try {
+      const mark = await addMark(millis, channels, markNote);
+      marks = sortedMarks([mark, ...marks.filter(item => item.id !== mark.id)]);
+      markNote = '';
+      status = `Marked ${utcTime(mark.millis)} on ${channels.join(', ')}`;
+    } catch (error) {
+      status = error instanceof Error ? error.message : String(error);
+    } finally {
+      savingMark = false;
+    }
+  }
+
+  async function removeMark(mark: RecordingMark) {
+    if (!confirm(`Delete the mark at ${utcDate(mark.millis)} ${utcTime(mark.millis)}?`)) return;
+    try {
+      await deleteMark(mark.id);
+      marks = marks.filter(item => item.id !== mark.id);
+    } catch (error) {
+      status = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  function playFromMark(mark: RecordingMark) {
+    clearHistoryPlaybackState(true);
+    selected = new Set(mark.channels);
+    syncSocketSubscriptions();
+    const halfWindow = defaultTimelineWindowMillis / 2;
+    setHistoryWindow(mark.millis - halfWindow, mark.millis + halfWindow);
+    seekHistoryTo(Math.max(0, mark.millis - markLeadMillis));
+  }
+
+  function sortedMarks(items: RecordingMark[]) {
+    return items.slice().sort((a, b) => b.millis - a.millis || b.id - a.id);
+  }
+
+  function markStationText(name: string) {
+    const channel = channelsByName.get(name);
+    return channel ? stationText(channel) : '';
   }
 
   function syncSocketSubscriptions() {
@@ -1317,6 +1386,16 @@
         <input value={historyHourSlot} type="range" min="0" max="47" step="1"
           aria-label="Timeline center time in Zulu" oninput={changeHistoryHour} />
       </label>
+      <form class="mark-form" onsubmit={saveMark}>
+        <input bind:value={markNote} type="text" maxlength="2000" placeholder="Note (optional)"
+          aria-label="Note for the mark" />
+        <button type="submit" disabled={markChannels.length === 0 || savingMark}
+          title={markChannels.length
+            ? `Mark the current moment on ${markChannels.join(', ')}`
+            : 'Select or listen to a channel to mark it'}>
+          Mark
+        </button>
+      </form>
     </div>
 
     <HistoryTimeline utterances={recentHistory} fromMillis={timelineFromMillis} toMillis={timelineToMillis}
@@ -1331,6 +1410,42 @@
       onSpeedChange={changePlaybackSpeed}
       onSkipSilenceChange={changeSkipSilence}
       onShowListChange={changeShowHistoryList} />
+
+    <details bind:open={marksOpen}>
+      <summary>Marks{marksLoaded ? ` (${marks.length})` : ''}</summary>
+      {#if marksOpen}
+        {#if marksLoaded && marks.length === 0}
+          <span class="filter-empty">No marks yet</span>
+        {/if}
+        <div class="history-list">
+          {#each marks as mark (mark.id)}
+            <div class="mark-row">
+              <div class="mark-channels">
+                {#each mark.channels as name}
+                  <span class="mark-channel">
+                    <strong>{name}</strong>
+                    {#if markStationText(name)}<span class="station-label">{markStationText(name)}</span>{/if}
+                  </span>
+                {/each}
+              </div>
+              <span class="mark-time">{utcDate(mark.millis)} {utcTime(mark.millis)}</span>
+              <span class="mark-note">{mark.note}</span>
+              <div class="utterance-actions">
+                <button type="button" class="icon-button" aria-label="Play from this mark"
+                  title={`Play from ${markLeadMillis / 1000} s before the mark`}
+                  onclick={() => playFromMark(mark)}>
+                  <span class="icon-symbol">▶</span>
+                </button>
+                <button type="button" class="icon-button" aria-label="Delete this mark"
+                  onclick={() => removeMark(mark)}>
+                  <span class="icon-symbol">×</span>
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </details>
 
     {#if showHistoryList}
       <div class="history-list">
