@@ -494,7 +494,7 @@ button.live {
 
 .mark-row {
   display: grid;
-  grid-template-columns: auto minmax(150px, 1fr) auto minmax(0, 2fr) auto;
+  grid-template-columns: minmax(150px, 1fr) auto minmax(0, 2fr) auto;
   gap: 12px;
   align-items: center;
   border: 1px solid #27313d;
@@ -537,7 +537,6 @@ button.live {
   overflow-wrap: anywhere;
 }
 
-input[type="checkbox"].mark-pick,
 .export-channels input[type="checkbox"] {
   min-height: 0;
   width: 18px;
@@ -551,7 +550,7 @@ input[type="checkbox"].mark-pick,
   flex-wrap: wrap;
   gap: 8px 14px;
   align-items: center;
-  margin-bottom: 10px;
+  margin: 10px 0;
 }
 
 .export-range {
@@ -585,21 +584,16 @@ input[type="checkbox"].mark-pick,
 
 @media (max-width: 680px) {
   .mark-row {
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: 1fr auto;
   }
 
   .mark-time,
   .mark-note {
-    grid-column: 2;
-  }
-
-  .mark-row .mark-pick {
     grid-column: 1;
-    grid-row: 1;
   }
 
   .mark-row .utterance-actions {
-    grid-column: 3;
+    grid-column: 2;
     grid-row: 1;
   }
 }

@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { channelAccentColor } from '../lib/channelColors';
   import { utteranceKey } from '../lib/rowPlayback';
-  import type { Utterance } from '../lib/types';
+  import type { TimelineMark, TimeRange, Utterance } from '../lib/types';
 
   const minTimelineWindowMillis = 60 * 1000;
   const maxTimelineWindowMillis = 31 * 24 * 60 * 60 * 1000;
@@ -11,8 +11,12 @@
   const minTimelineSnrDb = 35;
   const maxTimelineSnrDb = 50;
   const playheadHitPixels = 10;
+  const selectionEdgeHitPixels = 6;
+  const markHitPixels = 5;
+  /** A drag shorter than this is a click, not a selection. */
+  const minSelectionPixels = 4;
 
-  type TimelineDragMode = 'seek' | 'pan';
+  type TimelineDragMode = 'seek' | 'pan' | 'select';
   type ActiveTimelineChannel = {
     name: string;
     startMillis: number;
@@ -34,6 +38,8 @@
     activeChannels,
     nowMillis,
     realtime,
+    marks,
+    selection,
     onNavigate,
     onWindowChange,
     onPreviewPlayhead,
@@ -43,7 +49,8 @@
     onStop,
     onSpeedChange,
     onSkipSilenceChange,
-    onShowListChange
+    onShowListChange,
+    onSelectionChange
   }: {
     utterances: Utterance[];
     fromMillis: number;
@@ -60,6 +67,8 @@
     activeChannels: ActiveTimelineChannel[];
     nowMillis: number;
     realtime: boolean;
+    marks: TimelineMark[];
+    selection: TimeRange | null;
     onNavigate: () => void;
     onWindowChange: (fromMillis: number, toMillis: number, loadDelayMillis?: number) => void;
     onPreviewPlayhead: (millis: number) => void;
@@ -70,6 +79,7 @@
     onSpeedChange: (speed: number) => void;
     onSkipSilenceChange: (skipSilence: boolean) => void;
     onShowListChange: (showList: boolean) => void;
+    onSelectionChange: (range: TimeRange | null) => void;
   } = $props();
 
   let canvas = $state<HTMLCanvasElement | null>(null);
@@ -78,6 +88,13 @@
   let dragStartFromMillis = $state(0);
   let dragStartToMillis = $state(0);
   let dragMoved = $state(false);
+  /** The end of the selection that stays put while the other follows the pointer. */
+  let dragAnchorMillis = 0;
+  /** A drag that began a new selection seeks instead when it turns out to be a click. */
+  let dragStartedSelection = false;
+  let selectTool = $state(false);
+  let hoverCursor = $state('');
+  let hoverTitle = $state('');
   let viewFromMillis = $state(0);
   let viewToMillis = $state(0);
   let drawFrame = 0;
@@ -98,12 +115,12 @@
 
   $effect(() => {
     scheduleDraw(canvas, ticks, blocks, playheadMillis, effectiveFromMillis, effectiveToMillis,
-      effectiveRealtime, nowMillis, outlineBlocks);
+      effectiveRealtime, nowMillis, outlineBlocks, marks, selection);
   });
 
   onMount(() => {
     const redraw = () => scheduleDraw(canvas, ticks, blocks, playheadMillis,
-      effectiveFromMillis, effectiveToMillis, effectiveRealtime, nowMillis, outlineBlocks);
+      effectiveFromMillis, effectiveToMillis, effectiveRealtime, nowMillis, outlineBlocks, marks, selection);
     window.addEventListener('resize', redraw);
     return () => window.removeEventListener('resize', redraw);
   });
@@ -144,28 +161,45 @@
     const rect = element.getBoundingClientRect();
     const cursorX = event.clientX - rect.left;
     const playheadX = playheadPercent === null ? Number.NaN : (playheadPercent / 100) * rect.width;
+    const edge = selectionEdgeAt(cursorX, rect.width);
     element.setPointerCapture(event.pointerId);
-    dragMode = Math.abs(cursorX - playheadX) <= playheadHitPixels ? 'seek' : 'pan';
     dragStartX = event.clientX;
     dragStartFromMillis = effectiveFromMillis;
     dragStartToMillis = effectiveToMillis;
     dragMoved = false;
+    dragStartedSelection = false;
     viewFromMillis = effectiveFromMillis;
     viewToMillis = effectiveToMillis;
-    if (dragMode === 'pan') {
-      onNavigate();
-    }
-    if (dragMode === 'seek') {
+    if (Math.abs(cursorX - playheadX) <= playheadHitPixels) {
+      dragMode = 'seek';
       onPreviewPlayhead(millisFromTimelineEvent(event, element));
+    } else if (edge && selection) {
+      dragMode = 'select';
+      dragAnchorMillis = edge === 'from' ? selection.toMillis : selection.fromMillis;
+    } else if (selectTool || event.shiftKey) {
+      dragMode = 'select';
+      dragAnchorMillis = millisFromTimelineEvent(event, element);
+      dragStartedSelection = true;
+    } else {
+      dragMode = 'pan';
+      onNavigate();
     }
   }
 
   function moveTimelineDrag(event: PointerEvent) {
-    if (!dragMode) return;
     const element = event.currentTarget as HTMLCanvasElement;
-    dragMoved ||= Math.abs(event.clientX - dragStartX) > 3;
+    if (!dragMode) {
+      updateHover(event, element);
+      return;
+    }
+    const threshold = dragMode === 'select' ? minSelectionPixels : 3;
+    dragMoved ||= Math.abs(event.clientX - dragStartX) > threshold;
     if (dragMode === 'seek') {
       onPreviewPlayhead(millisFromTimelineEvent(event, element));
+      return;
+    }
+    if (dragMode === 'select') {
+      if (dragMoved) onSelectionChange(orderedRange(dragAnchorMillis, millisFromTimelineEvent(event, element)));
       return;
     }
     const rect = element.getBoundingClientRect();
@@ -183,13 +217,20 @@
     }
     const mode = dragMode;
     dragMode = null;
-    if (mode === 'seek') {
+    if (mode === 'select') {
+      if (dragMoved) {
+        onSelectionChange(orderedRange(dragAnchorMillis, millisFromTimelineEvent(event, element)));
+      } else if (dragStartedSelection) {
+        onSeek(millisFromTimelineEvent(event, element));
+      }
+    } else if (mode === 'seek') {
       onSeek(millisFromTimelineEvent(event, element));
     } else if (!dragMoved) {
       onSeek(millisFromTimelineEvent(event, element));
     } else {
       onWindowChange(viewFromMillis, viewToMillis, 350);
     }
+    updateHover(event, element);
   }
 
   function cancelTimelineDrag(event: PointerEvent) {
@@ -198,6 +239,47 @@
       element.releasePointerCapture(event.pointerId);
     }
     dragMode = null;
+  }
+
+  function timelineKey(event: KeyboardEvent) {
+    if (event.key === 'Escape' && selection) {
+      event.preventDefault();
+      onSelectionChange(null);
+    }
+  }
+
+  /** The pointer over a selection edge can drag it; over a mark, it shows the mark's note. */
+  function updateHover(event: PointerEvent, element: HTMLElement) {
+    const rect = element.getBoundingClientRect();
+    const cursorX = event.clientX - rect.left;
+    const mark = marks.find(item => {
+      const x = xOfMillis(item.millis, rect.width);
+      return x !== null && Math.abs(x - cursorX) <= markHitPixels;
+    });
+    hoverTitle = mark?.label ?? '';
+    hoverCursor = selectionEdgeAt(cursorX, rect.width) ? 'ew-resize'
+      : selectTool || event.shiftKey ? 'text'
+      : '';
+  }
+
+  function selectionEdgeAt(cursorX: number, width: number): 'from' | 'to' | null {
+    if (!selection) return null;
+    const fromX = xOfMillis(selection.fromMillis, width);
+    const toX = xOfMillis(selection.toMillis, width);
+    // A narrow selection is widened from the side nearest the pointer.
+    const fromDistance = fromX === null ? Infinity : Math.abs(cursorX - fromX);
+    const toDistance = toX === null ? Infinity : Math.abs(cursorX - toX);
+    if (Math.min(fromDistance, toDistance) > selectionEdgeHitPixels) return null;
+    return fromDistance < toDistance ? 'from' : 'to';
+  }
+
+  function xOfMillis(millis: number, width: number) {
+    const percent = timelinePositionPercent(millis, effectiveFromMillis, effectiveToMillis);
+    return percent === null ? null : (percent / 100) * width;
+  }
+
+  function orderedRange(a: number, b: number): TimeRange {
+    return { fromMillis: Math.min(a, b), toMillis: Math.max(a, b) };
   }
 
   function setLocalTimelineWindow(nextFrom: number, nextTo: number) {
@@ -369,7 +451,8 @@
 
   function scheduleDraw(_canvas: HTMLCanvasElement | null, _ticks: typeof ticks, _blocks: typeof blocks,
                         _playheadMillis: number, _fromMillis: number, _toMillis: number,
-                        _realtime: boolean, _nowMillis: number, _outlineBlocks: boolean) {
+                        _realtime: boolean, _nowMillis: number, _outlineBlocks: boolean,
+                        _marks: TimelineMark[], _selection: TimeRange | null) {
     if (!canvas) return;
     if (drawFrame) cancelAnimationFrame(drawFrame);
     drawFrame = requestAnimationFrame(() => {
@@ -449,6 +532,44 @@
         context.fill();
       }
       context.stroke();
+    }
+
+    if (selection) {
+      const fromX = (clamp(selection.fromMillis, effectiveFromMillis, effectiveToMillis) - effectiveFromMillis)
+        / spanMillis * width;
+      const toX = (clamp(selection.toMillis, effectiveFromMillis, effectiveToMillis) - effectiveFromMillis)
+        / spanMillis * width;
+      context.fillStyle = 'rgb(120 170 255 / 0.2)';
+      context.fillRect(fromX, 0, Math.max(0, toX - fromX), height);
+      context.strokeStyle = '#8fb6ff';
+      context.lineWidth = 1.5;
+      for (const [millis, x] of [[selection.fromMillis, fromX], [selection.toMillis, toX]]) {
+        if (millis < effectiveFromMillis || millis > effectiveToMillis) continue;
+        context.beginPath();
+        context.moveTo(x, 0);
+        context.lineTo(x, height);
+        context.stroke();
+      }
+    }
+
+    context.strokeStyle = '#f5c451';
+    context.fillStyle = '#f5c451';
+    context.lineWidth = 1.5;
+    for (const mark of marks) {
+      const x = xOfMillis(mark.millis, width);
+      if (x === null) continue;
+      context.setLineDash([4, 3]);
+      context.beginPath();
+      context.moveTo(x, 0);
+      context.lineTo(x, height);
+      context.stroke();
+      context.setLineDash([]);
+      context.beginPath();
+      context.moveTo(x - 5, height);
+      context.lineTo(x + 5, height);
+      context.lineTo(x, height - 8);
+      context.closePath();
+      context.fill();
     }
 
     if (playheadPercent !== null) {
@@ -532,6 +653,14 @@
         <span class="icon-symbol">■</span>
       </button>
     </div>
+    <div class="control-group select-tool">
+      <button type="button" class="icon-button" class:tool-on={selectTool} disabled={!selected}
+        aria-pressed={selectTool} aria-label="Select a range"
+        title="Select a range: drag across the timeline (or hold Shift and drag). Drag an edge to adjust it, Esc clears it."
+        onclick={() => selectTool = !selectTool}>
+        <span class="icon-symbol">⇹</span>
+      </button>
+    </div>
     <div class="control-group zoom-buttons">
       <button type="button" class="icon-button" disabled={!selected}
         aria-label="Zoom out" title="Zoom the timeline out"
@@ -566,6 +695,9 @@
     aria-valuemin={effectiveFromMillis} aria-valuemax={effectiveToMillis}
     aria-valuenow={clamp(playheadMillis || effectiveFromMillis, effectiveFromMillis, effectiveToMillis)}
     tabindex="0"
+    title={hoverTitle || undefined}
+    style:cursor={hoverCursor || undefined}
+    onkeydown={timelineKey}
     onwheel={zoomTimeline}
     onpointerdown={beginTimelineDrag}
     onpointermove={moveTimelineDrag}
@@ -676,6 +808,12 @@
     cursor: grab;
     touch-action: none;
     user-select: none;
+  }
+
+  .tool-on {
+    border-color: #8fb6ff;
+    background: rgb(120 170 255 / 0.2);
+    color: #d6e4ff;
   }
 
   .history-timeline:active {

@@ -20,7 +20,8 @@
   import { RowPlaybackHighlighter, utteranceKey } from './lib/rowPlayback';
   import { opusPacketsToWav } from './lib/wav';
   import type {
-    Channel, OpusPacket, PlaybackMode, RecordingBytes, RecordingMark, ServerMessage, Utterance
+    Channel, OpusPacket, PlaybackMode, RecordingBytes, RecordingMark, ServerMessage, TimelineMark, TimeRange,
+    Utterance
   } from './lib/types';
   import { connectSocket, send } from './lib/ws';
 
@@ -32,8 +33,6 @@
   const playbackFetchWindowMillis = 30_000;
   const halfHourMillis = 30 * 60 * 1000;
   const playbackVolumeStorageKey = 'jarband.playbackVolume';
-  /** Playing a mark starts this much earlier, so the transmission that prompted it is heard too. */
-  const markLeadMillis = 10_000;
 
   type ScheduledHistoryFrame = {
     channel: string;
@@ -114,9 +113,10 @@
   let marksOpen = false;
   let markNote = '';
   let savingMark = false;
-  /** The marks ticked as the two ends of a download, in the order they were ticked. */
-  let exportMarkIds: number[] = [];
-  let exportChannels = new Set<string>();
+  /** The range selected on the timeline, to download. */
+  let selection: TimeRange | null = null;
+  /** Channels in the history filter left out of the download. */
+  let exportExcluded = new Set<string>();
   let exportLayout: ExportLayout = 'mix';
   let exportAbort: AbortController | null = null;
   let exportProgress = '';
@@ -147,16 +147,20 @@
   // A mark goes on the channels in the history filter, or on the live ones when nothing is filtered.
   $: markChannels = [...(selected.size > 0 ? selected : live)].sort();
   $: if (marksOpen) void loadMarks();
-  $: exportMarks = exportMarkIds
-    .map(id => marks.find(mark => mark.id === id))
-    .filter((mark): mark is RecordingMark => mark !== undefined)
-    .sort((a, b) => a.millis - b.millis);
-  $: exportChoices = [...new Set(exportMarks.flatMap(mark => mark.channels))].sort();
+  $: exportChoices = [...selected].sort();
+  $: exportChannels = exportChoices.filter(name => !exportExcluded.has(name));
+  $: timelineMarks = marks
+    .filter(mark => mark.channels.some(name => selected.has(name)))
+    .map((mark): TimelineMark => ({
+      millis: mark.millis,
+      label: `${utcTime(mark.millis)} ${mark.channels.join(', ')}${mark.note ? `: ${mark.note}` : ''}`
+    }));
   $: activeTimelineChannels = channelList
     .filter(channel => selected.has(channel.name) && channel.active && channel.lastActivityMillis > 0)
     .map(channel => ({ name: channel.name, startMillis: channel.lastActivityMillis }));
 
   onMount(() => {
+    void loadMarks();
     playbackVolume = storedPlaybackVolume(playbackVolume);
     audio.setVolume(playbackVolume);
     audio.setAgcEnabled(agcEnabled);
@@ -462,7 +466,6 @@
     try {
       await deleteMark(mark.id);
       marks = marks.filter(item => item.id !== mark.id);
-      if (exportMarkIds.includes(mark.id)) toggleExportMark(mark.id);
     } catch (error) {
       status = error instanceof Error ? error.message : String(error);
     }
@@ -472,37 +475,41 @@
     clearHistoryPlaybackState(true);
     selected = new Set(mark.channels);
     syncSocketSubscriptions();
-    const halfWindow = defaultTimelineWindowMillis / 2;
-    setHistoryWindow(mark.millis - halfWindow, mark.millis + halfWindow);
-    seekHistoryTo(Math.max(0, mark.millis - markLeadMillis));
+    // Stop short of now, or the window follows real time and takes the playhead off the mark.
+    const toMillis = Math.min(mark.millis + defaultTimelineWindowMillis / 2, Date.now() - 2000);
+    setHistoryWindow(toMillis - defaultTimelineWindowMillis, toMillis);
+    seekHistoryTo(mark.millis);
   }
 
-  /** Ticking a third mark lets go of the first one ticked. */
-  function toggleExportMark(id: number) {
-    exportMarkIds = exportMarkIds.includes(id)
-      ? exportMarkIds.filter(item => item !== id)
-      : [...exportMarkIds, id].slice(-2);
-    exportChannels = new Set(exportMarkIds
-      .flatMap(item => marks.find(mark => mark.id === item)?.channels ?? []));
+  function changeSelection(range: TimeRange | null) {
+    selection = range;
     exportProgress = '';
   }
 
+  /** Moves one end of the selection to the playhead, as Audacity's [ and ] do. */
+  function setSelectionEdge(edge: 'from' | 'to') {
+    const millis = currentTimelinePlayhead();
+    const from = edge === 'from' ? millis : selection?.fromMillis ?? millis;
+    const to = edge === 'to' ? millis : selection?.toMillis ?? millis;
+    changeSelection({ fromMillis: Math.min(from, to), toMillis: Math.max(from, to) });
+  }
+
   function toggleExportChannel(name: string) {
-    const next = new Set(exportChannels);
+    const next = new Set(exportExcluded);
     if (!next.delete(name)) next.add(name);
-    exportChannels = next;
+    exportExcluded = next;
   }
 
   async function downloadExport() {
-    if (exportMarks.length !== 2 || exportAbort) return;
+    if (!selection || exportAbort) return;
     const controller = new AbortController();
-    const channels = [...exportChannels];
+    const channels = exportChannels;
     exportAbort = controller;
     try {
       const { blob, fileName } = await exportRecording({
         channels,
-        fromMillis: exportMarks[0].millis,
-        toMillis: exportMarks[1].millis,
+        fromMillis: selection.fromMillis,
+        toMillis: selection.toMillis,
         layout: exportLayout,
         labels: new Map(channels.map(name => [name, markStationText(name)]))
       }, text => exportProgress = text, controller.signal);
@@ -518,6 +525,7 @@
   }
 
   function durationText(millis: number) {
+    if (millis < 60_000) return `${(millis / 1000).toFixed(1)} s`;
     const seconds = Math.round(millis / 1000);
     const h = Math.floor(seconds / 3600);
     const m = Math.floor(seconds / 60) % 60;
@@ -1475,62 +1483,67 @@
       onSkip={skipTimeline} onStop={jumpToRealtime}
       onSpeedChange={changePlaybackSpeed}
       onSkipSilenceChange={changeSkipSilence}
-      onShowListChange={changeShowHistoryList} />
+      onShowListChange={changeShowHistoryList}
+      marks={timelineMarks} {selection} onSelectionChange={changeSelection} />
+
+    {#if selected.size > 0}
+      <div class="export-panel">
+        {#if selection}
+          <span class="export-range">
+            {utcDate(selection.fromMillis)} {utcTime(selection.fromMillis)} to
+            {#if utcDate(selection.toMillis) !== utcDate(selection.fromMillis)}{utcDate(selection.toMillis)}{/if}
+            {utcTime(selection.toMillis)}
+            ({durationText(selection.toMillis - selection.fromMillis)})
+          </span>
+        {:else}
+          <span class="filter-empty">No range selected. Use ⇹ or Shift+drag on the timeline.</span>
+        {/if}
+        <button type="button" disabled={exportAbort !== null} onclick={() => setSelectionEdge('from')}
+          title="Start the range at the playhead">Start at playhead</button>
+        <button type="button" disabled={exportAbort !== null} onclick={() => setSelectionEdge('to')}
+          title="End the range at the playhead">End at playhead</button>
+        {#if selection}
+          {#if exportChoices.length > 1}
+            <div class="export-channels">
+              {#each exportChoices as name}
+                <label>
+                  <input type="checkbox" checked={!exportExcluded.has(name)} disabled={exportAbort !== null}
+                    onchange={() => toggleExportChannel(name)} />
+                  {name}
+                </label>
+              {/each}
+            </div>
+          {/if}
+          {#if exportChannels.length > 1}
+            <select bind:value={exportLayout} disabled={exportAbort !== null}
+              aria-label="How to download several channels">
+              <option value="mix">Mix into one mono track</option>
+              <option value="separate">One file per channel (zip)</option>
+            </select>
+          {/if}
+          {#if exportAbort}
+            <button type="button" onclick={() => exportAbort?.abort()}>Cancel</button>
+          {:else}
+            <button type="button" onclick={downloadExport}
+              disabled={exportChannels.length === 0 || selection.toMillis <= selection.fromMillis}>
+              Download
+            </button>
+            <button type="button" onclick={() => changeSelection(null)}>Clear</button>
+          {/if}
+        {/if}
+        <span class="export-progress">{exportProgress}</span>
+      </div>
+    {/if}
 
     <details bind:open={marksOpen}>
       <summary>Marks{marksLoaded ? ` (${marks.length})` : ''}</summary>
       {#if marksOpen}
         {#if marksLoaded && marks.length === 0}
           <span class="filter-empty">No marks yet</span>
-        {:else if exportMarks.length === 0}
-          <span class="filter-empty">Tick two marks to download the recording between them.</span>
-        {:else}
-          <div class="export-panel">
-            {#if exportMarks.length === 1}
-              <span class="export-range">From {utcDate(exportMarks[0].millis)} {utcTime(exportMarks[0].millis)}.
-                Tick the other end.</span>
-            {:else}
-              <span class="export-range">
-                {utcDate(exportMarks[0].millis)} {utcTime(exportMarks[0].millis)} to
-                {#if utcDate(exportMarks[1].millis) !== utcDate(exportMarks[0].millis)}{utcDate(exportMarks[1].millis)}{/if}
-                {utcTime(exportMarks[1].millis)}
-                ({durationText(exportMarks[1].millis - exportMarks[0].millis)})
-              </span>
-              <div class="export-channels">
-                {#each exportChoices as name}
-                  <label>
-                    <input type="checkbox" checked={exportChannels.has(name)} disabled={exportAbort !== null}
-                      onchange={() => toggleExportChannel(name)} />
-                    {name}
-                  </label>
-                {/each}
-              </div>
-              {#if exportChannels.size > 1}
-                <select bind:value={exportLayout} disabled={exportAbort !== null}
-                  aria-label="How to download several channels">
-                  <option value="mix">Mix into one mono track</option>
-                  <option value="separate">One file per channel (zip)</option>
-                </select>
-              {/if}
-              {#if exportAbort}
-                <button type="button" onclick={() => exportAbort?.abort()}>Cancel</button>
-              {:else}
-                <button type="button" onclick={downloadExport}
-                  disabled={exportChannels.size === 0 || exportMarks[1].millis <= exportMarks[0].millis}>
-                  Download
-                </button>
-              {/if}
-            {/if}
-            <span class="export-progress">{exportProgress}</span>
-          </div>
         {/if}
         <div class="history-list">
           {#each marks as mark (mark.id)}
             <div class="mark-row">
-              <input type="checkbox" class="mark-pick" checked={exportMarkIds.includes(mark.id)}
-                aria-label="Use this mark as one end of a download"
-                title="Use this mark as one end of a download"
-                onchange={() => toggleExportMark(mark.id)} />
               <div class="mark-channels">
                 {#each mark.channels as name}
                   <span class="mark-channel">
@@ -1543,7 +1556,7 @@
               <span class="mark-note">{mark.note}</span>
               <div class="utterance-actions">
                 <button type="button" class="icon-button" aria-label="Play from this mark"
-                  title={`Play from ${markLeadMillis / 1000} s before the mark`}
+                  title="Play from the mark"
                   onclick={() => playFromMark(mark)}>
                   <span class="icon-symbol">▶</span>
                 </button>

@@ -67,3 +67,15 @@ export type RecordingMark = {
   note: string;
   createdMillis: number;
 };
+
+/** A span of time, `fromMillis` never after `toMillis`. */
+export type TimeRange = {
+  fromMillis: number;
+  toMillis: number;
+};
+
+/** A mark as the timeline draws it; `label` shows when the pointer is over it. */
+export type TimelineMark = {
+  millis: number;
+  label: string;
+};
