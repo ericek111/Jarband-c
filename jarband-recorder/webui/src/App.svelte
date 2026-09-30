@@ -16,6 +16,7 @@
     type HistoryPacketWindowRequest
   } from './lib/historyHttp';
   import { addMark, deleteMark, fetchMarks } from './lib/marks';
+  import { exportRecording, type ExportLayout } from './lib/recordingExport';
   import { RowPlaybackHighlighter, utteranceKey } from './lib/rowPlayback';
   import { opusPacketsToWav } from './lib/wav';
   import type {
@@ -113,6 +114,12 @@
   let marksOpen = false;
   let markNote = '';
   let savingMark = false;
+  /** The marks ticked as the two ends of a download, in the order they were ticked. */
+  let exportMarkIds: number[] = [];
+  let exportChannels = new Set<string>();
+  let exportLayout: ExportLayout = 'mix';
+  let exportAbort: AbortController | null = null;
+  let exportProgress = '';
 
   const audio = new AudioEngine();
   const rowHighlighter = new RowPlaybackHighlighter(rows => playingRows = rows);
@@ -140,6 +147,11 @@
   // A mark goes on the channels in the history filter, or on the live ones when nothing is filtered.
   $: markChannels = [...(selected.size > 0 ? selected : live)].sort();
   $: if (marksOpen) void loadMarks();
+  $: exportMarks = exportMarkIds
+    .map(id => marks.find(mark => mark.id === id))
+    .filter((mark): mark is RecordingMark => mark !== undefined)
+    .sort((a, b) => a.millis - b.millis);
+  $: exportChoices = [...new Set(exportMarks.flatMap(mark => mark.channels))].sort();
   $: activeTimelineChannels = channelList
     .filter(channel => selected.has(channel.name) && channel.active && channel.lastActivityMillis > 0)
     .map(channel => ({ name: channel.name, startMillis: channel.lastActivityMillis }));
@@ -450,6 +462,7 @@
     try {
       await deleteMark(mark.id);
       marks = marks.filter(item => item.id !== mark.id);
+      if (exportMarkIds.includes(mark.id)) toggleExportMark(mark.id);
     } catch (error) {
       status = error instanceof Error ? error.message : String(error);
     }
@@ -462,6 +475,54 @@
     const halfWindow = defaultTimelineWindowMillis / 2;
     setHistoryWindow(mark.millis - halfWindow, mark.millis + halfWindow);
     seekHistoryTo(Math.max(0, mark.millis - markLeadMillis));
+  }
+
+  /** Ticking a third mark lets go of the first one ticked. */
+  function toggleExportMark(id: number) {
+    exportMarkIds = exportMarkIds.includes(id)
+      ? exportMarkIds.filter(item => item !== id)
+      : [...exportMarkIds, id].slice(-2);
+    exportChannels = new Set(exportMarkIds
+      .flatMap(item => marks.find(mark => mark.id === item)?.channels ?? []));
+    exportProgress = '';
+  }
+
+  function toggleExportChannel(name: string) {
+    const next = new Set(exportChannels);
+    if (!next.delete(name)) next.add(name);
+    exportChannels = next;
+  }
+
+  async function downloadExport() {
+    if (exportMarks.length !== 2 || exportAbort) return;
+    const controller = new AbortController();
+    const channels = [...exportChannels];
+    exportAbort = controller;
+    try {
+      const { blob, fileName } = await exportRecording({
+        channels,
+        fromMillis: exportMarks[0].millis,
+        toMillis: exportMarks[1].millis,
+        layout: exportLayout,
+        labels: new Map(channels.map(name => [name, markStationText(name)]))
+      }, text => exportProgress = text, controller.signal);
+      saveBlob(blob, fileName);
+      exportProgress = `Downloaded ${fileName}, ${(blob.size / 1024 / 1024).toFixed(1)} MiB`;
+    } catch (error) {
+      exportProgress = controller.signal.aborted
+        ? 'Download cancelled'
+        : error instanceof Error ? error.message : String(error);
+    } finally {
+      exportAbort = null;
+    }
+  }
+
+  function durationText(millis: number) {
+    const seconds = Math.round(millis / 1000);
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor(seconds / 60) % 60;
+    const s = seconds % 60;
+    return h ? `${h} h ${m} min` : m ? `${m} min ${s} s` : `${s} s`;
   }
 
   function sortedMarks(items: RecordingMark[]) {
@@ -1044,18 +1105,23 @@
       status = `Preparing ${utterance.channel}-${utterance.startMillis}.wav...`;
       const packets = await fetchUtterancePackets(utterance, `download:${utterance.channel}`);
       const wav = await opusPacketsToWav(packets);
-      const url = URL.createObjectURL(wav);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${utterance.channel}-${utterance.startMillis}.wav`;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30_000);
-      status = `Downloaded ${link.download}`;
+      const fileName = `${utterance.channel}-${utterance.startMillis}.wav`;
+      saveBlob(wav, fileName);
+      status = `Downloaded ${fileName}`;
     } catch (error) {
       status = error instanceof Error ? error.message : String(error);
     }
+  }
+
+  function saveBlob(blob: Blob, fileName: string) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
   }
 
   function handleFrameScheduled(streamKey: string, targetMillis: number, startTime: number,
@@ -1416,10 +1482,55 @@
       {#if marksOpen}
         {#if marksLoaded && marks.length === 0}
           <span class="filter-empty">No marks yet</span>
+        {:else if exportMarks.length === 0}
+          <span class="filter-empty">Tick two marks to download the recording between them.</span>
+        {:else}
+          <div class="export-panel">
+            {#if exportMarks.length === 1}
+              <span class="export-range">From {utcDate(exportMarks[0].millis)} {utcTime(exportMarks[0].millis)}.
+                Tick the other end.</span>
+            {:else}
+              <span class="export-range">
+                {utcDate(exportMarks[0].millis)} {utcTime(exportMarks[0].millis)} to
+                {#if utcDate(exportMarks[1].millis) !== utcDate(exportMarks[0].millis)}{utcDate(exportMarks[1].millis)}{/if}
+                {utcTime(exportMarks[1].millis)}
+                ({durationText(exportMarks[1].millis - exportMarks[0].millis)})
+              </span>
+              <div class="export-channels">
+                {#each exportChoices as name}
+                  <label>
+                    <input type="checkbox" checked={exportChannels.has(name)} disabled={exportAbort !== null}
+                      onchange={() => toggleExportChannel(name)} />
+                    {name}
+                  </label>
+                {/each}
+              </div>
+              {#if exportChannels.size > 1}
+                <select bind:value={exportLayout} disabled={exportAbort !== null}
+                  aria-label="How to download several channels">
+                  <option value="mix">Mix into one mono track</option>
+                  <option value="separate">One file per channel (zip)</option>
+                </select>
+              {/if}
+              {#if exportAbort}
+                <button type="button" onclick={() => exportAbort?.abort()}>Cancel</button>
+              {:else}
+                <button type="button" onclick={downloadExport}
+                  disabled={exportChannels.size === 0 || exportMarks[1].millis <= exportMarks[0].millis}>
+                  Download
+                </button>
+              {/if}
+            {/if}
+            <span class="export-progress">{exportProgress}</span>
+          </div>
         {/if}
         <div class="history-list">
           {#each marks as mark (mark.id)}
             <div class="mark-row">
+              <input type="checkbox" class="mark-pick" checked={exportMarkIds.includes(mark.id)}
+                aria-label="Use this mark as one end of a download"
+                title="Use this mark as one end of a download"
+                onchange={() => toggleExportMark(mark.id)} />
               <div class="mark-channels">
                 {#each mark.channels as name}
                   <span class="mark-channel">

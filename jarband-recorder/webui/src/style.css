@@ -494,7 +494,7 @@ button.live {
 
 .mark-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) auto minmax(0, 2fr) auto;
+  grid-template-columns: auto minmax(150px, 1fr) auto minmax(0, 2fr) auto;
   gap: 12px;
   align-items: center;
   border: 1px solid #27313d;
@@ -537,18 +537,69 @@ button.live {
   overflow-wrap: anywhere;
 }
 
+input[type="checkbox"].mark-pick,
+.export-channels input[type="checkbox"] {
+  min-height: 0;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+}
+
+.export-panel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.export-range {
+  color: #e8edf2;
+}
+
+.export-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.export-channels label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.export-panel select {
+  border: 1px solid #3a4652;
+  border-radius: 6px;
+  background: #151a21;
+  color: #e8edf2;
+  padding: 8px 10px;
+  font: inherit;
+}
+
+.export-progress {
+  color: #aab6c2;
+}
+
 @media (max-width: 680px) {
   .mark-row {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: auto 1fr auto;
   }
 
   .mark-time,
   .mark-note {
+    grid-column: 2;
+  }
+
+  .mark-row .mark-pick {
     grid-column: 1;
+    grid-row: 1;
   }
 
   .mark-row .utterance-actions {
-    grid-column: 2;
+    grid-column: 3;
     grid-row: 1;
   }
 }
