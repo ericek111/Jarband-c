@@ -1,7 +1,7 @@
 /.settings
 /hs_err_*
 /bin/
-/target/
+target/
 /recordings/
-/src/main/resources/airband/
-/webui/node_modules/
+/jarband-recorder/src/main/resources/airband/
+/jarband-recorder/webui/node_modules/

@@ -1,4 +1,4 @@
-package eu.lixko.jarband.gui;
+package eu.lixko.jarband.swing;
 
 import java.awt.Dimension;
 
@@ -23,7 +23,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
-import eu.lixko.jarband.FFT;
+import eu.lixko.jarband.fft.FFT;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;

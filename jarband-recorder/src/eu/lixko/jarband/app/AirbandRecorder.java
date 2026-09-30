@@ -17,9 +17,11 @@ import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
-import eu.lixko.jarband.FFT;
+import eu.lixko.jarband.fft.FFT;
+import eu.lixko.jarband.capture.CaptureStats;
 import eu.lixko.jarband.capture.NativeBlockPool;
 import eu.lixko.jarband.capture.NativeSampleBlock;
+import eu.lixko.jarband.capture.SdrConfig;
 import eu.lixko.jarband.capture.SoapyCaptureReader;
 import eu.lixko.jarband.dsp.airband.AirbandFrameProcessor;
 import eu.lixko.jarband.dsp.airband.AirbandFrameProcessor.ChannelStatus;
@@ -40,7 +42,7 @@ import eu.lixko.jarband.dsp.vdl2.IqTcpStreamer;
 import eu.lixko.jarband.dsp.vdl2.DumpVdl2ChannelProcessor;
 import eu.lixko.jarband.dsp.vdl2.Vdl2Processor;
 import eu.lixko.jarband.gui.ChannelActivityPanel;
-import eu.lixko.jarband.gui.WaterfallPanel;
+import eu.lixko.jarband.swing.WaterfallPanel;
 import eu.lixko.jarband.recording.RecorderBank;
 import eu.lixko.jarband.web.AirbandWebServer;
 import eu.lixko.jarband.web.LiveAudioHub;
@@ -373,9 +375,7 @@ public final class AirbandRecorder {
                     config.squelchOpenDb(), config.squelchCloseDb(),
                     config.squelchOpenConfirmMillis(), config.squelchCloseLookaheadMillis());
             this.status = frameProcessor.status();
-            this.capture = new SoapyCaptureReader(new SoapyCaptureReader.Settings(
-                    sdr.args(), sdr.sampleRateHz(), sdr.centerFrequencyHz(), sdr.gains(),
-                    sdr.streamArgs(), sdr.deviceSettings()), captureQueue, captureBlocks);
+            this.capture = new SoapyCaptureReader(sdr.captureSettings(), captureQueue, captureBlocks);
         }
 
         void start(AirbandFrameProcessor.AudioSink sink, DebugWindow debug,
@@ -1116,46 +1116,6 @@ public final class AirbandRecorder {
 
         @Override
         public void close() {
-        }
-    }
-
-    private static final class CaptureStats {
-        private static final int SAMPLE_STRIDE = 16;
-        private static final float NEAR_FULL_SCALE_SQUARED = 0.98f * 0.98f;
-
-        private long samples;
-        private long nearFullScale;
-        private double sumSquares;
-        private float peak;
-
-        synchronized void accept(NativeSampleBlock block) {
-            MemorySegment samplesSegment = block.samples();
-            int availableSamples = block.availableSampleCount();
-            for (int n = 0; n < availableSamples; n += SAMPLE_STRIDE) {
-                float i = samplesSegment.getAtIndex(ValueLayout.JAVA_FLOAT, n * 2L);
-                float q = samplesSegment.getAtIndex(ValueLayout.JAVA_FLOAT, n * 2L + 1L);
-                float magnitudeSquared = i * i + q * q;
-                samples++;
-                sumSquares += magnitudeSquared;
-                peak = Math.max(peak, Math.max(Math.abs(i), Math.abs(q)));
-                if (Math.abs(i) >= 0.98f || Math.abs(q) >= 0.98f
-                        || magnitudeSquared >= NEAR_FULL_SCALE_SQUARED) {
-                    nearFullScale++;
-                }
-            }
-        }
-
-        synchronized String statusAndReset() {
-            double rms = samples == 0 ? 0.0 : Math.sqrt(sumSquares / samples);
-            double clippedPercent = samples == 0 ? 0.0 : nearFullScale * 100.0 / samples;
-            String status = String.format(java.util.Locale.ROOT,
-                    "RF input sampled-rms %.4f peak %.4f full-scale %.3f%%",
-                    rms, peak, clippedPercent);
-            samples = 0;
-            nearFullScale = 0;
-            sumSquares = 0.0;
-            peak = 0.0f;
-            return status;
         }
     }
 }

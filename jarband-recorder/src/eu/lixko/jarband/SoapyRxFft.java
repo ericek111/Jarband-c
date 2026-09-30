@@ -15,7 +15,8 @@ import javax.swing.event.ChangeEvent;
 import javax.swing.event.ChangeListener;
 
 import eu.lixko.jarband.gui.SettingsPanel;
-import eu.lixko.jarband.gui.WaterfallPanel;
+import eu.lixko.jarband.fft.FFT;
+import eu.lixko.jarband.swing.WaterfallPanel;
 import eu.lixko.jarband.swing.RangeSlider;
 import eu.lixko.jsoapy.soapy.Converters;
 import eu.lixko.jsoapy.soapy.Converters_h;

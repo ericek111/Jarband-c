@@ -14,6 +14,7 @@ import eu.lixko.jarband.dsp.airband.AirbandFrameProcessor.ChannelStatus;
 import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 import eu.lixko.jarband.dsp.channelizer.LogicalChannel;
 import eu.lixko.jarband.dsp.channelizer.PfbConfig;
+import eu.lixko.jarband.swing.WaterfallPanel;
 
 @SuppressWarnings("serial")
 public final class ChannelActivityPanel extends JPanel {

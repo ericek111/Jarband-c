@@ -5,15 +5,14 @@ import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import org.tomlj.Toml;
 import org.tomlj.TomlArray;
 import org.tomlj.TomlParseResult;
-import org.tomlj.TomlTable;
 
+import eu.lixko.jarband.capture.SdrConfig;
 import eu.lixko.jarband.dsp.acars.AcarsChannelFilter;
 import eu.lixko.jarband.dsp.acars.AcarsFifoSink;
 import eu.lixko.jarband.dsp.vdl2.DumpVdl2ChannelProcessor;
@@ -170,7 +169,7 @@ public record AirbandConfig(
         String vdl2IqHost = string(toml, "vdl2.iq_output_host", DEFAULTS.vdl2IqStreamOutput.getHostString());
         int vdl2IqPort = (int) number(toml, "vdl2.iq_output_port", DEFAULTS.vdl2IqStreamOutput.getPort());
         return new AirbandConfig(
-                parseSdrs(toml, DEFAULTS.sdrs()),
+                SdrConfig.parseAll(toml, DEFAULTS.sdrs()),
                 frequencies(toml.getArray("channels.merge_25khz")),
                 strings(toml.getArray("channels.skip")),
                 Path.of(string(toml, "recording.output_directory", DEFAULTS.outputDirectory.toString())),
@@ -248,93 +247,6 @@ public record AirbandConfig(
         };
     }
 
-    private static List<SdrConfig> parseSdrs(TomlParseResult toml, List<SdrConfig> fallback) {
-        SdrConfig defaults = fallback.get(0);
-        if (toml.isArray("sdr")) {
-            // [[sdr]] array of tables: each entry is a full device (gains/stream_args/settings nested).
-            TomlArray array = toml.getArray("sdr");
-            var list = new ArrayList<SdrConfig>(array.size());
-            for (int i = 0; i < array.size(); i++) {
-                if (!(array.get(i) instanceof TomlTable table)) {
-                    throw new IllegalArgumentException("[[sdr]] entries must be tables");
-                }
-                list.add(parseSdr(table, table.getTable("gains"), defaults));
-            }
-            return list.isEmpty() ? fallback : List.copyOf(list);
-        }
-        if (toml.isTable("sdr")) {
-            // Single [sdr] table (back-compatible). Gains live in a top-level [gains] table,
-            // falling back to a nested [sdr.gains] if present.
-            TomlTable sdr = toml.getTable("sdr");
-            TomlTable gains = toml.getTable("gains");
-            if (gains == null) {
-                gains = sdr.getTable("gains");
-            }
-            return List.of(parseSdr(sdr, gains, defaults));
-        }
-        return fallback;
-    }
-
-    private static SdrConfig parseSdr(TomlTable table, TomlTable gainsTable, SdrConfig defaults) {
-        return new SdrConfig(
-                tableString(table, "args", defaults.args()),
-                tableNumber(table, "sample_rate_hz", defaults.sampleRateHz()),
-                tableNumber(table, "center_frequency_hz", defaults.centerFrequencyHz()),
-                gains(gainsTable, defaults.gains()),
-                stringMap(table.getTable("stream_args"), defaults.streamArgs()),
-                stringMap(table.getTable("settings"), defaults.deviceSettings()));
-    }
-
-    private static String tableString(TomlTable table, String key, String fallback) {
-        String value = table.getString(key);
-        return value != null ? value : fallback;
-    }
-
-    private static double tableNumber(TomlTable table, String key, double fallback) {
-        Double value = numberValue(table.get(key));
-        return value != null ? value : fallback;
-    }
-
-    private static Map<String, String> stringMap(TomlTable table, Map<String, String> fallback) {
-        if (table == null) {
-            return fallback;
-        }
-        var map = new LinkedHashMap<String, String>();
-        for (String key : table.keySet()) {
-            Object value = table.get(key);
-            if (value == null) {
-                continue;
-            }
-            map.put(key, stringValue(value));
-        }
-        return Map.copyOf(map);
-    }
-
-    private static String stringValue(Object value) {
-        return switch (value) {
-            case String s -> s;
-            case Boolean b -> b.toString();
-            case Long l -> l.toString();
-            case Double d -> d.toString();
-            default -> String.valueOf(value);
-        };
-    }
-
-    private static Map<String, Double> gains(TomlTable table, Map<String, Double> fallback) {
-        if (table == null) {
-            return fallback;
-        }
-        var gains = new LinkedHashMap<String, Double>();
-        for (String key : table.keySet()) {
-            Double value = tableNumber(table, key);
-            if (value == null) {
-                throw new IllegalArgumentException("[gains]." + key + " must be a number");
-            }
-            gains.put(key, value);
-        }
-        return Map.copyOf(gains);
-    }
-
     private static List<Double> frequencies(TomlArray array) {
         if (array == null) {
             return List.of();
@@ -378,10 +290,6 @@ public record AirbandConfig(
             values.add(string);
         }
         return List.copyOf(values);
-    }
-
-    private static Double tableNumber(TomlTable table, String key) {
-        return numberValue(table.get(key));
     }
 
     private static Double arrayNumber(TomlArray array, int index) {

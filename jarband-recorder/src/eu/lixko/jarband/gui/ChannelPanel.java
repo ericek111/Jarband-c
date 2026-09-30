@@ -30,6 +30,7 @@ import javax.swing.SwingConstants;
 import javax.swing.text.DefaultFormatter;
 
 import eu.lixko.jarband.gui.SensorsPanel.ChannelSensors;
+import eu.lixko.jarband.swing.FrequencySpinner;
 import eu.lixko.jsoapy.soapy.SoapySDRArgInfo;
 import eu.lixko.jsoapy.soapy.SoapySDRDevice;
 import eu.lixko.jsoapy.soapy.SoapySDRDeviceDirection;

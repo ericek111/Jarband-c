@@ -1,4 +1,4 @@
-package eu.lixko.jarband.gui;
+package eu.lixko.jarband.swing;
 
 import java.awt.Font;
 import java.awt.Point;

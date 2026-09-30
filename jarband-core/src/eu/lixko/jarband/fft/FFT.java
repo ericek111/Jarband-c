@@ -1,4 +1,4 @@
-package eu.lixko.jarband;
+package eu.lixko.jarband.fft;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -6,8 +6,6 @@ import java.lang.foreign.ValueLayout;
 import java.nio.FloatBuffer;
 import java.util.HashMap;
 
-import eu.lixko.jarband.fft.FFTW;
-import eu.lixko.jarband.fft.Volk;
 
 public class FFT implements AutoCloseable {
 	
