@@ -16,9 +16,10 @@
     type HistoryPacketWindowRequest
   } from './lib/historyHttp';
   import { addMark, deleteMark, fetchMarks } from './lib/marks';
-  import { exportRecording, type ExportLayout } from './lib/recordingExport';
+  import { exportRecording, transmissionFile, type ExportLayout } from './lib/recordingExport';
   import { RowPlaybackHighlighter, utteranceKey } from './lib/rowPlayback';
   import { opusPacketsToWav } from './lib/wav';
+  import { zipStored } from './lib/zip';
   import type {
     Channel, OpusPacket, PlaybackMode, RecordingBytes, RecordingMark, ServerMessage, TimelineMark, TimeRange,
     Utterance
@@ -33,6 +34,11 @@
   const playbackFetchWindowMillis = 30_000;
   const halfHourMillis = 30 * 60 * 1000;
   const playbackVolumeStorageKey = 'jarband.playbackVolume';
+  const downloadFormatStorageKey = 'jarband.downloadFormat';
+  /** Up to this many transmissions download as separate files; more go into one zip. */
+  const maxSeparateDownloads = 4;
+  /** Chrome may drop downloads started at the same moment. */
+  const separateDownloadGapMillis = 200;
 
   type ScheduledHistoryFrame = {
     channel: string;
@@ -88,6 +94,8 @@
   let skipSilence = true;
   let agcEnabled = true;
   let showHistoryList = false;
+  /** What a transmission downloads as: the recorded Opus in Ogg as it is, or decoded to WAV. */
+  let downloadFormat: 'ogg' | 'wav' = 'ogg';
   let historyDateValue = '';
   let historyHourSlot = 0;
   let timelineFromMillis = 0;
@@ -155,6 +163,11 @@
       millis: mark.millis,
       label: `${utcTime(mark.millis)} ${mark.channels.join(', ')}${mark.note ? `: ${mark.note}` : ''}`
     }));
+  // The transmissions under the playhead, which the timeline's download button saves.
+  $: playheadUtterances = recentHistory
+    .filter(utterance => selected.has(utterance.channel)
+      && utterance.startMillis <= playheadMillis && playheadMillis <= utterance.endMillis)
+    .sort((a, b) => a.startMillis - b.startMillis || a.channel.localeCompare(b.channel));
   $: activeTimelineChannels = channelList
     .filter(channel => selected.has(channel.name) && channel.active && channel.lastActivityMillis > 0)
     .map(channel => ({ name: channel.name, startMillis: channel.lastActivityMillis }));
@@ -162,6 +175,11 @@
   onMount(() => {
     void loadMarks();
     playbackVolume = storedPlaybackVolume(playbackVolume);
+    try {
+      if (localStorage.getItem(downloadFormatStorageKey) === 'wav') downloadFormat = 'wav';
+    } catch {
+      // Storage can be unavailable in private or locked-down browser contexts.
+    }
     audio.setVolume(playbackVolume);
     audio.setAgcEnabled(agcEnabled);
     audio.onScheduled(handleFrameScheduled);
@@ -788,7 +806,7 @@
   }
 
   function downloadUtterance(utterance: Utterance) {
-    void downloadHistoryUtterance(utterance);
+    void downloadUtterances([utterance]);
   }
 
   function stopHistory() {
@@ -1108,13 +1126,42 @@
     return streamKey.replace(/^history:\d+:/, '');
   }
 
-  async function downloadHistoryUtterance(utterance: Utterance) {
+  function downloadPlayheadUtterances() {
+    void downloadUtterances(playheadUtterances);
+  }
+
+  function changeDownloadFormat(format: 'ogg' | 'wav') {
+    downloadFormat = format;
     try {
-      status = `Preparing ${utterance.channel}-${utterance.startMillis}.wav...`;
-      const packets = await fetchUtterancePackets(utterance, `download:${utterance.channel}`);
-      const wav = await opusPacketsToWav(packets);
-      const fileName = `${utterance.channel}-${utterance.startMillis}.wav`;
-      saveBlob(wav, fileName);
+      localStorage.setItem(downloadFormatStorageKey, format);
+    } catch {
+      // Storage can be unavailable in private or locked-down browser contexts.
+    }
+  }
+
+  /** Transmissions as files of the chosen format; many go into one zip instead. */
+  async function downloadUtterances(utterances: Utterance[]) {
+    if (!utterances.length) return;
+    const format = downloadFormat;
+    try {
+      status = `Preparing ${utterances.length} transmission${utterances.length > 1 ? 's' : ''}...`;
+      const files = await Promise.all(utterances.map(async utterance => {
+        const packets = await fetchUtterancePackets(utterance, `download:${utterance.channel}`);
+        const file = transmissionFile(utterance, packets, markStationText(utterance.channel));
+        if (format === 'ogg') return file;
+        const wav = await opusPacketsToWav(packets);
+        return { name: file.name.replace(/\.opus$/, '.wav'), parts: [new Uint8Array(await wav.arrayBuffer())] };
+      }));
+      if (files.length <= maxSeparateDownloads) {
+        for (const [index, file] of files.entries()) {
+          if (index > 0) await new Promise(resolve => setTimeout(resolve, separateDownloadGapMillis));
+          saveBlob(new Blob(file.parts, { type: format === 'ogg' ? 'audio/ogg' : 'audio/wav' }), file.name);
+        }
+        status = files.length === 1 ? `Downloaded ${files[0].name}` : `Downloaded ${files.length} files`;
+        return;
+      }
+      const fileName = `jarband_${new Date(utterances[0].startMillis).toISOString().slice(0, 19).replace(/[-:]/g, '')}Z.zip`;
+      saveBlob(zipStored(files, new Date()), fileName);
       status = `Downloaded ${fileName}`;
     } catch (error) {
       status = error instanceof Error ? error.message : String(error);
@@ -1486,7 +1533,9 @@
       onSpeedChange={changePlaybackSpeed}
       onSkipSilenceChange={changeSkipSilence}
       onShowListChange={changeShowHistoryList}
-      marks={timelineMarks} {selection} onSelectionChange={changeSelection} />
+      marks={timelineMarks} {selection} onSelectionChange={changeSelection}
+      downloadCount={playheadUtterances.length} onDownload={downloadPlayheadUtterances}
+      {downloadFormat} onDownloadFormatChange={changeDownloadFormat} />
 
     {#if selected.size > 0}
       <div class="export-panel">
@@ -1599,7 +1648,7 @@
                 onclick={() => playSince(utterance)}>
                 <span class="icon-symbol">⤒</span>
               </button>
-              <button type="button" class="icon-button" aria-label="Download this recording as WAV"
+              <button type="button" class="icon-button" aria-label={`Download this recording as ${downloadFormat.toUpperCase()}`}
                 onclick={() => downloadUtterance(utterance)}>
                 <span class="icon-symbol">↓</span>
               </button>

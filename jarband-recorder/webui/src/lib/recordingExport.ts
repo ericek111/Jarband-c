@@ -75,6 +75,19 @@ export async function exportRecording(request: RecordingExportRequest,
   return { blob: zipStored(files, new Date()), fileName: fileName(`jarband_${range}.zip`) };
 }
 
+/** One transmission as an Ogg Opus file, its recorded packets copied as they are. */
+export function transmissionFile(utterance: Utterance, packets: OpusPacket[], label: string) {
+  const last = packets[packets.length - 1];
+  const fromMillis = packets[0]?.unixMillis ?? utterance.startMillis;
+  const toMillis = last ? last.unixMillis + last.durationMillis : utterance.endMillis;
+  const channel = utterance.channel;
+  return {
+    name: fileName(`${channel}_${rangeText(fromMillis, toMillis)}.opus`),
+    parts: remux([{ utterance, packets }], fromMillis, toMillis,
+      comments([channel], new Map([[channel, label]]), fromMillis, toMillis))
+  };
+}
+
 async function fetchTransmissions(utterances: Utterance[], onProgress: (text: string) => void,
                                   signal?: AbortSignal) {
   const transmissions: Transmission[] = new Array(utterances.length);

@@ -40,6 +40,8 @@
     realtime,
     marks,
     selection,
+    downloadCount,
+    downloadFormat,
     onNavigate,
     onWindowChange,
     onPreviewPlayhead,
@@ -50,7 +52,9 @@
     onSpeedChange,
     onSkipSilenceChange,
     onShowListChange,
-    onSelectionChange
+    onSelectionChange,
+    onDownload,
+    onDownloadFormatChange
   }: {
     utterances: Utterance[];
     fromMillis: number;
@@ -69,6 +73,9 @@
     realtime: boolean;
     marks: TimelineMark[];
     selection: TimeRange | null;
+    /** How many transmissions are under the playhead, for the download button. */
+    downloadCount: number;
+    downloadFormat: 'ogg' | 'wav';
     onNavigate: () => void;
     onWindowChange: (fromMillis: number, toMillis: number, loadDelayMillis?: number) => void;
     onPreviewPlayhead: (millis: number) => void;
@@ -80,6 +87,8 @@
     onSkipSilenceChange: (skipSilence: boolean) => void;
     onShowListChange: (showList: boolean) => void;
     onSelectionChange: (range: TimeRange | null) => void;
+    onDownload: () => void;
+    onDownloadFormatChange: (format: 'ogg' | 'wav') => void;
   } = $props();
 
   let canvas = $state<HTMLCanvasElement | null>(null);
@@ -654,6 +663,20 @@
       </button>
     </div>
     <div class="control-group select-tool">
+      <button type="button" class="icon-button" disabled={!selected || downloadCount === 0}
+        aria-label="Download the transmissions under the playhead"
+        title={downloadCount > 1
+          ? `Download the ${downloadCount} transmissions under the playhead, as ${downloadCount > 4 ? 'a zip of ' : ''}${downloadFormat.toUpperCase()} files`
+          : downloadCount === 1 ? `Download the transmission under the playhead, as ${downloadFormat.toUpperCase()}`
+          : 'Nothing under the playhead to download'}
+        onclick={onDownload}>
+        <span class="icon-symbol">⤓</span>
+      </button>
+      <button type="button" class="format-toggle"
+        title="What transmissions download as, here and in the list: OGG keeps the recorded Opus as it is, WAV decodes it. Click to switch."
+        onclick={() => onDownloadFormatChange(downloadFormat === 'ogg' ? 'wav' : 'ogg')}>
+        {downloadFormat.toUpperCase()}
+      </button>
       <button type="button" class="icon-button" class:tool-on={selectTool} disabled={!selected}
         aria-pressed={selectTool} aria-label="Select a range"
         title="Select a range: drag across the timeline (or hold Shift and drag). Drag an edge to adjust it, Esc clears it."
@@ -781,6 +804,15 @@
     min-height: 34px;
     color: #cbd5df;
     font-size: 13px;
+  }
+
+  .format-toggle {
+    height: 34px;
+    min-width: 46px;
+    padding: 0 6px;
+    color: #9ee6b5;
+    font-size: 12px;
+    font-weight: 700;
   }
 
   .speed-label {
