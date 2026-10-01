@@ -9,8 +9,10 @@
   } from './spectrumSocket';
   import { TEXTURE_WIDTH, WaterfallGl, paletteRgb } from './waterfallGl';
   import { AudioEngine } from '../lib/audio';
-  import type { Channel, OpusPacket, ServerMessage } from '../lib/types';
+  import { appendHistoryRecordingBytes, rememberHistoryRecordingFile } from '../lib/historyHttp';
+  import type { Channel, OpusPacket, RecordingBytes, ServerMessage } from '../lib/types';
   import { connectSocket, send } from '../lib/ws';
+  import { DelayedPlayback } from './delayedPlayback';
 
   const levelsStorageKey = 'jarband.spectrum.levels';
   // Shared with the main page, so both play at the same volume.
@@ -26,6 +28,10 @@
   const tuneChannelHalfWidthHz = 4_000;
   const tuneWindowMillis = 1_000;
   const holdDecayDbPerSecond = 10;
+  // The ruler of seconds into the past, over the waterfall's left edge. A click in its top part
+  // goes back to live audio; anywhere below puts the playhead there.
+  const rulerCssWidth = 46;
+  const liveZoneCssHeight = 50;
 
   let sources = $state<SpectrumSource[]>([]);
   let sourceId = $state(0);
@@ -41,6 +47,9 @@
   let listening = $state<string[]>([]);
   let playbackVolume = $state(1);
   let agcEnabled = $state(false);
+  /** The playhead's row from the top of the waterfall, in CSS pixels; null while playing live. */
+  let playheadRow = $state<number | null>(null);
+  let playheadLabel = $state('');
 
   let channels: SpectrumChannel[] = [];
   let maxBins = TEXTURE_WIDTH;
@@ -59,11 +68,18 @@
   const audio = new AudioEngine();
   let audioSocket: WebSocket | null = null;
   let audioChannels = new Map<string, Channel>();
+  // Playing from the past, read from the recordings like the history timeline does.
+  const delayedPlayback = new DelayedPlayback(audio, text => (status = text));
+  /** The row the replay plays from, or null while live. */
+  let delayedRow: number | null = null;
+  let playheadDrag: { pointerId: number; top: number } | null = null;
+  let rulerCanvas: HTMLCanvasElement;
 
   // The rows the waterfall holds, newest at head, for reading a level back under the cursor.
   let history: (SpectrumLine | null)[] = [];
   let historyHead = -1;
   let latest: SpectrumLine | null = null;
+  let latestArrival = 0;
   // Max hold in dB per FFT bin over the whole band, so it survives zooming and panning.
   let hold: Float32Array | null = null;
   let holdTime = 0;
@@ -125,6 +141,7 @@
     historyHead = (historyHead + 1) % history.length;
     history[historyHead] = line;
     latest = line;
+    latestArrival = performance.now();
     updateHold(line, s);
     dirty = true;
   }
@@ -307,8 +324,10 @@
       audio.flush(name);
     } else {
       listening = [...listening, name];
+      // The recording bytes that come with it keep a replay's open transmissions current.
       send(audioSocket, { type: 'subscribe_live', channels: [name] });
     }
+    delayedPlayback.setChannels(listening);
     dirty = true;
   }
 
@@ -324,6 +343,10 @@
         audioChannels.set(message.channel.name, message.channel);
         dirty = true;
         break;
+      case 'utterance_closed':
+        // Names the channel's current recording file, should it be new.
+        rememberHistoryRecordingFile(message.utterance);
+        break;
       case 'error':
         status = `Audio: ${message.message}`;
         break;
@@ -331,12 +354,167 @@
   }
 
   function handleAudioPacket(packet: OpusPacket) {
-    if (!listening.includes(packet.channelName)) return;
+    // A replay reads the recordings instead.
+    if (!listening.includes(packet.channelName) || delayedPlayback.playing) return;
     try {
       audio.enqueue(packet, null);
     } catch (e) {
       status = e instanceof Error ? e.message : String(e);
     }
+  }
+
+  function handleRecordingBytes(bytes: RecordingBytes) {
+    appendHistoryRecordingBytes(bytes.recordingUrl, bytes.offset, bytes.data);
+    delayedPlayback.nudge();
+  }
+
+  /** Waterfall rows per second, measured over the rows on screen so the ruler holds still. */
+  function rowsPerSecond() {
+    const nominal = source?.linesPerSecond || 1;
+    if (!latest || history.length === 0) return nominal;
+    const rows = Math.min(history.length - 1, waterfallCanvas?.height ?? 0);
+    for (let age = rows; age > 0; age--) {
+      const line = history[(historyHead - age + history.length) % history.length];
+      if (!line) continue;
+      const millis = latest.unixMillis - line.unixMillis;
+      // A few seconds of rows are needed for a steady figure.
+      return millis >= 2_000 ? (age * 1000) / millis : nominal;
+    }
+    return nominal;
+  }
+
+  function lineAtRow(row: number) {
+    if (history.length === 0 || row >= history.length) return null;
+    return history[(historyHead - row + history.length) % history.length];
+  }
+
+  /**
+   * Plays the channels listened to from the moment the waterfall shows at a row, and keeps that delay while
+   * the waterfall scrolls on.
+   */
+  function seekToRow(row: number) {
+    try {
+      audio.ensure();
+    } catch (e) {
+      status = e instanceof Error ? e.message : String(e);
+      return;
+    }
+    if (!delayedPlayback.playing) for (const name of listening) audio.flush(name);
+    // The row's line has been on screen since the newest one came in, so it moves on by that much.
+    const sinceLatest = latest ? performance.now() - latestArrival : 0;
+    const line = lineAtRow(row);
+    const originMillis = line
+      ? line.unixMillis + sinceLatest
+      : (latest ? latest.unixMillis + sinceLatest : Date.now()) - (row / rowsPerSecond()) * 1000;
+    delayedPlayback.start(listening, originMillis);
+    delayedRow = row;
+    playheadRow = row;
+    dirty = true;
+  }
+
+  function goLive() {
+    delayedPlayback.stop();
+    delayedRow = null;
+    playheadRow = null;
+    playheadDrag = null;
+    dirty = true;
+  }
+
+  function playheadRowAt(event: PointerEvent) {
+    if (!playheadDrag) return 0;
+    const height = waterfallBox.clientHeight;
+    return Math.round(Math.min(Math.max(event.clientY - playheadDrag.top, 0), height - 1));
+  }
+
+  /** On the ruler or the playhead: the line follows the pointer, and the audio seeks on release. */
+  function onPlayheadDown(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    playheadDrag = { pointerId: event.pointerId, top: waterfallBox.getBoundingClientRect().top };
+    playheadRow = playheadRowAt(event);
+    dirty = true;
+  }
+
+  function onPlayheadMove(event: PointerEvent) {
+    if (playheadDrag?.pointerId !== event.pointerId) return;
+    playheadRow = playheadRowAt(event);
+    dirty = true;
+  }
+
+  function onPlayheadUp(event: PointerEvent) {
+    if (playheadDrag?.pointerId !== event.pointerId) return;
+    const row = playheadRowAt(event);
+    playheadDrag = null;
+    if (row < liveZoneCssHeight) goLive();
+    else seekToRow(row);
+  }
+
+  function onPlayheadCancel() {
+    if (!playheadDrag) return;
+    playheadDrag = null;
+    // Back to where the audio is playing from.
+    playheadRow = delayedRow;
+    dirty = true;
+  }
+
+  function formatAge(seconds: number) {
+    if (seconds < 60) return `${Math.round(seconds)} s`;
+    const s = Math.round(seconds);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  function drawRuler() {
+    const ctx = rulerCanvas.getContext('2d');
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    const width = rulerCanvas.width;
+    const height = rulerCanvas.height;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = 'rgba(10, 13, 18, 0.72)';
+    ctx.fillRect(0, 0, width, height);
+    // The live zone.
+    const live = liveZoneCssHeight * dpr;
+    ctx.fillStyle = delayedPlayback.playing ? 'rgba(124, 240, 168, 0.12)' : 'rgba(124, 240, 168, 0.22)';
+    ctx.fillRect(0, 0, width, live);
+    ctx.font = `600 ${10 * dpr}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = delayedPlayback.playing ? '#9ee6b5' : '#7cf0a8';
+    ctx.fillText('LIVE', width / 2, live / 2);
+
+    const rate = rowsPerSecond();
+    // Labels at least this far apart.
+    const minLabelPixels = 40;
+    let step = 600;
+    for (const s of [1, 2, 5, 10, 15, 30, 60, 120, 300, 600]) {
+      if (s * rate >= minLabelPixels) { step = s; break; }
+    }
+    ctx.font = `${10 * dpr}px system-ui, sans-serif`;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#9fb0c0';
+    ctx.strokeStyle = '#7d8b99';
+    ctx.lineWidth = 1;
+    for (let i = 1; ; i++) {
+      const seconds = (i * step) / 2;
+      const y = Math.round(seconds * rate * dpr) + 0.5;
+      if (y >= height) break;
+      if (y <= live) continue;
+      const major = i % 2 === 0;
+      ctx.beginPath();
+      ctx.moveTo(width - (major ? 8 : 4) * dpr, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+      if (major) ctx.fillText(formatAge(seconds), width - 10 * dpr, y);
+    }
+    ctx.strokeStyle = '#3a4652';
+    ctx.beginPath();
+    ctx.moveTo(width - 0.5, 0);
+    ctx.lineTo(width - 0.5, height);
+    ctx.stroke();
+
+    playheadLabel = playheadRow === null ? '' : `−${(playheadRow / rate).toFixed(1)} s`;
   }
 
   function changeVolume() {
@@ -616,6 +794,7 @@
     dirty = false;
     gl.draw(viewStartHz - source.centerHz, viewEndHz - source.centerHz, minDb, maxDb, dbOffset, dbStep);
     drawPlot();
+    drawRuler();
     updateCursor();
   }
 
@@ -626,6 +805,8 @@
     // follows device pixels, so the server sends as many bins as the screen can show.
     waterfallCanvas.width = Math.max(1, Math.round(waterfallBox.clientWidth * dpr));
     waterfallCanvas.height = Math.max(1, Math.round(waterfallBox.clientHeight));
+    rulerCanvas.width = Math.round(rulerCssWidth * dpr);
+    rulerCanvas.height = Math.max(1, Math.round(waterfallBox.clientHeight * dpr));
     plotCanvas.width = Math.max(1, Math.round(plotCanvas.clientWidth * dpr));
     plotCanvas.height = Math.round((plotCssHeight + axisCssHeight) * dpr);
     dirty = true;
@@ -664,7 +845,7 @@
     }
     audio.setVolume(playbackVolume);
     audio.setAgcEnabled(agcEnabled);
-    connectSocket(handleAudioMessage, handleAudioPacket, () => {}, () => {}, next => (audioSocket = next));
+    connectSocket(handleAudioMessage, handleAudioPacket, handleRecordingBytes, () => {}, next => (audioSocket = next));
     statsTimer = window.setInterval(() => {
       const bytes = socket?.bytesReceived ?? 0;
       rateText = `${linesThisSecond} lines/s · ${((bytes - lastBytes) / 1024).toFixed(0)} KiB/s`;
@@ -678,6 +859,7 @@
     cancelAnimationFrame(frame);
     clearInterval(statsTimer);
     clearTimeout(viewTimer);
+    delayedPlayback.stop();
     resizeObserver?.disconnect();
     socket?.close();
     // connectSocket reconnects on close; leaving the page ends it anyway.
@@ -726,7 +908,7 @@
     {#each listening as name (name)}
       <button type="button" class="listening" title={`${channelTitle(name)} -- click to stop`}
         onclick={() => toggleListen(name)}>
-        ♪ {name} ×
+        {name} ×
       </button>
     {/each}
   </header>
@@ -755,7 +937,7 @@
         <span class="field field-station">{cursor.station}</span>
       </span>
     {:else}
-      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen, right-click to listen to the strongest one nearby or stop one.</span>
+      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen, right-click to listen to the strongest one nearby or stop one, click the ruler to replay the past.</span>
     {/if}
     <!-- Only problems are worth a word; a working connection shows just the rates. -->
     <span class="status">{[status === 'Connected' ? '' : status, rateText].filter(Boolean).join(' · ')}</span>
@@ -765,6 +947,19 @@
       onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
       onpointerup={onPointerUp} onpointerleave={onPointerLeave} oncontextmenu={onContextMenu}></canvas>
     <div class="cursor" bind:this={cursorLine}></div>
+    <canvas class="ruler" bind:this={rulerCanvas} style:width={`${rulerCssWidth}px`}
+      title="Seconds into the past. Click to play the channels you listen to from there; click the top to go back to live."
+      onpointerdown={onPlayheadDown} onpointermove={onPlayheadMove}
+      onpointerup={onPlayheadUp} onpointercancel={onPlayheadCancel}></canvas>
+    {#if playheadRow !== null}
+      <div class="playhead" class:live-drop={playheadRow < liveZoneCssHeight} style:top={`${playheadRow}px`}
+        role="slider" tabindex="-1" aria-label="Playback delay" aria-valuetext={playheadLabel}
+        aria-valuenow={playheadRow} title="Drag to play from another moment; drop at the top to go back to live"
+        onpointerdown={onPlayheadDown} onpointermove={onPlayheadMove}
+        onpointerup={onPlayheadUp} onpointercancel={onPlayheadCancel}>
+        <span class="playhead-label">{playheadLabel}</span>
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -1002,6 +1197,60 @@
 
   .waterfall canvas {
     height: 100%;
+  }
+
+  .waterfall .ruler {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    cursor: pointer;
+  }
+
+  /* A thin line with a taller grip, like the history timeline's playhead. */
+  .playhead {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 11px;
+    margin-top: -5px;
+    cursor: ns-resize;
+    touch-action: none;
+  }
+
+  .playhead::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 4px;
+    height: 2px;
+    background: #7cf0a8;
+    box-shadow: 0 0 14px rgb(124 240 168 / 0.36);
+  }
+
+  .playhead.live-drop::before {
+    background: #9fb0c0;
+    box-shadow: none;
+  }
+
+  .playhead-label {
+    position: absolute;
+    left: 4px;
+    top: -13px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: #7cf0a8;
+    color: #0a0d12;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 14px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+
+  .playhead.live-drop .playhead-label {
+    background: #9fb0c0;
   }
 
   .cursor {
