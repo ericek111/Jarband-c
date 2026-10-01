@@ -20,6 +20,11 @@
   const levelFloorDb = -160;
   const levelCeilDb = 0;
   const levelMinGapDb = 10;
+  // A right-click picks the loudest channel this close to the cursor, by this much signal around it.
+  const tuneRadiusHz = 25_000;
+  const tuneRadiusPixels = 20;
+  const tuneChannelHalfWidthHz = 4_000;
+  const tuneWindowMillis = 1_000;
   const holdDecayDbPerSecond = 10;
 
   let sources = $state<SpectrumSource[]>([]);
@@ -239,6 +244,54 @@
   function toggleListenAt(cssX: number, element: HTMLElement) {
     const channel = channelAtClick(cssX, element);
     if (channel) toggleListen(channel.name);
+  }
+
+  /**
+   * Right-click: stop the nearest channel being listened to, if one is near the cursor;
+   * otherwise listen to the nearby channel with the strongest signal just now.
+   */
+  function onContextMenu(event: MouseEvent) {
+    event.preventDefault();
+    const element = event.currentTarget as HTMLElement;
+    const hz = frequencyAt(event.offsetX, element);
+    const radius = tuneRadius(element);
+    let heard: SpectrumChannel | null = null;
+    for (const channel of channels) {
+      const distance = Math.abs(channel.frequencyHz - hz);
+      if (listening.includes(channel.name) && distance <= radius
+        && (!heard || distance < Math.abs(heard.frequencyHz - hz))) heard = channel;
+    }
+    const channel = heard ?? strongestChannelNear(hz, radius);
+    if (channel) toggleListen(channel.name);
+  }
+
+  function tuneRadius(element: HTMLElement) {
+    return Math.max(tuneRadiusHz, (tuneRadiusPixels * (viewEndHz - viewStartHz)) / element.clientWidth);
+  }
+
+  function strongestChannelNear(hz: number, radius: number): SpectrumChannel | null {
+    if (!latest || history.length === 0) return null;
+    // The lines of the last second, newest first; the server's clock, so no skew with ours.
+    const since = latest.unixMillis - tuneWindowMillis;
+    const recent: SpectrumLine[] = [];
+    for (let age = 0; age < history.length; age++) {
+      const line = history[(historyHead - age + history.length) % history.length];
+      if (!line || line.unixMillis < since) break;
+      recent.push(line);
+    }
+    let best: SpectrumChannel | null = null;
+    let bestDb = -Infinity;
+    for (const channel of channels) {
+      if (Math.abs(channel.frequencyHz - hz) > radius) continue;
+      for (const line of recent) {
+        const db = levelBetween(line, channel.frequencyHz - tuneChannelHalfWidthHz, channel.frequencyHz + tuneChannelHalfWidthHz);
+        if (db !== null && db > bestDb) {
+          bestDb = db;
+          best = channel;
+        }
+      }
+    }
+    return best;
   }
 
   function toggleListen(name: string) {
@@ -684,7 +737,7 @@
 
   <canvas class="plot" bind:this={plotCanvas} style:height={`${plotCssHeight + axisCssHeight}px`}
     onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
-    onpointerup={onPointerUp} onpointerleave={onPointerLeave}></canvas>
+    onpointerup={onPointerUp} onpointerleave={onPointerLeave} oncontextmenu={onContextMenu}></canvas>
   <div class="readout">
     <span class="source-label" title="The SDR, its FFT size and the resolution of one FFT bin">
       {#if source}
@@ -702,7 +755,7 @@
         <span class="field field-station">{cursor.station}</span>
       </span>
     {:else}
-      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen.</span>
+      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen, right-click to listen to the strongest one nearby or stop one.</span>
     {/if}
     <!-- Only problems are worth a word; a working connection shows just the rates. -->
     <span class="status">{[status === 'Connected' ? '' : status, rateText].filter(Boolean).join(' · ')}</span>
@@ -710,7 +763,7 @@
   <div class="waterfall" bind:this={waterfallBox}>
     <canvas bind:this={waterfallCanvas}
       onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
-      onpointerup={onPointerUp} onpointerleave={onPointerLeave}></canvas>
+      onpointerup={onPointerUp} onpointerleave={onPointerLeave} oncontextmenu={onContextMenu}></canvas>
     <div class="cursor" bind:this={cursorLine}></div>
   </div>
 </div>
