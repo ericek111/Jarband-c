@@ -17,11 +17,14 @@
   const playbackVolumeStorageKey = 'jarband.playbackVolume';
   const plotCssHeight = 220;
   const axisCssHeight = 22;
+  const levelFloorDb = -160;
+  const levelCeilDb = 0;
+  const levelMinGapDb = 10;
+  const holdDecayDbPerSecond = 10;
 
   let sources = $state<SpectrumSource[]>([]);
   let sourceId = $state(0);
   let peak = $state(false);
-  let paused = $state(false);
   let minDb = $state(-110);
   let maxDb = $state(-45);
   let status = $state('Connecting...');
@@ -54,7 +57,9 @@
   let history: (SpectrumLine | null)[] = [];
   let historyHead = -1;
   let latest: SpectrumLine | null = null;
+  // Max hold in dB per FFT bin over the whole band, so it survives zooming and panning.
   let hold: Float32Array | null = null;
+  let holdTime = 0;
   let dbOffset = -160;
   let dbStep = 0.625;
   let dirty = true;
@@ -105,7 +110,7 @@
 
   function onLine(line: SpectrumLine) {
     const s = source;
-    if (paused || !s || line.source !== s.id || !gl) return;
+    if (!s || line.source !== s.id || !gl) return;
     linesThisSecond++;
     dbOffset = line.dbOffset;
     dbStep = line.dbStep;
@@ -113,7 +118,41 @@
     historyHead = (historyHead + 1) % history.length;
     history[historyHead] = line;
     latest = line;
+    updateHold(line, s);
     dirty = true;
+  }
+
+  /** The FFT bins of a source between two frequencies, clamped to the band; at least one. */
+  function fftBinsBetween(s: SpectrumSource, fromHz: number, toHz: number): [number, number] {
+    const binHz = s.sampleRateHz / s.fftSize;
+    const low = sourceLowHz(s);
+    const a = Math.min(Math.max(Math.floor((fromHz - low) / binHz), 0), s.fftSize - 1);
+    const b = Math.min(Math.max(Math.ceil((toHz - low) / binHz) - 1, a), s.fftSize - 1);
+    return [a, b];
+  }
+
+  function updateHold(line: SpectrumLine, s: SpectrumSource) {
+    if (!hold || hold.length !== s.fftSize) hold = new Float32Array(s.fftSize).fill(-Infinity);
+    const now = performance.now();
+    const fall = holdTime ? ((now - holdTime) / 1000) * holdDecayDbPerSecond : 0;
+    holdTime = now;
+    for (let k = 0; k < hold.length; k++) hold[k] -= fall;
+    const bins = line.levels.length;
+    const width = (line.endHz - line.startHz) / bins;
+    for (let i = 0; i < bins; i++) {
+      const db = line.dbOffset + line.levels[i] * line.dbStep;
+      const [a, b] = fftBinsBetween(s, line.startHz + i * width, line.startHz + (i + 1) * width);
+      for (let k = a; k <= b; k++) if (db > hold[k]) hold[k] = db;
+    }
+  }
+
+  /** The highest held level between two frequencies, in dB; -Infinity where nothing was seen. */
+  function holdBetween(s: SpectrumSource, fromHz: number, toHz: number) {
+    if (!hold) return -Infinity;
+    const [a, b] = fftBinsBetween(s, fromHz, toHz);
+    let max = -Infinity;
+    for (let k = a; k <= b; k++) if (hold[k] > max) max = hold[k];
+    return max;
   }
 
   function bins() {
@@ -125,7 +164,7 @@
     clearTimeout(viewTimer);
     const go = () => {
       const s = source;
-      if (!s || !socket || paused) return;
+      if (!s || !socket) return;
       socket.view({ source: s.id, startHz: viewStartHz, endHz: viewEndHz, bins: bins(), peak });
     };
     if (now) go();
@@ -142,7 +181,6 @@
     let start = Math.min(Math.max(startHz, low), high - span);
     viewStartHz = start;
     viewEndHz = start + span;
-    hold = null;
     dirty = true;
     sendView();
   }
@@ -276,12 +314,6 @@
     if (s) setView(sourceLowHz(s), sourceHighHz(s));
   }
 
-  function togglePause() {
-    paused = !paused;
-    if (paused) socket?.stop();
-    else sendView(true);
-  }
-
   function togglePeak() {
     peak = !peak;
     hold = null;
@@ -303,8 +335,16 @@
     levelsChanged();
   }
 
-  function levelsChanged() {
-    if (maxDb <= minDb) maxDb = minDb + 1;
+  function levelPercent(db: number) {
+    return ((db - levelFloorDb) / (levelCeilDb - levelFloorDb)) * 100;
+  }
+
+  /** Keeps the two levels apart; the thumb being dragged gives way, not the other one. */
+  function levelsChanged(moved: 'min' | 'max' = 'min') {
+    if (maxDb - minDb < levelMinGapDb) {
+      if (moved === 'max') maxDb = Math.min(minDb + levelMinGapDb, levelCeilDb);
+      if (maxDb - minDb < levelMinGapDb) minDb = maxDb - levelMinGapDb;
+    }
     try {
       localStorage.setItem(levelsStorageKey, JSON.stringify({ minDb, maxDb }));
     } catch {
@@ -426,16 +466,15 @@
       const to = viewStartHz + ((x + 1) / width) * span;
       trace[x] = levelBetween(line, from, to) ?? NaN;
     }
-    if (!hold || hold.length !== width) hold = new Float32Array(width).fill(-Infinity);
-    for (let x = 0; x < width; x++) if (trace[x] > hold[x]) hold[x] = trace[x];
 
     // Hold trace, then the live one filled with the waterfall's own colours.
     ctx.strokeStyle = 'rgba(255, 210, 90, 0.55)';
     ctx.beginPath();
     let pen = false;
     for (let x = 0; x < width; x++) {
-      if (!Number.isFinite(hold[x])) { pen = false; continue; }
-      const y = Math.max(0, Math.min(plotHeight, yOf(hold[x])));
+      const held = source ? holdBetween(source, viewStartHz + (x / width) * span, viewStartHz + ((x + 1) / width) * span) : -Infinity;
+      if (!Number.isFinite(held)) { pen = false; continue; }
+      const y = Math.max(0, Math.min(plotHeight, yOf(held)));
       if (pen) ctx.lineTo(x, y); else ctx.moveTo(x, y);
       pen = true;
     }
@@ -535,7 +574,6 @@
     waterfallCanvas.height = Math.max(1, Math.round(waterfallBox.clientHeight));
     plotCanvas.width = Math.max(1, Math.round(plotCanvas.clientWidth * dpr));
     plotCanvas.height = Math.round((plotCssHeight + axisCssHeight) * dpr);
-    hold = null;
     dirty = true;
     if (waterfallCanvas.width !== oldWidth) sendView();
   }
@@ -596,27 +634,16 @@
 <div class="spectrum-page">
   <header class="spectrum-toolbar">
     <a class="back-link" href="/airband/">← Airband</a>
-    <h1>Waterfall</h1>
     {#if sources.length > 1}
       <select value={sourceId} onchange={changeSource} aria-label="SDR">
         {#each sources as s (s.id)}
           <option value={s.id}>SDR {s.id} · {(s.centerHz / 1e6).toFixed(3)} MHz</option>
         {/each}
       </select>
-    {:else if source}
-      <span class="source-label">SDR {source.id} · {(source.centerHz / 1e6).toFixed(3)} MHz</span>
-    {/if}
-    {#if source}
-      <span class="muted" title="FFT size and the resolution of one FFT bin">
-        {source.fftSize.toLocaleString()}-pt · {(source.sampleRateHz / source.fftSize).toFixed(1)} Hz/bin
-      </span>
     {/if}
     <button type="button" class:active={peak} aria-pressed={peak} onclick={togglePeak}
       title="Each line shows the peak of its FFTs instead of their average. Catches short bursts.">
       Peak
-    </button>
-    <button type="button" class:active={paused} aria-pressed={paused} onclick={togglePause}>
-      {paused ? 'Resume' : 'Pause'}
     </button>
     <button type="button" onclick={resetZoom} title="Show the whole band">
       Full span
@@ -624,15 +651,17 @@
     <button type="button" onclick={() => { hold = null; dirty = true; }} title="Clear the yellow max-hold trace">
       Clear hold
     </button>
-    <label class="level">
-      Min <input type="range" min="-160" max="0" step="1" bind:value={minDb} oninput={levelsChanged} />
-      <span>{minDb} dB</span>
-    </label>
-    <label class="level">
-      Max <input type="range" min="-160" max="0" step="1" bind:value={maxDb} oninput={levelsChanged} />
-      <span>{maxDb} dB</span>
-    </label>
     <button type="button" onclick={autoLevels} title="Set the levels from the newest line">Auto</button>
+    <div class="levels" title="Levels of the waterfall's colours">
+      <span>{minDb} dB</span>
+      <div class="dual-range" style:--lo={`${levelPercent(minDb)}%`} style:--hi={`${levelPercent(maxDb)}%`}>
+        <input type="range" min={levelFloorDb} max={levelCeilDb} step="1" bind:value={minDb}
+          oninput={() => levelsChanged('min')} aria-label="Lowest level" />
+        <input type="range" min={levelFloorDb} max={levelCeilDb} step="1" bind:value={maxDb}
+          oninput={() => levelsChanged('max')} aria-label="Highest level" />
+      </div>
+      <span>{maxDb} dB</span>
+    </div>
     <label class="level" title="Volume of the channels you listen to">
       Vol. <input type="range" min="0" max="1" step="0.01" bind:value={playbackVolume} oninput={changeVolume} />
       <span>{Math.round(playbackVolume * 100)} %</span>
@@ -646,7 +675,6 @@
         ♪ {name} ×
       </button>
     {/each}
-    <span class="status">{status}{rateText ? ` · ${rateText}` : ''}</span>
   </header>
 
   {#if error}
@@ -656,7 +684,17 @@
   <canvas class="plot" bind:this={plotCanvas} style:height={`${plotCssHeight + axisCssHeight}px`}
     onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
     onpointerup={onPointerUp} onpointerleave={onPointerLeave}></canvas>
-  <div class="readout">{cursorText || 'Scroll to zoom, drag to pan, click a channel to listen.'}</div>
+  <div class="readout">
+    <span class="source-label" title="The SDR, its FFT size and the resolution of one FFT bin">
+      {#if source}
+        SDR {source.id} · {(source.centerHz / 1e6).toFixed(3)} MHz ·
+        {source.fftSize.toLocaleString()}-pt · {(source.sampleRateHz / source.fftSize).toFixed(1)} Hz/bin
+      {/if}
+    </span>
+    <span class="cursor-text">{cursorText || 'Scroll to zoom, drag to pan, click a channel to listen.'}</span>
+    <!-- Only problems are worth a word; a working connection shows just the rates. -->
+    <span class="status">{[status === 'Connected' ? '' : status, rateText].filter(Boolean).join(' · ')}</span>
+  </div>
   <div class="waterfall" bind:this={waterfallBox}>
     <canvas bind:this={waterfallCanvas}
       onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
@@ -687,11 +725,6 @@
     font-size: 13px;
   }
 
-  h1 {
-    margin: 0 6px 0 0;
-    font-size: 16px;
-  }
-
   .back-link {
     color: #9ee6b5;
     text-decoration: none;
@@ -710,9 +743,93 @@
     padding: 6px 10px;
   }
 
-  .muted,
   .source-label {
     color: #9fb0c0;
+  }
+
+  .levels {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .levels span {
+    color: #9ee6b5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .levels span:first-child {
+    min-width: 56px;
+    text-align: right;
+  }
+
+  .levels span:last-child {
+    min-width: 56px;
+  }
+
+  /* Two range inputs stacked on one track; only their thumbs take the pointer. */
+  .dual-range {
+    position: relative;
+    width: 180px;
+    height: 18px;
+  }
+
+  .dual-range::before {
+    content: '';
+    position: absolute;
+    /* The thumbs' centres stop 7px short of each end. */
+    left: 7px;
+    right: 7px;
+    top: 7px;
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, #3a4652 var(--lo), #7cf0a8 var(--lo), #7cf0a8 var(--hi), #3a4652 var(--hi));
+  }
+
+  .dual-range input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    border: 0;
+    background: none;
+    appearance: none;
+    -webkit-appearance: none;
+    pointer-events: none;
+  }
+
+  .dual-range input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    border: 2px solid #0a0d12;
+    border-radius: 50%;
+    background: #7cf0a8;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  .dual-range input::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border: 2px solid #0a0d12;
+    border-radius: 50%;
+    background: #7cf0a8;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  .dual-range input::-moz-range-track {
+    background: none;
+  }
+
+  .dual-range input:focus-visible::-webkit-slider-thumb {
+    outline: 2px solid #e8edf2;
+  }
+
+  .dual-range input:focus-visible::-moz-range-thumb {
+    outline: 2px solid #e8edf2;
   }
 
   .level {
@@ -728,7 +845,8 @@
   }
 
   .level span {
-    min-width: 56px;
+    /* Just wide enough for "100 %", so the AGC after it does not jump while dragging. */
+    min-width: 5.5ch;
     color: #9ee6b5;
     font-variant-numeric: tabular-nums;
   }
@@ -737,6 +855,8 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    /* Sits with the volume it belongs to. */
+    margin-left: -4px;
     color: #cbd5df;
   }
 
@@ -752,7 +872,6 @@
   }
 
   .status {
-    margin-left: auto;
     color: #7d8b99;
     font-variant-numeric: tabular-nums;
   }
@@ -769,7 +888,10 @@
     cursor: crosshair;
   }
 
+  /* The SDR at the start, what is under the cursor in the middle, the connection at the end. */
   .readout {
+    display: flex;
+    gap: 16px;
     height: 22px;
     padding: 3px 12px;
     font-size: 12px;
@@ -780,6 +902,14 @@
     white-space: nowrap;
     overflow: hidden;
     font-variant-numeric: tabular-nums;
+  }
+
+  .readout .cursor-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
   }
 
   .waterfall {
