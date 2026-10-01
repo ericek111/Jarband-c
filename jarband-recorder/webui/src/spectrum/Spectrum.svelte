@@ -29,7 +29,9 @@
   let maxDb = $state(-45);
   let status = $state('Connecting...');
   let rateText = $state('');
-  let cursorText = $state('');
+  /** What is under the cursor, one field per slot so the readout holds still while the mouse moves. */
+  type CursorReadout = { frequency: string; time: string; age: string; level: string; channel: string; station: string };
+  let cursor = $state<CursorReadout | null>(null);
   let error = $state('');
   let listening = $state<string[]>([]);
   let playbackVolume = $state(1);
@@ -522,7 +524,7 @@
   function updateCursor() {
     if (cursorX === null || !source) {
       cursorLine.style.display = 'none';
-      cursorText = '';
+      cursor = null;
       return;
     }
     cursorLine.style.display = 'block';
@@ -530,30 +532,29 @@
     const element = waterfallCanvas;
     const hz = frequencyAt(cursorX, element);
     const pixelHz = (viewEndHz - viewStartHz) / element.clientWidth;
-    const parts = [`${(hz / 1e6).toFixed(5)} MHz`];
+    const next: CursorReadout = {
+      frequency: `${(hz / 1e6).toFixed(5)} MHz`, time: '', age: '', level: '', channel: '', station: ''
+    };
     let line = latest;
     if (cursorY !== null && history.length > 0) {
       const age = Math.floor(cursorY);
       line = age < history.length ? history[(historyHead - age + history.length) % history.length] : null;
       if (line) {
-        const seconds = (Date.now() - line.unixMillis) / 1000;
-        parts.push(`${new Date(line.unixMillis).toLocaleTimeString()} (${seconds.toFixed(1)} s ago)`);
+        next.time = `${new Date(line.unixMillis).toISOString().slice(11, 19)}Z`;
+        next.age = `${((Date.now() - line.unixMillis) / 1000).toFixed(1)} s ago`;
       }
     }
     const level = line ? levelBetween(line, hz - pixelHz / 2, hz + pixelHz / 2) : null;
-    if (level !== null) parts.push(`${level.toFixed(1)} dB`);
+    if (level !== null) next.level = `${level.toFixed(1)} dB`;
     const channel = nearestChannel(hz);
     if (channel) {
       const offset = (hz - channel.frequencyHz) / 1000;
-      parts.push(`${channel.name} ${offset >= 0 ? '+' : ''}${offset.toFixed(2)} kHz`);
+      next.channel = `${channel.name} ${offset >= 0 ? '+' : '−'}${Math.abs(offset).toFixed(2)} kHz`;
     }
     const target = channelAtClick(cursorX, element);
-    if (target) {
-      const label = audioChannels.get(target.name)?.label;
-      parts.push(`${listening.includes(target.name) ? 'click to stop' : 'click to listen to'} ${target.name}`
-        + (label ? ` (${label})` : ''));
-    }
-    cursorText = parts.join('  ·  ');
+    // The station of the channel a click would play or stop.
+    if (target) next.station = audioChannels.get(target.name)?.label ?? '';
+    cursor = next;
   }
 
   function render() {
@@ -691,7 +692,18 @@
         {source.fftSize.toLocaleString()}-pt · {(source.sampleRateHz / source.fftSize).toFixed(1)} Hz/bin
       {/if}
     </span>
-    <span class="cursor-text">{cursorText || 'Scroll to zoom, drag to pan, click a channel to listen.'}</span>
+    {#if cursor}
+      <span class="cursor-text">
+        <span class="field field-frequency">{cursor.frequency}</span>
+        <span class="field field-time">{cursor.time}</span>
+        <span class="field field-age">{cursor.age}</span>
+        <span class="field field-level">{cursor.level}</span>
+        <span class="field field-channel">{cursor.channel}</span>
+        <span class="field field-station">{cursor.station}</span>
+      </span>
+    {:else}
+      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen.</span>
+    {/if}
     <!-- Only problems are worth a word; a working connection shows just the rates. -->
     <span class="status">{[status === 'Connected' ? '' : status, rateText].filter(Boolean).join(' · ')}</span>
   </div>
@@ -906,11 +918,28 @@
 
   .readout .cursor-text {
     flex: 1 1 auto;
+    display: flex;
+    justify-content: center;
+    gap: 2ch;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    text-align: center;
   }
+
+  /* Every field keeps its width whether or not it has a value, so nothing beside it moves.
+     Numbers sit to the right of their slot, so a changing digit count does not shift them either. */
+  .readout .field {
+    flex: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .readout .field-frequency { width: 13ch; text-align: right; }
+  .readout .field-time { width: 9ch; text-align: right; }
+  .readout .field-age { width: 10ch; text-align: right; color: #7d8b99; }
+  .readout .field-level { width: 9ch; text-align: right; }
+  .readout .field-channel { width: 22ch; }
+  .readout .field-station { width: 20ch; color: #9ee6b5; }
 
   .waterfall {
     position: relative;
