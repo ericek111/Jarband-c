@@ -505,6 +505,11 @@ button.live {
   min-width: 0;
 }
 
+/* Two columns once each still fits a mark on one line, never more; they read left to right, then down. */
+.marks-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(540px, calc(50% - 4px))), 1fr));
+}
+
 .mark-row {
   display: grid;
   grid-template-columns: minmax(150px, 1fr) auto minmax(0, 2fr) auto;

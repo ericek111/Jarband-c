@@ -1592,7 +1592,7 @@
         {#if marksLoaded && marks.length === 0}
           <span class="filter-empty">No marks yet</span>
         {/if}
-        <div class="history-list">
+        <div class="history-list marks-list">
           {#each marks as mark (mark.id)}
             <div class="mark-row">
               <div class="mark-channels">
