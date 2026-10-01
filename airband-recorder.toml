@@ -71,6 +71,11 @@ enabled = true
 host = "0.0.0.0"
 port = 8080
 recent_channel_limit = 32
+# A live waterfall of each SDR at /airband/spectrum.html. The FFT runs only while a browser has
+# the page open. Each line is a whole number of FFTs averaged together, so the rate is rounded.
+spectrum = true
+spectrum_fft_size = 262_144
+spectrum_lines_per_second = 20
 
 [vdl2]
 enabled = true

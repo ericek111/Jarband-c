@@ -46,6 +46,7 @@ import eu.lixko.jarband.swing.WaterfallPanel;
 import eu.lixko.jarband.recording.RecorderBank;
 import eu.lixko.jarband.web.AirbandWebServer;
 import eu.lixko.jarband.web.LiveAudioHub;
+import eu.lixko.jarband.web.LiveSpectrum;
 import eu.lixko.jsoapy.util.NativeUtils;
 
 public final class AirbandRecorder {
@@ -149,12 +150,28 @@ public final class AirbandRecorder {
                     stations.stations().size(), StationDirectory.DEFAULT_PATH);
         }
         LiveAudioHub liveAudio = new LiveAudioHub(mergedPlan, stations);
+        // One per SDR, indexed like the pipelines. Built here on the main thread because they plan
+        // their FFTs as they are built.
+        var spectra = new ArrayList<LiveSpectrum>(sdrCount);
+        if (config.webEnabled() && config.webSpectrum()) {
+            for (int s = 0; s < sdrCount; s++) {
+                SdrConfig sdr = sdrConfigs.get(s);
+                spectra.add(new LiveSpectrum(s, sdr.centerFrequencyHz(), sdr.sampleRateHz(),
+                        config.webSpectrumFftSize(), config.webSpectrumLinesPerSecond()));
+            }
+        }
         AirbandWebServer web = config.webEnabled()
                 ? new AirbandWebServer(config.webHost(), config.webPort(), config.webRecentChannelLimit(),
-                        config.outputDirectory(), liveAudio, config.opusSampleRateHz(), config.opusFrameMillis())
+                        config.outputDirectory(), liveAudio, config.opusSampleRateHz(), config.opusFrameMillis(),
+                        spectra)
                 : null;
         if (web != null) {
             System.out.printf("Airband web dashboard: http://%s:%d/airband/%n", config.webHost(), config.webPort());
+        }
+        if (!spectra.isEmpty()) {
+            System.out.printf(java.util.Locale.ROOT, "Airband web waterfall: http://%s:%d/airband/spectrum.html "
+                            + "(%,d-point FFT, %.1f lines/s)%n", config.webHost(), config.webPort(),
+                    config.webSpectrumFftSize(), spectra.get(0).linesPerSecond());
         }
 
         Vdl2Processor vdl2 = !config.vdl2Enabled() ? null
@@ -213,6 +230,7 @@ public final class AirbandRecorder {
         Thread vdl2Thread = null;
         Thread acarsThread = null;
         Thread iqStreamThread = null;
+        var spectrumThreads = new ArrayList<Thread>(spectra.size());
         try {
             if (web != null) {
                 web.start();
@@ -226,13 +244,18 @@ public final class AirbandRecorder {
             if (iqStreamWorker != null) {
                 iqStreamThread = Thread.ofPlatform().name("jarband-iq-stream").start(iqStreamWorker);
             }
+            for (LiveSpectrum spectrum : spectra) {
+                spectrumThreads.add(Thread.ofPlatform().name("jarband-spectrum-" + spectrum.index())
+                        .daemon(true).start(spectrum));
+            }
             for (int s = 0; s < sdrCount; s++) {
                 AirbandFrameProcessor.AudioSink sink = merger.sinkFor(s, merged.localToGlobal()[s]);
                 DebugWindow pipelineDebug = s == 0 ? debug : new DebugWindow(null, null, null);
                 Vdl2Worker pipelineVdl2 = s == 0 ? vdl2Worker : null;
                 AcarsWorker pipelineAcars = s == 0 ? acarsWorker : null;
                 IqTcpStreamWorker pipelineIq = s == 0 ? iqStreamWorker : null;
-                pipelines.get(s).start(sink, pipelineDebug, pipelineVdl2, pipelineAcars, pipelineIq);
+                pipelines.get(s).start(sink, pipelineDebug, pipelineVdl2, pipelineAcars, pipelineIq,
+                        spectra.isEmpty() ? null : spectra.get(s));
             }
 
             long lastStatusNanos = System.nanoTime();
@@ -251,6 +274,9 @@ public final class AirbandRecorder {
                 }
                 if (iqStreamWorker != null) {
                     iqStreamWorker.throwIfFailed();
+                }
+                for (LiveSpectrum spectrum : spectra) {
+                    spectrum.throwIfFailed();
                 }
                 if (anyDone) {
                     break;
@@ -279,6 +305,12 @@ public final class AirbandRecorder {
                     if (iqStreamWorker != null) {
                         System.out.println(iqStreamWorker.statusAndReset());
                     }
+                    for (LiveSpectrum spectrum : spectra) {
+                        String spectrumStatus = spectrum.statusAndReset();
+                        if (spectrumStatus != null) {
+                            System.out.println(spectrumStatus);
+                        }
+                    }
                 }
                 Thread.sleep(20);
             }
@@ -296,6 +328,9 @@ public final class AirbandRecorder {
             if (iqStreamWorker != null) {
                 iqStreamWorker.stop();
             }
+            for (LiveSpectrum spectrum : spectra) {
+                spectrum.stop();
+            }
             for (SdrPipeline pipeline : pipelines) {
                 pipeline.shutdown();
             }
@@ -310,6 +345,13 @@ public final class AirbandRecorder {
             if (iqStreamThread != null) {
                 iqStreamThread.interrupt();
                 iqStreamThread.join(1000);
+            }
+            for (Thread thread : spectrumThreads) {
+                thread.interrupt();
+                thread.join(1000);
+            }
+            for (LiveSpectrum spectrum : spectra) {
+                closeQuietly(spectrum);
             }
             closeQuietly(debug);
             closeQuietly(web);
@@ -379,9 +421,10 @@ public final class AirbandRecorder {
         }
 
         void start(AirbandFrameProcessor.AudioSink sink, DebugWindow debug,
-                   Vdl2Worker vdl2Worker, AcarsWorker acarsWorker, IqTcpStreamWorker iqStreamWorker) {
+                   Vdl2Worker vdl2Worker, AcarsWorker acarsWorker, IqTcpStreamWorker iqStreamWorker,
+                   LiveSpectrum spectrum) {
             this.channelizer = new ChannelizerWorker(captureQueue, channelizedQueue, pfb, preroll, debug,
-                    captureStats, vdl2Worker, acarsWorker, iqStreamWorker, rasterFrontEnd, voiceRing);
+                    captureStats, vdl2Worker, acarsWorker, iqStreamWorker, spectrum, rasterFrontEnd, voiceRing);
             captureThread = Thread.ofPlatform().name("jarband-capture-" + index).start(capture);
             channelizerThread = Thread.ofPlatform().name("jarband-channelizer-" + index).start(channelizer);
             processorThread = Thread.ofPlatform().name("jarband-process-" + index)
@@ -602,6 +645,8 @@ public final class AirbandRecorder {
         private final Vdl2Worker vdl2Worker;
         private final AcarsWorker acarsWorker;
         private final IqTcpStreamWorker iqStreamWorker;
+        /** Null when the browser waterfall is off. */
+        private final LiveSpectrum spectrum;
         private final RasterFrontEnd rasterFrontEnd;
         private final RasterVoiceRing voiceRing;
         /** One thread, so the bank's buffers stay single-owner and blocks keep their order. */
@@ -619,6 +664,7 @@ public final class AirbandRecorder {
                           Vdl2Worker vdl2Worker,
                           AcarsWorker acarsWorker,
                           IqTcpStreamWorker iqStreamWorker,
+                          LiveSpectrum spectrum,
                           RasterFrontEnd rasterFrontEnd,
                           RasterVoiceRing voiceRing) {
             this.rasterFrontEnd = rasterFrontEnd;
@@ -632,6 +678,7 @@ public final class AirbandRecorder {
             this.vdl2Worker = vdl2Worker;
             this.acarsWorker = acarsWorker;
             this.iqStreamWorker = iqStreamWorker;
+            this.spectrum = spectrum;
             this.pending = new ChannelizedFrame[
                     SoapyCaptureReader.OUTPUT_BLOCK_SAMPLES / pfb.branches() + 1];
         }
@@ -659,6 +706,9 @@ public final class AirbandRecorder {
                         Future<?> raster = submitRaster(block, frames);
                         if (iqStreamWorker != null) {
                             iqStreamWorker.submit(block.retain());
+                        }
+                        if (spectrum != null && spectrum.wanted()) {
+                            spectrum.submit(block.retain());
                         }
                         for (int i = 0; i < frames; i++) {
                             pending[i] = analyzer.execute(block, i, preroll);

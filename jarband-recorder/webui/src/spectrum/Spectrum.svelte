@@ -1,0 +1,804 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import {
+    SpectrumSocket,
+    type SourcesMessage,
+    type SpectrumChannel,
+    type SpectrumLine,
+    type SpectrumSource
+  } from './spectrumSocket';
+  import { TEXTURE_WIDTH, WaterfallGl, paletteRgb } from './waterfallGl';
+  import { AudioEngine } from '../lib/audio';
+  import type { Channel, OpusPacket, ServerMessage } from '../lib/types';
+  import { connectSocket, send } from '../lib/ws';
+
+  const levelsStorageKey = 'jarband.spectrum.levels';
+  // Shared with the main page, so both play at the same volume.
+  const playbackVolumeStorageKey = 'jarband.playbackVolume';
+  const plotCssHeight = 220;
+  const axisCssHeight = 22;
+
+  let sources = $state<SpectrumSource[]>([]);
+  let sourceId = $state(0);
+  let peak = $state(false);
+  let paused = $state(false);
+  let minDb = $state(-110);
+  let maxDb = $state(-45);
+  let status = $state('Connecting...');
+  let rateText = $state('');
+  let cursorText = $state('');
+  let error = $state('');
+  let listening = $state<string[]>([]);
+  let playbackVolume = $state(1);
+  let agcEnabled = $state(false);
+
+  let channels: SpectrumChannel[] = [];
+  let maxBins = TEXTURE_WIDTH;
+  let viewStartHz = 0;
+  let viewEndHz = 1;
+  let socket: SpectrumSocket | null = null;
+  let gl: WaterfallGl | null = null;
+  let plotCanvas: HTMLCanvasElement;
+  let waterfallCanvas: HTMLCanvasElement;
+  let waterfallBox: HTMLDivElement;
+  let cursorLine: HTMLDivElement;
+  let resizeObserver: ResizeObserver | null = null;
+
+  // Listening goes through the main page's audio socket and player: the same recorded channel audio
+  // its Listen button plays, which only flows while the channel's squelch is open.
+  const audio = new AudioEngine();
+  let audioSocket: WebSocket | null = null;
+  let audioChannels = new Map<string, Channel>();
+
+  // The rows the waterfall holds, newest at head, for reading a level back under the cursor.
+  let history: (SpectrumLine | null)[] = [];
+  let historyHead = -1;
+  let latest: SpectrumLine | null = null;
+  let hold: Float32Array | null = null;
+  let dbOffset = -160;
+  let dbStep = 0.625;
+  let dirty = true;
+  let frame = 0;
+  let viewTimer = 0;
+  let statsTimer = 0;
+  let linesThisSecond = 0;
+  let lastBytes = 0;
+  let cursorX: number | null = null;
+  let cursorY: number | null = null;
+  let drag: { x: number; startHz: number; endHz: number; moved: boolean } | null = null;
+
+  const source = $derived(sources.find(s => s.id === sourceId) ?? null);
+
+  function sourceLowHz(s: SpectrumSource) {
+    return s.centerHz - s.sampleRateHz / 2;
+  }
+
+  function sourceHighHz(s: SpectrumSource) {
+    return s.centerHz + s.sampleRateHz / 2;
+  }
+
+  function onSources(message: SourcesMessage) {
+    sources = message.sources;
+    channels = message.channels.slice().sort((a, b) => a.frequencyHz - b.frequencyHz);
+    maxBins = Math.min(message.maxBins, TEXTURE_WIDTH);
+    if (!sources.some(s => s.id === sourceId) && sources.length > 0) sourceId = sources[0].id;
+    if (sources.length === 0) {
+      error = 'The server has no waterfall. Set web.spectrum = true in the configuration.';
+      return;
+    }
+    resetSource();
+  }
+
+  function resetSource() {
+    const s = source;
+    if (!s) return;
+    viewStartHz = sourceLowHz(s);
+    viewEndHz = sourceHighHz(s);
+    gl?.clear();
+    history = new Array(gl?.texRows ?? 0).fill(null);
+    historyHead = -1;
+    latest = null;
+    hold = null;
+    sendView(true);
+    dirty = true;
+  }
+
+  function onLine(line: SpectrumLine) {
+    const s = source;
+    if (paused || !s || line.source !== s.id || !gl) return;
+    linesThisSecond++;
+    dbOffset = line.dbOffset;
+    dbStep = line.dbStep;
+    gl.push(line.levels, line.startHz - s.centerHz, line.endHz - s.centerHz);
+    historyHead = (historyHead + 1) % history.length;
+    history[historyHead] = line;
+    latest = line;
+    dirty = true;
+  }
+
+  function bins() {
+    return Math.max(16, Math.min(waterfallCanvas?.width ?? 1024, maxBins));
+  }
+
+  /** Tells the server what to send, a little after the last change so a drag is not a flood. */
+  function sendView(now = false) {
+    clearTimeout(viewTimer);
+    const go = () => {
+      const s = source;
+      if (!s || !socket || paused) return;
+      socket.view({ source: s.id, startHz: viewStartHz, endHz: viewEndHz, bins: bins(), peak });
+    };
+    if (now) go();
+    else viewTimer = window.setTimeout(go, 60);
+  }
+
+  function setView(startHz: number, endHz: number) {
+    const s = source;
+    if (!s) return;
+    const low = sourceLowHz(s);
+    const high = sourceHighHz(s);
+    const minSpan = (s.sampleRateHz / s.fftSize) * 32;
+    let span = Math.min(Math.max(endHz - startHz, minSpan), high - low);
+    let start = Math.min(Math.max(startHz, low), high - span);
+    viewStartHz = start;
+    viewEndHz = start + span;
+    hold = null;
+    dirty = true;
+    sendView();
+  }
+
+  function frequencyAt(cssX: number, element: HTMLElement) {
+    return viewStartHz + (cssX / element.clientWidth) * (viewEndHz - viewStartHz);
+  }
+
+  function onWheel(event: WheelEvent) {
+    event.preventDefault();
+    const element = event.currentTarget as HTMLElement;
+    const anchor = frequencyAt(event.offsetX, element);
+    const factor = Math.exp(event.deltaY * (event.deltaMode === 1 ? 0.05 : 0.0015));
+    setView(anchor - (anchor - viewStartHz) * factor, anchor + (viewEndHz - anchor) * factor);
+  }
+
+  function onPointerDown(event: PointerEvent) {
+    if (event.button !== 0 && event.button !== 1) return;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    drag = { x: event.clientX, startHz: viewStartHz, endHz: viewEndHz, moved: false };
+  }
+
+  function onPointerMove(event: PointerEvent) {
+    const element = event.currentTarget as HTMLElement;
+    cursorX = event.offsetX;
+    cursorY = element === waterfallCanvas ? event.offsetY : null;
+    if (drag) {
+      const dx = event.clientX - drag.x;
+      if (Math.abs(dx) > 2) drag.moved = true;
+      const shift = (dx / element.clientWidth) * (drag.endHz - drag.startHz);
+      setView(drag.startHz - shift, drag.endHz - shift);
+    }
+    dirty = true;
+  }
+
+  function onPointerUp(event: PointerEvent) {
+    const clicked = drag && !drag.moved;
+    drag = null;
+    if (clicked) toggleListenAt(event.offsetX, event.currentTarget as HTMLElement);
+  }
+
+  /** The channel a click means: the nearest one, if it is within half a channel or a few pixels. */
+  function channelAtClick(cssX: number, element: HTMLElement): SpectrumChannel | null {
+    const hz = frequencyAt(cssX, element);
+    const tolerance = Math.max(4_200, (6 * (viewEndHz - viewStartHz)) / element.clientWidth);
+    let best: SpectrumChannel | null = null;
+    for (const channel of channels) {
+      const distance = Math.abs(channel.frequencyHz - hz);
+      if (distance <= tolerance && (!best || distance < Math.abs(best.frequencyHz - hz))) best = channel;
+    }
+    return best;
+  }
+
+  function toggleListenAt(cssX: number, element: HTMLElement) {
+    const channel = channelAtClick(cssX, element);
+    if (channel) toggleListen(channel.name);
+  }
+
+  function toggleListen(name: string) {
+    try {
+      audio.ensure();
+    } catch (e) {
+      status = e instanceof Error ? e.message : String(e);
+      return;
+    }
+    if (listening.includes(name)) {
+      listening = listening.filter(n => n !== name);
+      send(audioSocket, { type: 'unsubscribe_live', channels: [name] });
+      audio.flush(name);
+    } else {
+      listening = [...listening, name];
+      send(audioSocket, { type: 'subscribe_live', channels: [name] });
+    }
+    dirty = true;
+  }
+
+  function handleAudioMessage(message: ServerMessage) {
+    switch (message.type) {
+      case 'channels':
+        audioChannels = new Map(message.channels.map(c => [c.name, c]));
+        // A fresh list follows every (re)connect, and a new connection starts with no subscriptions.
+        if (listening.length) send(audioSocket, { type: 'subscribe_live', channels: listening });
+        dirty = true;
+        break;
+      case 'activity':
+        audioChannels.set(message.channel.name, message.channel);
+        dirty = true;
+        break;
+      case 'error':
+        status = `Audio: ${message.message}`;
+        break;
+    }
+  }
+
+  function handleAudioPacket(packet: OpusPacket) {
+    if (!listening.includes(packet.channelName)) return;
+    try {
+      audio.enqueue(packet, null);
+    } catch (e) {
+      status = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  function changeVolume() {
+    audio.setVolume(playbackVolume);
+    try {
+      localStorage.setItem(playbackVolumeStorageKey, String(playbackVolume));
+    } catch {
+      // Storage can be unavailable in private browser windows.
+    }
+  }
+
+  function changeAgc() {
+    audio.setAgcEnabled(agcEnabled);
+  }
+
+  function channelTitle(name: string) {
+    const channel = audioChannels.get(name);
+    return [channel?.label, channel?.callsign].filter(Boolean).join(' · ') || name;
+  }
+
+  function onPointerLeave() {
+    if (drag) return;
+    cursorX = null;
+    cursorY = null;
+    dirty = true;
+  }
+
+  function resetZoom() {
+    const s = source;
+    if (s) setView(sourceLowHz(s), sourceHighHz(s));
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (paused) socket?.stop();
+    else sendView(true);
+  }
+
+  function togglePeak() {
+    peak = !peak;
+    hold = null;
+    sendView(true);
+  }
+
+  function changeSource(event: Event) {
+    sourceId = Number((event.currentTarget as HTMLSelectElement).value);
+    resetSource();
+  }
+
+  function autoLevels() {
+    if (!latest) return;
+    const values = Array.from(latest.levels).sort((a, b) => a - b);
+    const floor = latest.dbOffset + values[Math.floor(values.length * 0.2)] * latest.dbStep;
+    const top = latest.dbOffset + values[values.length - 1] * latest.dbStep;
+    minDb = Math.round(floor - 6);
+    maxDb = Math.round(Math.max(top + 3, minDb + 20));
+    levelsChanged();
+  }
+
+  function levelsChanged() {
+    if (maxDb <= minDb) maxDb = minDb + 1;
+    try {
+      localStorage.setItem(levelsStorageKey, JSON.stringify({ minDb, maxDb }));
+    } catch {
+      // Private windows may refuse; the levels then just do not survive a reload.
+    }
+    dirty = true;
+  }
+
+  function formatMhz(hz: number, span: number) {
+    const decimals = span < 20_000 ? 5 : span < 200_000 ? 4 : 3;
+    return (hz / 1e6).toFixed(Math.max(decimals, 3));
+  }
+
+  function tickStep(span: number, width: number) {
+    const target = span / Math.max(1, width / 110);
+    const power = Math.pow(10, Math.floor(Math.log10(target)));
+    for (const m of [1, 2, 2.5, 5, 10]) {
+      if (m * power >= target) return m * power;
+    }
+    return 10 * power;
+  }
+
+  /** The loudest level of a line between two frequencies, in dB, or null outside the line. */
+  function levelBetween(line: SpectrumLine, fromHz: number, toHz: number): number | null {
+    const bins = line.levels.length;
+    const width = (line.endHz - line.startHz) / bins;
+    let a = Math.floor((fromHz - line.startHz) / width);
+    let b = Math.ceil((toHz - line.startHz) / width) - 1;
+    if (b < 0 || a >= bins) return null;
+    a = Math.max(a, 0);
+    b = Math.max(a, Math.min(b, bins - 1));
+    let max = 0;
+    for (let i = a; i <= b; i++) if (line.levels[i] > max) max = line.levels[i];
+    return line.dbOffset + max * line.dbStep;
+  }
+
+  function nearestChannel(hz: number): SpectrumChannel | null {
+    let best: SpectrumChannel | null = null;
+    for (const channel of channels) {
+      if (Math.abs(channel.frequencyHz - hz) <= 12_500
+        && (!best || Math.abs(channel.frequencyHz - hz) < Math.abs(best.frequencyHz - hz))) {
+        best = channel;
+      }
+    }
+    return best;
+  }
+
+  function drawPlot() {
+    const ctx = plotCanvas.getContext('2d');
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    const width = plotCanvas.width;
+    const height = plotCanvas.height;
+    const axis = axisCssHeight * dpr;
+    const plotHeight = height - axis;
+    const span = viewEndHz - viewStartHz;
+    ctx.fillStyle = '#0a0d12';
+    ctx.fillRect(0, 0, width, height);
+    ctx.font = `${11 * dpr}px system-ui, sans-serif`;
+    ctx.lineWidth = 1;
+
+    // Level grid.
+    const yOf = (db: number) => plotHeight * (1 - (db - minDb) / (maxDb - minDb));
+    const dbStepGrid = (maxDb - minDb) > 60 ? 20 : 10;
+    ctx.strokeStyle = '#1c2530';
+    ctx.fillStyle = '#7d8b99';
+    ctx.textBaseline = 'middle';
+    for (let db = Math.ceil(minDb / dbStepGrid) * dbStepGrid; db <= maxDb; db += dbStepGrid) {
+      const y = Math.round(yOf(db)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+      ctx.fillText(`${db} dB`, 4 * dpr, y - 7 * dpr);
+    }
+
+    // Frequency grid and axis.
+    const step = tickStep(span, width / dpr);
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'center';
+    for (let hz = Math.ceil(viewStartHz / step) * step; hz <= viewEndHz; hz += step) {
+      const x = Math.round(((hz - viewStartHz) / span) * width) + 0.5;
+      ctx.strokeStyle = '#1c2530';
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, plotHeight);
+      ctx.stroke();
+      ctx.fillStyle = '#9fb0c0';
+      ctx.fillText(formatMhz(hz, span), x, plotHeight + 5 * dpr);
+    }
+    ctx.textAlign = 'left';
+
+    // Channel marks, named when there is room.
+    const visible = channels.filter(c => c.frequencyHz >= viewStartHz && c.frequencyHz <= viewEndHz);
+    const spacing = visible.length > 1 ? width / visible.length : width;
+    ctx.textBaseline = 'top';
+    for (const channel of visible) {
+      const x = Math.round(((channel.frequencyHz - viewStartHz) / span) * width) + 0.5;
+      const heard = listening.includes(channel.name);
+      const open = audioChannels.get(channel.name)?.active ?? false;
+      if (!heard && !open && spacing <= 6 * dpr) continue;
+      ctx.strokeStyle = heard ? 'rgba(124, 240, 168, 0.75)' : open ? 'rgba(255, 210, 90, 0.8)' : 'rgba(79, 163, 217, 0.35)';
+      ctx.fillStyle = heard ? '#7cf0a8' : open ? '#ffd25a' : '#4fa3d9';
+      ctx.lineWidth = heard ? 2 * dpr : 1;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      // A channel being listened to gets a line down the whole plot.
+      ctx.lineTo(x, heard ? plotHeight : 8 * dpr);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+      if (heard || open || spacing > 48 * dpr) ctx.fillText(channel.name, x + 3 * dpr, 2 * dpr);
+    }
+
+    if (!latest) return;
+    const line = latest;
+    const trace = new Float32Array(width);
+    for (let x = 0; x < width; x++) {
+      const from = viewStartHz + (x / width) * span;
+      const to = viewStartHz + ((x + 1) / width) * span;
+      trace[x] = levelBetween(line, from, to) ?? NaN;
+    }
+    if (!hold || hold.length !== width) hold = new Float32Array(width).fill(-Infinity);
+    for (let x = 0; x < width; x++) if (trace[x] > hold[x]) hold[x] = trace[x];
+
+    // Hold trace, then the live one filled with the waterfall's own colours.
+    ctx.strokeStyle = 'rgba(255, 210, 90, 0.55)';
+    ctx.beginPath();
+    let pen = false;
+    for (let x = 0; x < width; x++) {
+      if (!Number.isFinite(hold[x])) { pen = false; continue; }
+      const y = Math.max(0, Math.min(plotHeight, yOf(hold[x])));
+      if (pen) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      pen = true;
+    }
+    ctx.stroke();
+
+    const gradient = ctx.createLinearGradient(0, plotHeight, 0, 0);
+    for (let i = 0; i <= 8; i++) {
+      const [r, g, b] = paletteRgb(i / 8);
+      gradient.addColorStop(i / 8, `rgba(${r}, ${g}, ${b}, 0.55)`);
+    }
+    ctx.fillStyle = gradient;
+    ctx.strokeStyle = '#e8f1fa';
+    ctx.beginPath();
+    pen = false;
+    let runStart = 0;
+    const closeRun = (end: number) => {
+      ctx.lineTo(end, plotHeight);
+      ctx.lineTo(runStart, plotHeight);
+      ctx.closePath();
+    };
+    for (let x = 0; x < width; x++) {
+      if (Number.isNaN(trace[x])) {
+        if (pen) closeRun(x - 1);
+        pen = false;
+        continue;
+      }
+      const y = Math.max(0, Math.min(plotHeight, yOf(trace[x])));
+      if (!pen) { runStart = x; ctx.moveTo(x, plotHeight); ctx.lineTo(x, y); }
+      else ctx.lineTo(x, y);
+      pen = true;
+    }
+    if (pen) closeRun(width - 1);
+    ctx.fill();
+    ctx.beginPath();
+    pen = false;
+    for (let x = 0; x < width; x++) {
+      if (Number.isNaN(trace[x])) { pen = false; continue; }
+      const y = Math.max(0, Math.min(plotHeight, yOf(trace[x])));
+      if (pen) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      pen = true;
+    }
+    ctx.stroke();
+  }
+
+  function updateCursor() {
+    if (cursorX === null || !source) {
+      cursorLine.style.display = 'none';
+      cursorText = '';
+      return;
+    }
+    cursorLine.style.display = 'block';
+    cursorLine.style.left = `${cursorX}px`;
+    const element = waterfallCanvas;
+    const hz = frequencyAt(cursorX, element);
+    const pixelHz = (viewEndHz - viewStartHz) / element.clientWidth;
+    const parts = [`${(hz / 1e6).toFixed(5)} MHz`];
+    let line = latest;
+    if (cursorY !== null && history.length > 0) {
+      const age = Math.floor(cursorY);
+      line = age < history.length ? history[(historyHead - age + history.length) % history.length] : null;
+      if (line) {
+        const seconds = (Date.now() - line.unixMillis) / 1000;
+        parts.push(`${new Date(line.unixMillis).toLocaleTimeString()} (${seconds.toFixed(1)} s ago)`);
+      }
+    }
+    const level = line ? levelBetween(line, hz - pixelHz / 2, hz + pixelHz / 2) : null;
+    if (level !== null) parts.push(`${level.toFixed(1)} dB`);
+    const channel = nearestChannel(hz);
+    if (channel) {
+      const offset = (hz - channel.frequencyHz) / 1000;
+      parts.push(`${channel.name} ${offset >= 0 ? '+' : ''}${offset.toFixed(2)} kHz`);
+    }
+    const target = channelAtClick(cursorX, element);
+    if (target) {
+      const label = audioChannels.get(target.name)?.label;
+      parts.push(`${listening.includes(target.name) ? 'click to stop' : 'click to listen to'} ${target.name}`
+        + (label ? ` (${label})` : ''));
+    }
+    cursorText = parts.join('  ·  ');
+  }
+
+  function render() {
+    frame = requestAnimationFrame(render);
+    if (!dirty || !gl || !source) return;
+    dirty = false;
+    gl.draw(viewStartHz - source.centerHz, viewEndHz - source.centerHz, minDb, maxDb, dbOffset, dbStep);
+    drawPlot();
+    updateCursor();
+  }
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const oldWidth = waterfallCanvas.width;
+    // One waterfall row per CSS pixel, so it scrolls at the same speed on every screen; the width
+    // follows device pixels, so the server sends as many bins as the screen can show.
+    waterfallCanvas.width = Math.max(1, Math.round(waterfallBox.clientWidth * dpr));
+    waterfallCanvas.height = Math.max(1, Math.round(waterfallBox.clientHeight));
+    plotCanvas.width = Math.max(1, Math.round(plotCanvas.clientWidth * dpr));
+    plotCanvas.height = Math.round((plotCssHeight + axisCssHeight) * dpr);
+    hold = null;
+    dirty = true;
+    if (waterfallCanvas.width !== oldWidth) sendView();
+  }
+
+  onMount(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(levelsStorageKey) ?? 'null');
+      if (saved && Number.isFinite(saved.minDb) && Number.isFinite(saved.maxDb)) {
+        minDb = saved.minDb;
+        maxDb = saved.maxDb;
+      }
+    } catch {
+      // No stored levels; keep the defaults.
+    }
+    try {
+      gl = new WaterfallGl(waterfallCanvas);
+      history = new Array(gl.texRows).fill(null);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      return;
+    }
+    resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(waterfallBox);
+    resizeObserver.observe(plotCanvas);
+    resize();
+    socket = new SpectrumSocket(onSources, onLine, text => (status = text));
+    try {
+      const stored = Number(localStorage.getItem(playbackVolumeStorageKey));
+      if (localStorage.getItem(playbackVolumeStorageKey) !== null && Number.isFinite(stored)) {
+        playbackVolume = Math.min(Math.max(stored, 0), 1);
+      }
+    } catch {
+      // Keep full volume.
+    }
+    audio.setVolume(playbackVolume);
+    audio.setAgcEnabled(agcEnabled);
+    connectSocket(handleAudioMessage, handleAudioPacket, () => {}, () => {}, next => (audioSocket = next));
+    statsTimer = window.setInterval(() => {
+      const bytes = socket?.bytesReceived ?? 0;
+      rateText = `${linesThisSecond} lines/s · ${((bytes - lastBytes) / 1024).toFixed(0)} KiB/s`;
+      lastBytes = bytes;
+      linesThisSecond = 0;
+    }, 1000);
+    frame = requestAnimationFrame(render);
+  });
+
+  onDestroy(() => {
+    cancelAnimationFrame(frame);
+    clearInterval(statsTimer);
+    clearTimeout(viewTimer);
+    resizeObserver?.disconnect();
+    socket?.close();
+    // connectSocket reconnects on close; leaving the page ends it anyway.
+    audioSocket?.close();
+  });
+</script>
+
+<div class="spectrum-page">
+  <header class="spectrum-toolbar">
+    <a class="back-link" href="/airband/">← Airband</a>
+    <h1>Waterfall</h1>
+    {#if sources.length > 1}
+      <select value={sourceId} onchange={changeSource} aria-label="SDR">
+        {#each sources as s (s.id)}
+          <option value={s.id}>SDR {s.id} · {(s.centerHz / 1e6).toFixed(3)} MHz</option>
+        {/each}
+      </select>
+    {:else if source}
+      <span class="source-label">SDR {source.id} · {(source.centerHz / 1e6).toFixed(3)} MHz</span>
+    {/if}
+    {#if source}
+      <span class="muted" title="FFT size and the resolution of one FFT bin">
+        {source.fftSize.toLocaleString()}-pt · {(source.sampleRateHz / source.fftSize).toFixed(1)} Hz/bin
+      </span>
+    {/if}
+    <button type="button" class:active={peak} aria-pressed={peak} onclick={togglePeak}
+      title="Each line shows the peak of its FFTs instead of their average. Catches short bursts.">
+      Peak
+    </button>
+    <button type="button" class:active={paused} aria-pressed={paused} onclick={togglePause}>
+      {paused ? 'Resume' : 'Pause'}
+    </button>
+    <button type="button" onclick={resetZoom} title="Show the whole band">
+      Full span
+    </button>
+    <button type="button" onclick={() => { hold = null; dirty = true; }} title="Clear the yellow max-hold trace">
+      Clear hold
+    </button>
+    <label class="level">
+      Min <input type="range" min="-160" max="0" step="1" bind:value={minDb} oninput={levelsChanged} />
+      <span>{minDb} dB</span>
+    </label>
+    <label class="level">
+      Max <input type="range" min="-160" max="0" step="1" bind:value={maxDb} oninput={levelsChanged} />
+      <span>{maxDb} dB</span>
+    </label>
+    <button type="button" onclick={autoLevels} title="Set the levels from the newest line">Auto</button>
+    <label class="level" title="Volume of the channels you listen to">
+      Vol. <input type="range" min="0" max="1" step="0.01" bind:value={playbackVolume} oninput={changeVolume} />
+      <span>{Math.round(playbackVolume * 100)} %</span>
+    </label>
+    <label class="agc" title="Normalize output volume independently per channel">
+      <input type="checkbox" bind:checked={agcEnabled} onchange={changeAgc} /> AGC
+    </label>
+    {#each listening as name (name)}
+      <button type="button" class="listening" title={`${channelTitle(name)} -- click to stop`}
+        onclick={() => toggleListen(name)}>
+        ♪ {name} ×
+      </button>
+    {/each}
+    <span class="status">{status}{rateText ? ` · ${rateText}` : ''}</span>
+  </header>
+
+  {#if error}
+    <p class="spectrum-error">{error}</p>
+  {/if}
+
+  <canvas class="plot" bind:this={plotCanvas} style:height={`${plotCssHeight + axisCssHeight}px`}
+    onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
+    onpointerup={onPointerUp} onpointerleave={onPointerLeave}></canvas>
+  <div class="readout">{cursorText || 'Scroll to zoom, drag to pan, click a channel to listen.'}</div>
+  <div class="waterfall" bind:this={waterfallBox}>
+    <canvas bind:this={waterfallCanvas}
+      onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
+      onpointerup={onPointerUp} onpointerleave={onPointerLeave}></canvas>
+    <div class="cursor" bind:this={cursorLine}></div>
+  </div>
+</div>
+
+<style>
+  :global(html), :global(body) {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .spectrum-page {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+
+  .spectrum-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid #222c36;
+    font-size: 13px;
+  }
+
+  h1 {
+    margin: 0 6px 0 0;
+    font-size: 16px;
+  }
+
+  .back-link {
+    color: #9ee6b5;
+    text-decoration: none;
+  }
+
+  select {
+    border: 1px solid #3a4652;
+    border-radius: 6px;
+    background: #151a21;
+    color: #e8edf2;
+    padding: 6px 8px;
+    font: inherit;
+  }
+
+  button {
+    padding: 6px 10px;
+  }
+
+  .muted,
+  .source-label {
+    color: #9fb0c0;
+  }
+
+  .level {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #cbd5df;
+  }
+
+  .level input {
+    width: 120px;
+    accent-color: #7cf0a8;
+  }
+
+  .level span {
+    min-width: 56px;
+    color: #9ee6b5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .agc {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #cbd5df;
+  }
+
+  .agc input {
+    min-height: 0;
+    accent-color: #7cf0a8;
+  }
+
+  button.listening {
+    background: #175f40;
+    border-color: #2fbe75;
+    color: #effff5;
+  }
+
+  .status {
+    margin-left: auto;
+    color: #7d8b99;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .spectrum-error {
+    margin: 8px 12px;
+    color: #ff8a80;
+  }
+
+  canvas {
+    display: block;
+    width: 100%;
+    touch-action: none;
+    cursor: crosshair;
+  }
+
+  .readout {
+    height: 22px;
+    padding: 3px 12px;
+    font-size: 12px;
+    color: #cbd5df;
+    background: #0a0d12;
+    border-top: 1px solid #1c2530;
+    border-bottom: 1px solid #1c2530;
+    white-space: nowrap;
+    overflow: hidden;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .waterfall {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .waterfall canvas {
+    height: 100%;
+  }
+
+  .cursor {
+    display: none;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: rgba(255, 255, 255, 0.45);
+    pointer-events: none;
+  }
+</style>

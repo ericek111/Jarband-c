@@ -209,6 +209,19 @@ button.active {
   color: #effff5;
 }
 
+.page-link {
+  border: 1px solid #3a4652;
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: #e8edf2;
+  text-decoration: none;
+}
+
+.page-link:hover {
+  background: #202833;
+  border-color: #5c6c7f;
+}
+
 .split-button {
   display: grid;
   grid-template-columns: 1fr 38px;

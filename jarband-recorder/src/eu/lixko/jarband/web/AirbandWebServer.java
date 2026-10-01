@@ -36,6 +36,7 @@ public final class AirbandWebServer implements AutoCloseable {
     private static final Pattern TYPE = Pattern.compile("\"type\"\\s*:\\s*\"([^\"]+)\"");
     private static final Pattern CHANNELS = Pattern.compile("\"channels\"\\s*:\\s*\\[(.*?)]", Pattern.DOTALL);
     private static final Pattern STRING = Pattern.compile("\"((?:[^\"\\\\]|\\\\.)*)\"");
+    private static final Pattern PEAK = Pattern.compile("\"peak\"\\s*:\\s*(true|false)");
 
     private final Undertow undertow;
     private final LiveAudioHub hub;
@@ -46,10 +47,13 @@ public final class AirbandWebServer implements AutoCloseable {
     private final int opusSampleRateHz;
     private final int opusFrameMillis;
     private final Path runtimeJar = runtimeJarPath();
+    private final List<LiveSpectrum> spectra;
 
     public AirbandWebServer(String host, int port, int recentChannelLimit, Path outputDir,
-                            LiveAudioHub hub, int opusSampleRateHz, int opusFrameMillis) {
+                            LiveAudioHub hub, int opusSampleRateHz, int opusFrameMillis,
+                            List<LiveSpectrum> spectra) {
         this.hub = hub;
+        this.spectra = List.copyOf(spectra);
         this.outputDir = outputDir;
         this.opusSampleRateHz = opusSampleRateHz;
         this.opusFrameMillis = opusFrameMillis;
@@ -66,6 +70,7 @@ public final class AirbandWebServer implements AutoCloseable {
         this.recentChannelLimit = recentChannelLimit;
         HttpHandler routes = Handlers.path()
                 .addExactPath("/airband/ws", Handlers.websocket(new Callback()))
+                .addExactPath("/airband/spectrum/ws", Handlers.websocket(new SpectrumCallback()))
                 .addExactPath("/airband/api/recording-files", this::recordingFilesResource)
                 .addExactPath("/airband/api/marks", this::marksResource)
                 .addPrefixPath("/airband/recordings", this::recordingResource)
@@ -351,6 +356,105 @@ public final class AirbandWebServer implements AutoCloseable {
                 error(channel, e.getMessage());
             }
         }
+    }
+
+    /**
+     * The waterfall's socket. It is separate from the audio socket so that a slow waterfall
+     * cannot hold up audio, and a viewer watches one SDR at a time.
+     */
+    private final class SpectrumCallback implements WebSocketConnectionCallback {
+        @Override
+        public void onConnect(WebSocketHttpExchange exchange, WebSocketChannel channel) {
+            var receiver = new SpectrumReceiver();
+            channel.getReceiveSetter().set(receiver);
+            channel.addCloseTask(ch -> receiver.detach());
+            channel.resumeReceives();
+            sendText(channel, spectrumSourcesJson());
+        }
+    }
+
+    private final class SpectrumReceiver extends AbstractReceiveListener {
+        private LiveSpectrum spectrum;
+        private LiveSpectrum.Viewer viewer;
+
+        @Override
+        protected synchronized void onFullTextMessage(WebSocketChannel channel, BufferedTextMessage message) {
+            String json = message.getData();
+            try {
+                switch (type(json)) {
+                    case "view" -> {
+                        int index = (int) number(json, "source");
+                        if (index < 0 || index >= spectra.size()) {
+                            throw new IllegalArgumentException("No such SDR: " + index);
+                        }
+                        LiveSpectrum wanted = spectra.get(index);
+                        if (wanted != spectrum) {
+                            detach();
+                            spectrum = wanted;
+                            viewer = wanted.addViewer(channel);
+                        }
+                        Matcher peak = PEAK.matcher(json);
+                        viewer.setView(number(json, "startHz"), number(json, "endHz"),
+                                (int) number(json, "bins"), peak.find() && peak.group(1).equals("true"));
+                    }
+                    case "stop" -> detach();
+                    default -> error(channel, "Unknown command");
+                }
+            } catch (Exception e) {
+                error(channel, e.getMessage());
+            }
+        }
+
+        @Override
+        protected void onError(WebSocketChannel channel, Throwable error) {
+            detach();
+        }
+
+        @Override
+        protected void onClose(WebSocketChannel webSocketChannel, StreamSourceFrameChannel channel) {
+            detach();
+        }
+
+        synchronized void detach() {
+            if (spectrum != null) {
+                spectrum.removeViewer(viewer);
+            }
+            spectrum = null;
+            viewer = null;
+        }
+    }
+
+    private String spectrumSourcesJson() {
+        StringBuilder json = new StringBuilder(4096);
+        json.append("{\"type\":\"spectrum_sources\",\"sources\":[");
+        for (int i = 0; i < spectra.size(); i++) {
+            LiveSpectrum spectrum = spectra.get(i);
+            if (i > 0) json.append(',');
+            json.append("{\"id\":").append(spectrum.index())
+                    .append(",\"centerHz\":").append(Math.round(spectrum.centerHz()))
+                    .append(",\"sampleRateHz\":").append(Math.round(spectrum.sampleRateHz()))
+                    .append(",\"fftSize\":").append(spectrum.fftSize())
+                    .append(",\"linesPerSecond\":")
+                    .append(String.format(java.util.Locale.ROOT, "%.3f", spectrum.linesPerSecond()))
+                    .append('}');
+        }
+        json.append("],\"maxBins\":").append(LiveSpectrum.MAX_BINS).append(",\"channels\":[");
+        int count = 0;
+        for (var channel : hub.channels()) {
+            if (count++ > 0) json.append(',');
+            json.append("{\"name\":\"").append(LiveAudioHub.escape(channel.name()))
+                    .append("\",\"frequencyHz\":").append(Math.round(channel.frequencyHz())).append('}');
+        }
+        json.append("]}");
+        return json.toString();
+    }
+
+    private static double number(String json, String key) {
+        Matcher matcher = Pattern.compile("\"" + key + "\"\\s*:\\s*(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)").matcher(json);
+        if (!matcher.find()) {
+            throw new IllegalArgumentException("Missing " + key);
+        }
+        return Double.parseDouble(matcher.group(1));
     }
 
     private static String type(String json) {

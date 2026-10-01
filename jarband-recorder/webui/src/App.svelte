@@ -1381,6 +1381,8 @@
           onclick={toggleWideView}>
           Wide
         </button>
+        <a class="page-link" href="/airband/spectrum.html" target="_blank" rel="noopener"
+          title="Live waterfall of the whole band">Waterfall</a>
       </div>
       <div class="status">{status}</div>
     </div>
