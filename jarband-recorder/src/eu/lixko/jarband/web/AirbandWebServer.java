@@ -2,6 +2,7 @@ package eu.lixko.jarband.web;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -169,6 +170,11 @@ public final class AirbandWebServer implements AutoCloseable {
     }
 
     private void recordingResource(HttpServerExchange exchange) throws IOException {
+        if (exchange.isInIoThread()) {
+            // The file is streamed with blocking reads, which must not run on an IO thread.
+            exchange.dispatch(this::recordingResource);
+            return;
+        }
         String relative = exchange.getRelativePath();
         if (relative.startsWith("/")) {
             relative = relative.substring(1);
@@ -191,18 +197,22 @@ public final class AirbandWebServer implements AutoCloseable {
         if (range != null && range.startsWith("bytes=")) {
             String spec = range.substring("bytes=".length());
             int dash = spec.indexOf('-');
-            if (dash >= 0) {
-                String startText = spec.substring(0, dash);
-                String endText = spec.substring(dash + 1);
-                if (startText.isBlank() && !endText.isBlank()) {
-                    long suffixLength = Long.parseLong(endText);
-                    start = Math.max(0, size - suffixLength);
-                    end = size - 1;
-                } else {
-                    if (!startText.isBlank()) start = Long.parseLong(startText);
-                    if (!endText.isBlank()) end = Long.parseLong(endText);
+            try {
+                if (dash >= 0 && spec.indexOf(',') < 0) {
+                    String startText = spec.substring(0, dash).strip();
+                    String endText = spec.substring(dash + 1).strip();
+                    if (startText.isEmpty() && !endText.isEmpty()) {
+                        long suffixLength = Long.parseLong(endText);
+                        start = Math.max(0, size - suffixLength);
+                        end = size - 1;
+                    } else {
+                        if (!startText.isEmpty()) start = Long.parseLong(startText);
+                        if (!endText.isEmpty()) end = Long.parseLong(endText);
+                    }
+                    partial = true;
                 }
-                partial = true;
+            } catch (NumberFormatException e) {
+                start = -1;
             }
         }
         if (size == 0 || start < 0 || end < start || start >= size) {
@@ -211,15 +221,7 @@ public final class AirbandWebServer implements AutoCloseable {
             return;
         }
         end = Math.min(end, size - 1);
-        int length = Math.toIntExact(end - start + 1);
-        ByteBuffer bytes = ByteBuffer.allocate(length);
-        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
-            channel.position(start);
-            while (bytes.hasRemaining() && channel.read(bytes) >= 0) {
-                // Copy the requested byte range.
-            }
-        }
-        bytes.flip();
+        long length = end - start + 1;
         exchange.setStatusCode(partial ? StatusCodes.PARTIAL_CONTENT : StatusCodes.OK);
         exchange.getResponseHeaders().put(Headers.ACCEPT_RANGES, "bytes");
         exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, contentType(file.getFileName().toString()));
@@ -228,7 +230,23 @@ public final class AirbandWebServer implements AutoCloseable {
             exchange.getResponseHeaders().put(Headers.CONTENT_RANGE,
                     "bytes " + start + "-" + end + "/" + size);
         }
-        exchange.getResponseSender().send(bytes);
+        // Streamed in fixed-size chunks so a request never holds more than one chunk in memory.
+        exchange.startBlocking();
+        ByteBuffer chunk = ByteBuffer.allocate(64 * 1024);
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ);
+             OutputStream out = exchange.getOutputStream()) {
+            channel.position(start);
+            long remaining = length;
+            while (remaining > 0) {
+                chunk.clear().limit((int) Math.min(chunk.capacity(), remaining));
+                int read = channel.read(chunk);
+                if (read < 0) {
+                    break;
+                }
+                out.write(chunk.array(), 0, read);
+                remaining -= read;
+            }
+        }
     }
 
     private static void redirect(HttpServerExchange exchange, String location) {
