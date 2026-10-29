@@ -56,7 +56,13 @@ public final class SoapyCaptureReader implements Runnable {
         applyDeviceSettings(device);
 
         SoapySDRStream stream = openStream(device);
-        var converter = Converters.getFunction(stream.getNativeFormat(0).format(), StreamFormat.CF32);
+        boolean direct = stream.getNumDirectAccessBuffers() > 0;
+        if (!direct) {
+            System.out.println("SDR driver has no zero-copy buffers; using readStream");
+        }
+        var directConverter = Converters.getFunction(stream.getNativeFormat(0).format(), StreamFormat.CF32);
+        var copyConverter = Converters.getFunction(stream.getFormat(), StreamFormat.CF32);
+        stream.setBlockSize(OUTPUT_BLOCK_SAMPLES);
         stream.activateStream();
         long firstSample = 0;
         pendingFirstSampleIndex = firstSample;
@@ -64,9 +70,15 @@ public final class SoapyCaptureReader implements Runnable {
             MemorySegment converted = MemorySegment.NULL;
             int convertedCapacitySamples = 0;
             while (running) {
-                int read = stream.acquireReadBuffer(1_000_000);
+                int read = direct ? stream.acquireReadBuffer(1_000_000) : stream.readStream(1_000_000);
                 if (read <= 0) {
                     if (read < 0) {
+                        if (direct && Errors_h.fromCode(read) == Errors_h.SOAPY_SDR_NOT_SUPPORTED) {
+                            // Driver advertises direct buffers but doesn't implement acquireReadBuffer.
+                            System.out.println("SDR driver rejected zero-copy reads; using readStream");
+                            direct = false;
+                            continue;
+                        }
                         System.out.println("SDR read error: " + Errors_h.fromCode(read).name());
                     }
                     continue;
@@ -77,11 +89,14 @@ public final class SoapyCaptureReader implements Runnable {
                                 ValueLayout.JAVA_FLOAT.byteAlignment());
                         convertedCapacitySamples = read;
                     }
-                    converter.invokeLongs(stream.getDirectBuffer(0).address(), converted.address(), read, 1.0);
+                    long src = direct ? stream.getDirectBuffer(0).address() : stream.getNormalBuffer(0).address();
+                    (direct ? directConverter : copyConverter).invokeLongs(src, converted.address(), read, 1.0);
                     appendConverted(converted, read, firstSample, System.nanoTime());
                     firstSample += read;
                 } finally {
-                    stream.releaseReadBuffer();
+                    if (direct) {
+                        stream.releaseReadBuffer();
+                    }
                 }
             }
         } catch (InterruptedException e) {
