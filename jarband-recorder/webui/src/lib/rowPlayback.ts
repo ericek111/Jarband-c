@@ -72,5 +72,6 @@ export class RowPlaybackHighlighter {
 }
 
 export function utteranceKey(utterance: Utterance) {
-  return `${utterance.channel}:${utterance.startMillis}:${utterance.endMillis}`;
+  // Keyed by start only: an utterance keeps its identity while it is open and after it closes.
+  return `${utterance.channel}:${utterance.startMillis}`;
 }

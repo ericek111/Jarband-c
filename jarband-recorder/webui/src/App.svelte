@@ -67,7 +67,10 @@
     compact: boolean;
     compactIntervals: CompactPlaybackInterval[];
     playbackMode: PlaybackMode;
-    jumpRealtimeOnFinish: boolean;
+    /** Runs on to the live edge, picking up utterances recorded meanwhile, then hands over to live audio. */
+    followLive: boolean;
+    /** Provisional end of utterances still being recorded, from the packets read so far. */
+    openExtents: Map<string, number>;
     abort: AbortController;
     nextMillis: number;
     cursors: Map<string, HistoryUtteranceCursor>;
@@ -134,6 +137,7 @@
   let scheduledHistoryFrames: ScheduledHistoryFrame[] = [];
   let historySession: HistoryPlaybackSession | null = null;
   let nextPlaybackId = 1;
+  let seekRequestId = 0;
   let playingRows = new Set<string>();
   let replayingLast = new Set<string>();
   let tickTimer: ReturnType<typeof setInterval>;
@@ -610,11 +614,12 @@
     }
     clearHistoryPlaybackState(true);
     realtimePlayback = false;
+    const seekId = seekRequestId;
     const channels = [...selected];
-    void fetchHistoryIndex(channels, utterance.startMillis, Date.now())
-      .then(utterances => playHistoryUtterances(utterances, channels, utterance.startMillis, !skipSilence, {
-        jumpRealtimeOnFinish: skipSilence
-      }))
+    void fetchHistoryIndex(channels, utterance.startMillis, Number.POSITIVE_INFINITY)
+      .then(utterances => seekId === seekRequestId
+        ? playHistoryUtterances(utterances, channels, utterance.startMillis, !skipSilence, { followLive: true })
+        : undefined)
       .catch(error => status = error instanceof Error ? error.message : String(error));
   }
 
@@ -667,7 +672,15 @@
     try {
       const utterances = await fetchHistoryIndex([...selected], timelineFromMillis, timelineToMillis);
       if (requestId !== historyWindowRequestId) return;
-      recentHistory = utterances.slice().sort((a, b) => b.startMillis - a.startMillis || a.channel.localeCompare(b.channel));
+      // Keep rows that live messages added while the index was loading; prefer the closed version.
+      const byKey = new Map(utterances.map(utterance => [utteranceKey(utterance), utterance]));
+      for (const known of recentHistory) {
+        if (!selected.has(known.channel) || known.endMillis < timelineFromMillis || known.startMillis > timelineToMillis) continue;
+        const key = utteranceKey(known);
+        const current = byKey.get(key);
+        if (!current || known.endMillis > current.endMillis) byKey.set(key, known);
+      }
+      recentHistory = [...byKey.values()].sort((a, b) => b.startMillis - a.startMillis || a.channel.localeCompare(b.channel));
       historyHasOlder = true;
       refreshVisiblePlaybackHighlights();
     } catch (error) {
@@ -696,20 +709,22 @@
     }
     clearHistoryPlaybackState(true);
     realtimePlayback = false;
+    const seekId = seekRequestId;
     const boundedTargetMillis = clampToTimeline ? clamp(targetMillis, timelineFromMillis, timelineToMillis) : Math.max(0, targetMillis);
     playheadMillis = boundedTargetMillis;
     const channels = [...selected];
-    const playbackToMillis = Date.now();
-    void fetchHistoryIndex(channels, boundedTargetMillis, playbackToMillis)
+    // No upper bound: the browser clock can lag the recorder's, and the session
+    // picks up anything newer than this snapshot anyway.
+    void fetchHistoryIndex(channels, boundedTargetMillis, Number.POSITIVE_INFINITY)
       .then(utterances => {
+        if (seekId !== seekRequestId) return;
         if (!utterances.length) {
-          status = 'No recordings after seek point';
-          historyPaused = true;
+          // Nothing recorded after the seek point: this is the live edge.
+          jumpToRealtime();
+          status = 'No recordings after seek point, following live';
           return;
         }
-        return playHistoryUtterances(utterances, channels, boundedTargetMillis, !skipSilence, {
-          jumpRealtimeOnFinish: skipSilence
-        });
+        return playHistoryUtterances(utterances, channels, boundedTargetMillis, !skipSilence, { followLive: true });
       })
       .catch(error => status = error instanceof Error ? error.message : String(error));
   }
@@ -755,7 +770,8 @@
     if (nextSpeed === playbackSpeed) return;
     const currentPlayhead = currentTimelinePlayhead();
     playbackSpeed = nextSpeed;
-    if (!historyPlaying) return;
+    // Live audio always plays at 1x; a history clock would run the playhead ahead of real time.
+    if (!historyPlaying || (realtimePlayback && !historySession)) return;
 
     playbackClockOriginMillis = currentPlayhead;
     playbackClockStartedAt = performance.now();
@@ -787,7 +803,8 @@
 
   function changeSkipSilence(nextSkipSilence: boolean) {
     skipSilence = nextSkipSilence;
-    if (historyPlaying) {
+    // Live listening has no silence to skip; re-seeking from "now" would drop it.
+    if (historyPlaying && !(realtimePlayback && !historySession)) {
       seekHistoryTo(currentTimelinePlayhead());
     }
   }
@@ -824,6 +841,7 @@
 
   function clearHistoryPlaybackState(flushAudio: boolean) {
     const keepPlayheadMillis = currentTimelinePlayhead();
+    seekRequestId += 1;
     historySession?.abort.abort();
     historySession = null;
     if (flushAudio) {
@@ -893,7 +911,7 @@
     playbackClockOriginMillis = 0;
     playbackClockStartedAt = 0;
     historySession = null;
-    if (session.jumpRealtimeOnFinish) {
+    if (session.followLive) {
       jumpToRealtime();
       return true;
     }
@@ -902,7 +920,7 @@
   }
 
   async function playHistoryUtterances(utterances: Utterance[], channels: string[], originMillis: number, realtime: boolean,
-                                      options: { jumpRealtimeOnFinish?: boolean } = {}) {
+                                      options: { followLive?: boolean } = {}) {
     const playbackId = nextPlaybackId++;
     const abort = new AbortController();
     const playbackMode = {
@@ -926,15 +944,18 @@
       utterances: uniqueUtterances,
       originMillis,
       compact,
-      compactIntervals: compact ? buildCompactPlaybackIntervals(uniqueUtterances, originMillis) : [],
+      compactIntervals: [],
       playbackMode,
-      jumpRealtimeOnFinish: options.jumpRealtimeOnFinish ?? false,
+      followLive: options.followLive ?? false,
+      openExtents: new Map(),
       abort,
       nextMillis: originMillis,
       cursors: new Map(),
       activeStreams: new Set(),
       fetching: false
     };
+    historySession.compactIntervals = compact
+      ? buildCompactPlaybackIntervals(historySession, uniqueUtterances, originMillis) : [];
     status = `Fetching history near ${utcTime(originMillis)}...`;
     await queueNextHistoryWindow(historySession);
   }
@@ -946,6 +967,9 @@
     session.fetching = true;
     try {
       while (session === historySession && !session.abort.signal.aborted) {
+        // Pick up utterances recorded since the snapshot, and the end of ones that were open.
+        if (await refreshSessionUtterances(session)) continue;
+        if (session !== historySession || session.abort.signal.aborted) return;
         const window = nextHistoryWindow(session);
         if (!window) {
           completePlayback(session);
@@ -988,6 +1012,7 @@
           continue;
         }
 
+        extendOpenExtents(session, playablePackets);
         const streams = new Set(playablePackets.map(packet => packet.streamKey));
         for (const streamKey of streams) {
           session.activeStreams.add(streamKey);
@@ -1009,6 +1034,100 @@
     } finally {
       session.fetching = false;
     }
+  }
+
+
+  /** Still being recorded: the recorder writes the record with no duration until the utterance closes. */
+  function isOpenUtterance(utterance: Utterance) {
+    return utterance.endMillis <= utterance.startMillis;
+  }
+
+  /** Remember how far packets of open utterances reach, so compact playback has an interval for them. */
+  function extendOpenExtents(session: HistoryPlaybackSession, packets: OpusPacket[]) {
+    let extended = false;
+    for (const utterance of session.utterances) {
+      if (!isOpenUtterance(utterance)) continue;
+      const key = utteranceKey(utterance);
+      let end = session.openExtents.get(key) ?? 0;
+      for (const packet of packets) {
+        if (packet.channelName === utterance.channel && packet.unixMillis >= utterance.startMillis) {
+          end = Math.max(end, packet.unixMillis + packet.durationMillis);
+        }
+      }
+      if (end > (session.openExtents.get(key) ?? 0)) {
+        session.openExtents.set(key, end);
+        extended = true;
+      }
+    }
+    if (extended && session.compact) {
+      session.compactIntervals = buildCompactPlaybackIntervals(session, session.utterances, session.originMillis);
+    }
+  }
+
+  /**
+   * Re-reads the recording index from the newest utterance the session knows. Open utterances are
+   * replaced by their closed records (or dropped if the recorder discarded them) and, for sessions
+   * that follow live, utterances recorded since the snapshot are appended. Returns whether the
+   * session changed.
+   */
+  async function refreshSessionUtterances(session: HistoryPlaybackSession) {
+    const open = session.utterances.filter(isOpenUtterance);
+    if (!open.length && !session.followLive) return false;
+    const newestByChannel = new Map<string, number>();
+    for (const utterance of session.utterances) {
+      newestByChannel.set(utterance.channel, Math.max(newestByChannel.get(utterance.channel) ?? 0, utterance.startMillis));
+    }
+    // Per channel, so a quiet channel does not make the scan of a busy one reach back to its last utterance.
+    const scans = session.followLive
+      ? session.channels.map(channel => ({ channel, fromMillis: newestByChannel.get(channel) ?? session.originMillis }))
+      : [...new Set(open.map(utterance => utterance.channel))].map(channel => ({
+        channel,
+        fromMillis: Math.min(...open.filter(utterance => utterance.channel === channel).map(utterance => utterance.startMillis))
+      }));
+    const fromByChannel = new Map(scans.map(scan => [scan.channel, scan.fromMillis]));
+    const fresh = (await Promise.all(scans.map(scan =>
+      fetchHistoryIndex([scan.channel], scan.fromMillis, Number.POSITIVE_INFINITY)))).flat();
+    if (session !== historySession || session.abort.signal.aborted) return false;
+
+    const freshByKey = new Map(fresh.map(utterance => [utteranceKey(utterance), utterance]));
+    const channels = new Set(session.channels);
+    let changed = false;
+    const next: Utterance[] = [];
+    for (const utterance of session.utterances) {
+      const key = utteranceKey(utterance);
+      const update = freshByKey.get(key);
+      if (!update) {
+        // An open record that vanished was truncated away by the recorder.
+        if (isOpenUtterance(utterance) && utterance.startMillis >= (fromByChannel.get(utterance.channel) ?? Infinity)) {
+          session.cursors.delete(key);
+          session.openExtents.delete(key);
+          changed = true;
+          continue;
+        }
+        next.push(utterance);
+      } else if (isOpenUtterance(utterance) && !isOpenUtterance(update)) {
+        next.push(update);
+        session.openExtents.delete(key);
+        changed = true;
+      } else {
+        next.push(utterance);
+      }
+      freshByKey.delete(key);
+    }
+    if (session.followLive) {
+      for (const utterance of freshByKey.values()) {
+        if (!channels.has(utterance.channel)) continue;
+        if (utterance.endMillis < session.originMillis && utterance.startMillis < session.originMillis) continue;
+        next.push(utterance);
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    session.utterances = next.sort((a, b) => a.startMillis - b.startMillis || a.channel.localeCompare(b.channel));
+    if (session.compact) {
+      session.compactIntervals = buildCompactPlaybackIntervals(session, session.utterances, session.originMillis);
+    }
+    return true;
   }
 
   function nextHistoryWindow(session: HistoryPlaybackSession) {
@@ -1033,7 +1152,9 @@
   function historyWindowRequests(session: HistoryPlaybackSession, startMillis: number, horizonMillis: number) {
     const requests: HistoryPacketWindowRequest[] = [];
     for (const utterance of session.utterances) {
-      if (utterance.startMillis > horizonMillis || utterance.endMillis < startMillis) continue;
+      if (utterance.startMillis > horizonMillis) continue;
+      // An utterance still being recorded has no end yet; its cursor decides when it is done.
+      if (!isOpenUtterance(utterance) && utterance.endMillis < startMillis) continue;
       const id = utteranceKey(utterance);
       const cursor = session.cursors.get(id);
       if (cursor?.complete || !utterance.opusUrl || utterance.startOffset === undefined) continue;
@@ -1054,11 +1175,14 @@
     return playbackMillis === null ? null : { ...packet, playbackMillis };
   }
 
-  function buildCompactPlaybackIntervals(utterances: Utterance[], originMillis: number) {
+  function buildCompactPlaybackIntervals(session: Pick<HistoryPlaybackSession, 'openExtents'>,
+                                         utterances: Utterance[], originMillis: number) {
     const intervals: { startMillis: number; endMillis: number }[] = [];
     for (const utterance of utterances) {
       const startMillis = Math.max(originMillis, utterance.startMillis);
-      const endMillis = utteranceEffectiveEndMillis(utterance);
+      const endMillis = isOpenUtterance(utterance)
+        ? session.openExtents.get(utteranceKey(utterance)) ?? 0
+        : utteranceEffectiveEndMillis(utterance);
       if (endMillis <= startMillis) continue;
       const previous = intervals[intervals.length - 1];
       if (previous && startMillis <= previous.endMillis) {
