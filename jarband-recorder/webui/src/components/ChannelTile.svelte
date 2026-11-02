@@ -32,7 +32,7 @@
     onRemoveFilter: (name: string) => void;
     onLive: (name: string) => void;
     onReplayLast: (name: string) => void;
-    /** Whether the key may play recordings; without it only live listening is offered. */
+    /** Whether the key may browse recordings; replaying the last utterance works without it. */
     history?: boolean;
   } = $props();
 
@@ -77,11 +77,9 @@
     <button type="button" class:live onclick={toggleLive}>
       {live ? 'Listening' : 'Listen'}
     </button>
-    {#if history}
-      <button type="button" class="icon-button replay-last" aria-label={`Play last ${name} utterance`}
-        onclick={replayLast}>
-        <span class="icon-symbol">{replaying ? '■' : '↻'}</span>
-      </button>
-    {/if}
+    <button type="button" class="icon-button replay-last" aria-label={`Play last ${name} utterance`}
+      onclick={replayLast}>
+      <span class="icon-symbol">{replaying ? '■' : '↻'}</span>
+    </button>
   </div>
 </div>

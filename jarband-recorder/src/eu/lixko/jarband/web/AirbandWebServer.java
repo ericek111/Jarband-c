@@ -91,6 +91,7 @@ public final class AirbandWebServer implements AutoCloseable {
                 .addExactPath("/airband/ws", Handlers.websocket(new Callback()))
                 .addExactPath("/airband/spectrum/ws", spectrumUpgrade(Handlers.websocket(new SpectrumCallback())))
                 .addExactPath("/airband/api/me", this::meResource)
+                .addExactPath("/airband/api/last-utterance", this::lastUtteranceResource)
                 .addPrefixPath("/airband/api/users", new UsersApi(auth))
                 .addExactPath("/airband/api/recording-files", this::recordingFilesResource)
                 .addExactPath("/airband/api/marks", this::marksResource)
@@ -148,6 +149,33 @@ public final class AirbandWebServer implements AutoCloseable {
                 upgrade.handleRequest(exchange);
             }
         };
+    }
+
+    /** A channel's last utterance, for replaying it; any key that can see the channel may ask. */
+    private void lastUtteranceResource(HttpServerExchange exchange) {
+        List<String> names = queryChannels(exchange.getQueryParameters());
+        var channel = names.size() == 1 ? hub.channelByName(names.get(0)) : null;
+        if (channel == null || !WebAuth.principal(exchange).grants().canSee(channel.name())) {
+            writeError(exchange, StatusCodes.NOT_FOUND, "No such channel");
+            return;
+        }
+        LiveAudioHub.LastUtterance last = hub.lastUtterance(channel.id());
+        if (last == null) {
+            writeError(exchange, StatusCodes.NOT_FOUND, "No recording yet");
+            return;
+        }
+        writeJson(exchange, "{\"utterance\":" + LiveAudioHub.utteranceJson(channel, last) + "}");
+    }
+
+    /**
+     * Whether a key without history may read these bytes: only from the channel's own Opus file,
+     * and only within its last utterance.
+     */
+    private boolean withinLastUtterance(String channelName, String fileName, long start, long end) {
+        var channel = hub.channelByName(channelName);
+        LiveAudioHub.LastUtterance last = channel == null ? null : hub.lastUtterance(channel.id());
+        return last != null && last.opusFileName().equals(fileName)
+                && start >= last.startOffset() && end < last.endOffset();
     }
 
     private void meResource(HttpServerExchange exchange) {
@@ -286,8 +314,8 @@ public final class AirbandWebServer implements AutoCloseable {
             return;
         }
         Grants grants = WebAuth.principal(exchange).grants();
-        if (!WebAuth.require(exchange, grants.history()
-                && grants.canSee(relative.substring(0, relative.indexOf('/'))))) {
+        String channelName = relative.substring(0, relative.indexOf('/'));
+        if (!WebAuth.require(exchange, grants.canSee(channelName))) {
             return;
         }
         Path file = outputDir.resolve(relative).normalize();
@@ -322,12 +350,22 @@ public final class AirbandWebServer implements AutoCloseable {
                 start = -1;
             }
         }
+        if (!grants.history() && (!partial || start < 0 || end < start || start >= size)) {
+            // Answer before 416, which would give away the file's size.
+            WebAuth.require(exchange, false);
+            return;
+        }
         if (size == 0 || start < 0 || end < start || start >= size) {
             exchange.setStatusCode(StatusCodes.REQUEST_RANGE_NOT_SATISFIABLE);
             exchange.getResponseHeaders().put(Headers.CONTENT_RANGE, "bytes */" + size);
             return;
         }
         end = Math.min(end, size - 1);
+        // Without history, only a byte range inside the channel's last utterance.
+        if (!grants.history() && !WebAuth.require(exchange, partial
+                && withinLastUtterance(channelName, file.getFileName().toString(), start, end))) {
+            return;
+        }
         long length = end - start + 1;
         exchange.setStatusCode(partial ? StatusCodes.PARTIAL_CONTENT : StatusCodes.OK);
         exchange.getResponseHeaders().put(Headers.ACCEPT_RANGES, "bytes");

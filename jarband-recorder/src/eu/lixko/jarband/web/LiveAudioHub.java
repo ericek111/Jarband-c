@@ -29,6 +29,8 @@ public final class LiveAudioHub implements OpusFrameSink {
     private final List<LogicalChannel> channels;
     private final ChannelActivity[] activity;
     private final CopyOnWriteArraySet<Client> clients = new CopyOnWriteArraySet<>();
+    /** Each channel's most recent closed utterance, which keys without history may replay. */
+    private final LastUtterance[] lastUtterances;
     private final StationDirectory stations;
 
     public LiveAudioHub(ChannelPlan plan) {
@@ -39,6 +41,7 @@ public final class LiveAudioHub implements OpusFrameSink {
         this.stations = stations;
         this.channels = List.copyOf(plan.channels());
         this.activity = new ChannelActivity[channels.size()];
+        this.lastUtterances = new LastUtterance[channels.size()];
         for (LogicalChannel channel : channels) {
             activity[channel.id()] = new ChannelActivity();
         }
@@ -65,6 +68,28 @@ public final class LiveAudioHub implements OpusFrameSink {
             }
         }
         return null;
+    }
+
+    /** Where a channel's last utterance sits in its Opus file: bytes {@code [startOffset, endOffset)}. */
+    public record LastUtterance(String opusFileName, int startOffset, int endOffset, long startMillis,
+                                long endMillis, long durationMillis, float averageSnrDb, int sampleRateHz,
+                                int frameMillis) {
+    }
+
+    public LastUtterance lastUtterance(int channelId) {
+        synchronized (lastUtterances) {
+            return lastUtterances[channelId];
+        }
+    }
+
+    /** From the recording files at startup; a live utterance that closes later wins. */
+    void seedLastUtterance(int channelId, LastUtterance utterance) {
+        synchronized (lastUtterances) {
+            LastUtterance current = lastUtterances[channelId];
+            if (current == null || current.startMillis() < utterance.startMillis()) {
+                lastUtterances[channelId] = utterance;
+            }
+        }
     }
 
     void seedLastActivity(int channelId, long unixMillis) {
@@ -175,7 +200,6 @@ public final class LiveAudioHub implements OpusFrameSink {
 
     public void closeUtterance(int channelId, long unixMillis, OpusFrameSink.UtteranceClosed utterance) {
         ChannelActivity item = activity[channelId];
-        long startMillis = item.utteranceStartMillis > 0 ? item.utteranceStartMillis : item.lastActivityMillis;
         item.active = false;
         item.lastActivityMillis = Math.max(item.lastActivityMillis, unixMillis);
         for (Client client : clients) {
@@ -183,7 +207,43 @@ public final class LiveAudioHub implements OpusFrameSink {
         }
         LogicalChannel channel = channels.get(channelId);
         broadcastActivity(channel);
-        broadcastUtteranceClosed(channel, startMillis, unixMillis, utterance);
+        LastUtterance last = lastUtterance(utterance);
+        if (last != null) {
+            synchronized (lastUtterances) {
+                lastUtterances[channelId] = last;
+            }
+            broadcastUtteranceClosed(channel, last);
+        }
+    }
+
+    private static LastUtterance lastUtterance(OpusFrameSink.UtteranceClosed utterance) {
+        if (utterance == null || utterance.startMillis() <= 0
+                || utterance.endMillis() - utterance.startMillis() < MIN_BROADCAST_UTTERANCE_MILLIS) {
+            return null;
+        }
+        return new LastUtterance(utterance.opusFileName(), utterance.startOffset(), utterance.endOffset(),
+                utterance.startMillis(), utterance.endMillis(), utterance.durationMillis(),
+                Float.isFinite(utterance.averageSnrDb()) ? utterance.averageSnrDb() : 0.0f,
+                utterance.sampleRateHz(), utterance.frameMillis());
+    }
+
+    /** The utterance as the browser's history code reads it. */
+    public static String utteranceJson(LogicalChannel channel, LastUtterance utterance) {
+        StringBuilder json = new StringBuilder(320);
+        json.append("{\"channel\":\"").append(escape(channel.name())).append("\",")
+                .append("\"startMillis\":").append(utterance.startMillis()).append(',')
+                .append("\"endMillis\":").append(utterance.endMillis()).append(',')
+                .append("\"durationMillis\":").append(utterance.durationMillis()).append(',')
+                .append("\"averageSnrDb\":")
+                .append(String.format(java.util.Locale.ROOT, "%.3f", utterance.averageSnrDb())).append(',')
+                .append("\"opusUrl\":\"/airband/recordings/").append(escape(channel.name()))
+                .append('/').append(escape(utterance.opusFileName())).append("\",")
+                .append("\"startOffset\":").append(utterance.startOffset()).append(',')
+                .append("\"endOffset\":").append(utterance.endOffset()).append(',')
+                .append("\"sampleRate\":").append(utterance.sampleRateHz()).append(',')
+                .append("\"frameMillis\":").append(utterance.frameMillis())
+                .append('}');
+        return json.toString();
     }
 
     private void broadcastActivity(LogicalChannel channel) {
@@ -195,33 +255,8 @@ public final class LiveAudioHub implements OpusFrameSink {
         }
     }
 
-    private void broadcastUtteranceClosed(LogicalChannel channel, long startMillis, long endMillis,
-                                          OpusFrameSink.UtteranceClosed utterance) {
-        if (utterance == null) {
-            return;
-        }
-        startMillis = utterance.startMillis();
-        endMillis = utterance.endMillis();
-        if (startMillis <= 0 || endMillis - startMillis < MIN_BROADCAST_UTTERANCE_MILLIS) {
-            return;
-        }
-        float averageSnrDb = Float.isFinite(utterance.averageSnrDb()) ? utterance.averageSnrDb() : 0.0f;
-        StringBuilder json = new StringBuilder(320);
-        json.append("{\"type\":\"utterance_closed\",")
-                .append("\"utterance\":{")
-                .append("\"channel\":\"").append(escape(channel.name())).append("\",")
-                .append("\"startMillis\":").append(startMillis).append(',')
-                .append("\"endMillis\":").append(endMillis).append(',')
-                .append("\"durationMillis\":").append(utterance.durationMillis()).append(',')
-                .append("\"averageSnrDb\":").append(String.format(java.util.Locale.ROOT, "%.3f", averageSnrDb)).append(',')
-                .append("\"opusUrl\":\"/airband/recordings/").append(escape(channel.name()))
-                .append('/').append(escape(utterance.opusFileName())).append("\",")
-                .append("\"startOffset\":").append(utterance.startOffset()).append(',')
-                .append("\"endOffset\":").append(utterance.endOffset()).append(',')
-                .append("\"sampleRate\":").append(utterance.sampleRateHz()).append(',')
-                .append("\"frameMillis\":").append(utterance.frameMillis())
-                .append("}}");
-        String message = json.toString();
+    private void broadcastUtteranceClosed(LogicalChannel channel, LastUtterance utterance) {
+        String message = "{\"type\":\"utterance_closed\",\"utterance\":" + utteranceJson(channel, utterance) + "}";
         for (Client client : clients) {
             // It points into the recording files, so only clients with history get it.
             if (client.channel.isOpen() && client.canSeeHistory(channel.id())) {

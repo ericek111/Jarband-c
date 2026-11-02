@@ -10,6 +10,7 @@
     fetchHistoryIndex,
     fetchRecentHistory,
     fetchUtterancePacketWindow,
+    fetchLastUtterance,
     fetchUtterancePackets,
     historyRangeCacheStats,
     rememberHistoryRecordingFile,
@@ -419,6 +420,10 @@
     const next = new Set(replayingLast);
     next.add(name);
     replayingLast = next;
+    if (!me?.history) {
+      void replayLastWithoutHistory(name);
+      return;
+    }
     void fetchRecentHistory([name], Number.POSITIVE_INFINITY, 1)
       .then(result => {
         if (!result.utterances.length) {
@@ -432,6 +437,39 @@
         replayingLast = new Set();
         status = error instanceof Error ? error.message : String(error);
       });
+  }
+
+  /**
+   * Without history, the server serves only the bytes of a channel's last utterance, so this
+   * fetches exactly that range instead of going through the history index and block cache.
+   */
+  async function replayLastWithoutHistory(name: string) {
+    const token = seekRequestId;
+    try {
+      const utterance = await fetchLastUtterance(name);
+      if (token !== seekRequestId || !replayingLast.has(name)) return;
+      if (!utterance) {
+        replayingLast = new Set();
+        status = `No recording for ${name}`;
+        return;
+      }
+      const packets = await fetchUtterancePackets(utterance, `history:${name}`);
+      if (token !== seekRequestId || !replayingLast.has(name)) return;
+      const playbackMode = {
+        realtime: true,
+        originMillis: utterance.startMillis,
+        originAudioTime: audio.audioTime(0.15),
+        speed: 1
+      } satisfies PlaybackMode;
+      for (const packet of packets) audio.enqueue(packet, playbackMode);
+      status = `Playing the last ${name} recording`;
+      setTimeout(() => {
+        if (token === seekRequestId && replayingLast.has(name)) replayingLast = new Set();
+      }, Math.max(500, utterance.endMillis - utterance.startMillis + 500));
+    } catch (error) {
+      replayingLast = new Set();
+      status = error instanceof Error ? error.message : String(error);
+    }
   }
 
   function resetHistoryWindow() {

@@ -15,32 +15,39 @@ import eu.lixko.jarband.recording.UtteranceDbWriter;
 final class HistoricalRecordings {
     private final Path outputDir;
     private final LiveAudioHub hub;
+    private final int opusSampleRateHz;
     private final int opusFrameMillis;
 
     HistoricalRecordings(Path outputDir, LiveAudioHub hub, int opusSampleRateHz, int opusFrameMillis) {
         this.outputDir = outputDir;
         this.hub = hub;
+        this.opusSampleRateHz = opusSampleRateHz;
         this.opusFrameMillis = opusFrameMillis;
     }
 
+    /**
+     * Seeds each channel's last activity time and last utterance from the newest record in its
+     * recording DBs, so both are known before anything is heard after a restart.
+     */
     int seedLastActivityFromDbEnds() throws IOException {
         int seeded = 0;
         for (LogicalChannel channel : hub.channels()) {
-            long lastActivityMillis = latestDbEndMillis(channel);
-            if (lastActivityMillis > 0) {
-                hub.seedLastActivity(channel.id(), lastActivityMillis);
+            LiveAudioHub.LastUtterance last = latestDbUtterance(channel);
+            if (last != null) {
+                hub.seedLastActivity(channel.id(), last.endMillis());
+                hub.seedLastUtterance(channel.id(), last);
                 seeded++;
             }
         }
         return seeded;
     }
 
-    private long latestDbEndMillis(LogicalChannel channel) throws IOException {
+    private LiveAudioHub.LastUtterance latestDbUtterance(LogicalChannel channel) throws IOException {
         Path channelDir = outputDir.resolve(channel.name());
         if (!Files.isDirectory(channelDir)) {
-            return 0;
+            return null;
         }
-        long latest = 0;
+        LiveAudioHub.LastUtterance latest = null;
         try (Stream<Path> files = Files.list(channelDir)) {
             for (Path db : files.filter(path -> path.getFileName().toString().endsWith(".udb")).toList()) {
                 UdbRecord record = readLastDbRecord(db);
@@ -52,8 +59,14 @@ final class HistoricalRecordings {
                 if (!Files.isRegularFile(opus)) {
                     continue;
                 }
-                latest = Math.max(latest, endMillis(record,
-                        (int) Math.min(Integer.MAX_VALUE, Files.size(opus))));
+                // The last record's audio runs to the end of its Opus file.
+                int endOffset = (int) Math.min(Integer.MAX_VALUE, Files.size(opus));
+                long endMillis = endMillis(record, endOffset);
+                if (endOffset > record.opusOffset && (latest == null || endMillis > latest.endMillis())) {
+                    latest = new LiveAudioHub.LastUtterance(opus.getFileName().toString(), record.opusOffset,
+                            endOffset, record.startMillis, endMillis, endMillis - record.startMillis,
+                            record.averageSnrQ8_8 / 256.0f, opusSampleRateHz, opusFrameMillis);
+                }
             }
         }
         return latest;
