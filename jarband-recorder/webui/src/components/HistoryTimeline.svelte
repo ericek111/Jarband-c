@@ -1,22 +1,33 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { channelAccentColor } from '../lib/channelColors';
-  import { utteranceKey } from '../lib/rowPlayback';
   import type { TimelineMark, TimeRange, Utterance } from '../lib/types';
 
   const minTimelineWindowMillis = 60 * 1000;
-  const maxTimelineWindowMillis = 31 * 24 * 60 * 60 * 1000;
-  const waveformWindowMillis = 7 * 24 * 60 * 60 * 1000;
+  const maxTimelineWindowMillis = 8 * 7 * 24 * 60 * 60 * 1000;
   const timelineZoomStep = 1.6;
+  /** ln(zoom) per wheel pixel; a 100 px mouse notch zooms by 1.22x. */
+  const wheelZoomPerPixel = 0.002;
+  /** Trackpad pinch arrives as ctrl+wheel with small deltas. */
+  const pinchWheelZoomPerPixel = 0.01;
+  const wheelLinePixels = 16;
+  const maxWheelEventPixels = 200;
   const minTimelineSnrDb = 35;
   const maxTimelineSnrDb = 50;
   const playheadHitPixels = 10;
+  const touchPlayheadHitPixels = 20;
+  /** Utterances narrower than this are widened so they stay visible. */
+  const blockMinPixels = 2;
+  /** Same-channel blocks closer than this merge into one rectangle ... */
+  const mergeGapPixels = 1;
+  /** ... until the rectangle is this wide, so the envelope keeps its shape when zoomed out. */
+  const maxMergedRunPixels = 6;
   const selectionEdgeHitPixels = 6;
   const markHitPixels = 5;
   /** A drag shorter than this is a click, not a selection. */
   const minSelectionPixels = 4;
 
-  type TimelineDragMode = 'seek' | 'pan' | 'select';
+  type TimelineDragMode = 'seek' | 'pan' | 'select' | 'pinch';
   type ActiveTimelineChannel = {
     name: string;
     startMillis: number;
@@ -109,6 +120,17 @@
   let viewFromMillis = $state(0);
   let viewToMillis = $state(0);
   let drawFrame = 0;
+  let wheelFrame = 0;
+  let wheelZoomLog = 0;
+  let wheelPanPixels = 0;
+  let wheelRatio = 0.5;
+  let wheelWidth = 1;
+  /** Pointers down on the canvas, by id: client x and y. */
+  const activePointers = new Map<number, { x: number; y: number }>();
+  let pinchStartDistance = 1;
+  let pinchStartSpan = 0;
+  let pinchAnchorMillis = 0;
+  let selectionBeforeDrag: TimeRange | null = null;
 
   $effect(() => {
     if (dragMode) return;
@@ -120,17 +142,16 @@
   let effectiveToMillis = $derived(viewToMillis || toMillis);
   let spanMillis = $derived(Math.max(minTimelineWindowMillis, effectiveToMillis - effectiveFromMillis));
   let ticks = $derived(buildTimelineTicks(effectiveFromMillis, effectiveToMillis));
-  let blocks = $derived(buildTimelineBlocks(utterances, activeChannels, effectiveFromMillis, effectiveToMillis, nowMillis));
   let playheadPercent = $derived(timelinePositionPercent(playheadMillis, effectiveFromMillis, effectiveToMillis));
   let effectiveRealtime = $derived(realtime);
 
   $effect(() => {
-    scheduleDraw(canvas, ticks, blocks, playheadMillis, effectiveFromMillis, effectiveToMillis,
+    scheduleDraw(canvas, ticks, utterances, activeChannels, playheadMillis, effectiveFromMillis, effectiveToMillis,
       effectiveRealtime, nowMillis, outlineBlocks, marks, selection);
   });
 
   onMount(() => {
-    const redraw = () => scheduleDraw(canvas, ticks, blocks, playheadMillis,
+    const redraw = () => scheduleDraw(canvas, ticks, utterances, activeChannels, playheadMillis,
       effectiveFromMillis, effectiveToMillis, effectiveRealtime, nowMillis, outlineBlocks, marks, selection);
     window.addEventListener('resize', redraw);
     return () => window.removeEventListener('resize', redraw);
@@ -138,15 +159,43 @@
 
   onDestroy(() => {
     if (drawFrame) cancelAnimationFrame(drawFrame);
+    if (wheelFrame) cancelAnimationFrame(wheelFrame);
   });
 
-  function zoomTimeline(event: WheelEvent) {
+  /** Vertical wheel zooms around the pointer, horizontal wheel pans; deltas are summed per frame. */
+  function wheelTimeline(event: WheelEvent) {
     if (!selected || toMillis <= fromMillis) return;
     event.preventDefault();
+    if (dragMode) return;
     const element = event.currentTarget as HTMLElement;
     const rect = element.getBoundingClientRect();
-    const ratio = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-    zoomTimelineAt(ratio, event.deltaY > 0 ? timelineZoomStep : 1 / timelineZoomStep, 450);
+    wheelRatio = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    wheelWidth = Math.max(1, rect.width);
+    const gain = event.ctrlKey ? pinchWheelZoomPerPixel : wheelZoomPerPixel;
+    wheelZoomLog += wheelPixels(event, event.deltaY, rect.height) * gain;
+    wheelPanPixels += wheelPixels(event, event.deltaX, rect.width);
+    if (!wheelFrame) wheelFrame = requestAnimationFrame(applyWheel);
+  }
+
+  function wheelPixels(event: WheelEvent, delta: number, pagePixels: number) {
+    const pixels = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? delta * wheelLinePixels
+      : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? delta * pagePixels
+      : delta;
+    return clamp(pixels, -maxWheelEventPixels, maxWheelEventPixels);
+  }
+
+  function applyWheel() {
+    wheelFrame = 0;
+    const zoomFactor = Math.exp(wheelZoomLog);
+    const panMillis = wheelPanPixels / wheelWidth * spanMillis;
+    wheelZoomLog = 0;
+    wheelPanPixels = 0;
+    const anchor = effectiveFromMillis + spanMillis * wheelRatio + panMillis;
+    const nextSpan = clamp(spanMillis * zoomFactor, minTimelineWindowMillis, maxTimelineWindowMillis);
+    const nextFrom = anchor - nextSpan * wheelRatio;
+    setLocalTimelineWindow(nextFrom, nextFrom + nextSpan);
+    onNavigate();
+    onWindowChange(viewFromMillis, viewToMillis, 450);
   }
 
   function zoomTimelineButton(direction: 'in' | 'out') {
@@ -169,11 +218,19 @@
   function beginTimelineDrag(event: PointerEvent) {
     if (!selected || toMillis <= fromMillis || event.button !== 0) return;
     const element = event.currentTarget as HTMLCanvasElement;
+    element.setPointerCapture(event.pointerId);
+    activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activePointers.size === 2) {
+      beginPinch(element);
+      return;
+    }
+    if (activePointers.size > 2 || dragMode) return;
     const rect = element.getBoundingClientRect();
     const cursorX = event.clientX - rect.left;
     const playheadX = playheadPercent === null ? Number.NaN : (playheadPercent / 100) * rect.width;
+    const hitPixels = event.pointerType === 'touch' ? touchPlayheadHitPixels : playheadHitPixels;
     const edge = selectionEdgeAt(cursorX, rect.width);
-    element.setPointerCapture(event.pointerId);
+    selectionBeforeDrag = selection;
     dragStartX = event.clientX;
     dragStartFromMillis = effectiveFromMillis;
     dragStartToMillis = effectiveToMillis;
@@ -181,7 +238,7 @@
     dragStartedSelection = false;
     viewFromMillis = effectiveFromMillis;
     viewToMillis = effectiveToMillis;
-    if (Math.abs(cursorX - playheadX) <= playheadHitPixels) {
+    if (Math.abs(cursorX - playheadX) <= hitPixels) {
       dragMode = 'seek';
       onPreviewPlayhead(millisFromTimelineEvent(event, element));
     } else if (edge && selection) {
@@ -197,10 +254,54 @@
     }
   }
 
+  /** A second finger turns whatever the first one started into a pinch zoom. */
+  function beginPinch(element: HTMLElement) {
+    if (dragMode === 'seek') {
+      onSeek(playheadMillis);
+    } else if (dragMode === 'select' && dragMoved) {
+      onSelectionChange(selectionBeforeDrag);
+    }
+    if (dragMode !== 'pan') onNavigate();
+    dragMode = 'pinch';
+    dragMoved = true;
+    viewFromMillis = effectiveFromMillis;
+    viewToMillis = effectiveToMillis;
+    const rect = element.getBoundingClientRect();
+    const { midX, distance } = pinchGeometry();
+    pinchStartDistance = Math.max(1, distance);
+    pinchStartSpan = effectiveToMillis - effectiveFromMillis;
+    pinchAnchorMillis = effectiveFromMillis + pinchStartSpan * (midX - rect.left) / Math.max(1, rect.width);
+  }
+
+  function pinchGeometry() {
+    const [a, b] = [...activePointers.values()];
+    return { midX: (a.x + b.x) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) };
+  }
+
+  /** Keeps the instant first under the fingers' midpoint there while the span follows their spread. */
+  function movePinch(element: HTMLElement) {
+    if (activePointers.size !== 2) return;
+    const rect = element.getBoundingClientRect();
+    const { midX, distance } = pinchGeometry();
+    const ratio = (midX - rect.left) / Math.max(1, rect.width);
+    const nextSpan = clamp(pinchStartSpan * pinchStartDistance / Math.max(1, distance),
+      minTimelineWindowMillis, maxTimelineWindowMillis);
+    const nextFrom = pinchAnchorMillis - nextSpan * ratio;
+    setLocalTimelineWindow(nextFrom, nextFrom + nextSpan);
+    onWindowChange(viewFromMillis, viewToMillis, -1);
+  }
+
   function moveTimelineDrag(event: PointerEvent) {
     const element = event.currentTarget as HTMLCanvasElement;
+    if (activePointers.has(event.pointerId)) {
+      activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    }
     if (!dragMode) {
       updateHover(event, element);
+      return;
+    }
+    if (dragMode === 'pinch') {
+      movePinch(element);
       return;
     }
     const threshold = dragMode === 'select' ? minSelectionPixels : 3;
@@ -221,10 +322,18 @@
   }
 
   function endTimelineDrag(event: PointerEvent) {
-    if (!dragMode) return;
     const element = event.currentTarget as HTMLCanvasElement;
     if (element.hasPointerCapture(event.pointerId)) {
       element.releasePointerCapture(event.pointerId);
+    }
+    activePointers.delete(event.pointerId);
+    if (!dragMode) return;
+    if (dragMode === 'pinch') {
+      // The pinch ends with the last finger; one left behind does not start a pan.
+      if (activePointers.size > 0) return;
+      dragMode = null;
+      onWindowChange(viewFromMillis, viewToMillis, 350);
+      return;
     }
     const mode = dragMode;
     dragMode = null;
@@ -249,9 +358,11 @@
     if (element.hasPointerCapture(event.pointerId)) {
       element.releasePointerCapture(event.pointerId);
     }
+    activePointers.delete(event.pointerId);
     // Commit seek drag so draggingPlayhead is cleared.
     if (dragMode === 'seek') onSeek(millisFromTimelineEvent(event, element));
-    dragMode = null;
+    if (dragMode === 'pinch' || dragMode === 'pan') onWindowChange(viewFromMillis, viewToMillis, 350);
+    if (dragMode !== 'pinch' || activePointers.size === 0) dragMode = null;
   }
 
   function timelineKey(event: KeyboardEvent) {
@@ -358,17 +469,6 @@
     return `${value.toFixed(digits)} ${units[unitIndex]}`;
   }
 
-  function utcTime(millis: number) {
-    if (!Number.isFinite(millis)) return '';
-    const iso = new Date(millis).toISOString();
-    return `${iso.slice(11, 19)}.${iso.charAt(20)}Z`;
-  }
-
-  function utcDate(millis: number) {
-    if (!Number.isFinite(millis)) return '';
-    return new Date(millis).toISOString().slice(0, 10);
-  }
-
   function utcDateTime(millis: number) {
     if (!Number.isFinite(millis) || millis <= 0) return '';
     const iso = new Date(millis).toISOString();
@@ -380,61 +480,9 @@
     return `${new Date(millis).toISOString().slice(0, 16).replace('T', ' ')}Z`;
   }
 
-  function duration(utterance: Utterance) {
-    const millis = utterance.durationMillis && utterance.durationMillis > 0
-      ? utterance.durationMillis
-      : utterance.endMillis - utterance.startMillis;
-    return Number.isFinite(millis) ? Math.max(0, millis / 1000).toFixed(1) : '?';
-  }
-
-  function snr(utterance: Utterance) {
-    return Number.isFinite(utterance.averageSnrDb) ? `${utterance.averageSnrDb!.toFixed(1)} dB` : '-';
-  }
-
   function timelinePositionPercent(millis: number, startMillis: number, endMillis: number) {
     if (!millis || endMillis <= startMillis || millis < startMillis || millis > endMillis) return null;
     return ((millis - startMillis) / (endMillis - startMillis)) * 100;
-  }
-
-  function buildTimelineBlocks(items: Utterance[], activeItems: ActiveTimelineChannel[],
-                               startMillis: number, endMillis: number, currentMillis: number) {
-    const span = endMillis - startMillis;
-    if (span <= 0 || span > waveformWindowMillis) return [];
-    const storedBlocks = items
-      .filter(utterance => utterance.endMillis >= startMillis && utterance.startMillis <= endMillis)
-      .map(utterance => {
-        const start = clamp(utterance.startMillis, startMillis, endMillis);
-        const end = clamp(Math.max(utterance.endMillis, utterance.startMillis + 100), startMillis, endMillis);
-        const snrDb = Number.isFinite(utterance.averageSnrDb) ? utterance.averageSnrDb! : minTimelineSnrDb;
-        const snrRatio = (clamp(snrDb, minTimelineSnrDb, maxTimelineSnrDb) - minTimelineSnrDb)
-          / (maxTimelineSnrDb - minTimelineSnrDb);
-        const height = 18 + snrRatio * 70;
-        return {
-          key: utteranceKey(utterance),
-          left: ((start - startMillis) / span) * 100,
-          width: Math.max(0.18, ((end - start) / span) * 100),
-          top: 50 - height / 2,
-          height,
-          color: channelAccentColor(utterance.channel),
-          label: `${utterance.channel} ${utcTime(utterance.startMillis)} ${duration(utterance)}s ${snr(utterance)}`
-        };
-      });
-    const liveBlocks = activeItems
-      .filter(channel => channel.startMillis <= endMillis && currentMillis >= startMillis)
-      .map(channel => {
-        const start = clamp(channel.startMillis, startMillis, endMillis);
-        const end = clamp(currentMillis, startMillis, endMillis);
-        return {
-          key: `live:${channel.name}`,
-          left: ((start - startMillis) / span) * 100,
-          width: Math.max(0.18, ((Math.max(end, start + 100) - start) / span) * 100),
-          top: 22,
-          height: 56,
-          color: channelAccentColor(channel.name),
-          label: `${channel.name} active`
-        };
-      });
-    return [...storedBlocks, ...liveBlocks];
   }
 
   function buildTimelineTicks(startMillis: number, endMillis: number) {
@@ -462,7 +510,8 @@
     return builtTicks;
   }
 
-  function scheduleDraw(_canvas: HTMLCanvasElement | null, _ticks: typeof ticks, _blocks: typeof blocks,
+  function scheduleDraw(_canvas: HTMLCanvasElement | null, _ticks: typeof ticks, _utterances: Utterance[],
+                        _activeChannels: ActiveTimelineChannel[],
                         _playheadMillis: number, _fromMillis: number, _toMillis: number,
                         _realtime: boolean, _nowMillis: number, _outlineBlocks: boolean,
                         _marks: TimelineMark[], _selection: TimeRange | null) {
@@ -496,15 +545,6 @@
     context.roundRect(0, 0, width, height, 8);
     context.fill();
 
-    context.strokeStyle = 'rgb(255 255 255 / 0.03)';
-    context.lineWidth = 1;
-    for (let x = 0; x <= width; x += width / 10) {
-      context.beginPath();
-      context.moveTo(x, 0);
-      context.lineTo(x, height);
-      context.stroke();
-    }
-
     const gradient = context.createLinearGradient(0, 0, 0, height * 0.42);
     gradient.addColorStop(0, 'rgb(255 255 255 / 0.03)');
     gradient.addColorStop(1, 'rgb(255 255 255 / 0)');
@@ -531,21 +571,7 @@
       context.fillText(tick.label, Math.min(width - 80, x + 6), 8, 78);
     }
 
-    for (const block of blocks) {
-      const x = (block.left / 100) * width;
-      const blockWidth = Math.max(2, (block.width / 100) * width);
-      const y = (block.top / 100) * height;
-      const blockHeight = (block.height / 100) * height;
-      context.strokeStyle = outlineBlocks ? block.color : mixCanvasColor(block.color, '#ffffff', 0.22);
-      context.lineWidth = outlineBlocks ? 2 : 1;
-      context.beginPath();
-      context.roundRect(x, y, blockWidth, blockHeight, 2);
-      if (!outlineBlocks) {
-        context.fillStyle = block.color;
-        context.fill();
-      }
-      context.stroke();
-    }
+    drawUtteranceBlocks(context, width, height);
 
     if (selection) {
       const fromX = (clamp(selection.fromMillis, effectiveFromMillis, effectiveToMillis) - effectiveFromMillis)
@@ -615,6 +641,95 @@
       context.fillStyle = '#7cf0a8';
       context.fillText(label, x, 13);
     }
+  }
+
+  type BlockRun = { x0: number; x1: number; busyPixels: number; heightRatio: number; count: number };
+
+  /**
+   * Each channel's utterances become rectangles in pixel space. Neighbours less than
+   * mergeGapPixels apart merge, up to maxMergedRunPixels wide, so a week of utterances
+   * costs a few rectangles per pixel column, not one per utterance. A merged rectangle is
+   * as tall as its loudest utterance, scaled down by how much of it is silence.
+   */
+  function drawUtteranceBlocks(context: CanvasRenderingContext2D, width: number, height: number) {
+    const from = effectiveFromMillis;
+    const to = effectiveToMillis;
+    if (to <= from) return;
+    const pixelsPerMilli = width / (to - from);
+    const runsByChannel = new Map<string, BlockRun[]>();
+    // The list is newest first; walking it backwards meets each channel in time order.
+    for (let index = utterances.length - 1; index >= 0; index -= 1) {
+      const utterance = utterances[index];
+      const end = Math.max(utterance.endMillis, utterance.startMillis + 100);
+      if (end < from || utterance.startMillis > to) continue;
+      const startX = (Math.max(utterance.startMillis, from) - from) * pixelsPerMilli;
+      const endX = (Math.min(end, to) - from) * pixelsPerMilli;
+      const x1 = Math.max(endX, startX + blockMinPixels);
+      const heightRatio = snrHeightRatio(utterance.averageSnrDb);
+      let runs = runsByChannel.get(utterance.channel);
+      if (!runs) runsByChannel.set(utterance.channel, runs = []);
+      const run = runs.at(-1);
+      if (run && startX >= run.x0 && startX <= run.x1 + mergeGapPixels
+          && run.x1 - run.x0 < maxMergedRunPixels) {
+        run.x1 = Math.max(run.x1, x1);
+        run.busyPixels += endX - startX;
+        run.heightRatio = Math.max(run.heightRatio, heightRatio);
+        run.count += 1;
+      } else {
+        runs.push({ x0: startX, x1, busyPixels: endX - startX, heightRatio, count: 1 });
+      }
+    }
+
+    for (const [channel, runs] of runsByChannel) {
+      const color = channelAccentColor(channel);
+      const edgeColor = outlineBlocks ? color : mixCanvasColor(color, '#ffffff', 0.22);
+      context.fillStyle = color;
+      context.strokeStyle = edgeColor;
+      context.lineWidth = outlineBlocks ? 2 : 1;
+      for (const run of runs) {
+        const runWidth = run.x1 - run.x0;
+        if (run.count === 1 && runWidth >= 4) {
+          drawDetailedBlock(context, run.x0, runWidth, run.heightRatio * height, height);
+          continue;
+        }
+        const duty = clamp(run.busyPixels / Math.max(1e-6, runWidth), 0, 1);
+        const blockHeight = run.heightRatio * height * (0.3 + 0.7 * Math.sqrt(duty));
+        const y = (height - blockHeight) / 2;
+        if (outlineBlocks) {
+          context.lineWidth = 1;
+          context.strokeRect(run.x0 + 0.5, y + 0.5, Math.max(0, runWidth - 1), Math.max(0, blockHeight - 1));
+          context.lineWidth = 2;
+        } else {
+          context.fillRect(run.x0, y, runWidth, blockHeight);
+        }
+      }
+    }
+
+    for (const channel of activeChannels) {
+      if (channel.startMillis > to || nowMillis < from) continue;
+      const startX = (clamp(channel.startMillis, from, to) - from) * pixelsPerMilli;
+      const endX = (clamp(Math.max(nowMillis, channel.startMillis + 100), from, to) - from) * pixelsPerMilli;
+      const color = channelAccentColor(channel.name);
+      context.fillStyle = color;
+      context.strokeStyle = outlineBlocks ? color : mixCanvasColor(color, '#ffffff', 0.22);
+      context.lineWidth = outlineBlocks ? 2 : 1;
+      drawDetailedBlock(context, startX, Math.max(blockMinPixels, endX - startX), height * 0.56, height);
+    }
+  }
+
+  function drawDetailedBlock(context: CanvasRenderingContext2D, x: number, blockWidth: number,
+                             blockHeight: number, height: number) {
+    context.beginPath();
+    context.roundRect(x, (height - blockHeight) / 2, blockWidth, blockHeight, 2);
+    if (!outlineBlocks) context.fill();
+    context.stroke();
+  }
+
+  function snrHeightRatio(averageSnrDb: number | undefined) {
+    const snrDb = Number.isFinite(averageSnrDb) ? averageSnrDb! : minTimelineSnrDb;
+    const ratio = (clamp(snrDb, minTimelineSnrDb, maxTimelineSnrDb) - minTimelineSnrDb)
+      / (maxTimelineSnrDb - minTimelineSnrDb);
+    return 0.18 + ratio * 0.7;
   }
 
   function mixCanvasColor(color: string, other: string, amount: number) {
@@ -716,7 +831,7 @@
     title={hoverTitle || undefined}
     style:cursor={hoverCursor || undefined}
     onkeydown={timelineKey}
-    onwheel={zoomTimeline}
+    onwheel={wheelTimeline}
     onpointerdown={beginTimelineDrag}
     onpointermove={moveTimelineDrag}
     onpointerup={endTimelineDrag}

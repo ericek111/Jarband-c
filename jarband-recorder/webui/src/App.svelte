@@ -32,6 +32,8 @@
   const recentWindowMillis = 600_000;
   const defaultTimelineWindowMillis = 60 * 60 * 1000;
   const minTimelineWindowMillis = 60 * 1000;
+  /** Weeks of history hold ~10^5 utterances; the list renders only the newest. */
+  const maxHistoryListRows = 1000;
   const historySkipMillis = 5_000;
   const playbackFetchWindowMillis = 30_000;
   /** Audio start delay for a history window (decode headroom). */
@@ -178,6 +180,9 @@
       millis: mark.millis,
       label: `${utcTime(mark.millis)} ${mark.channels.join(', ')}${mark.note ? `: ${mark.note}` : ''}`
     }));
+  $: historyListRows = !showHistoryList ? []
+    : recentHistory.length > maxHistoryListRows ? recentHistory.slice(0, maxHistoryListRows)
+    : recentHistory;
   // The transmissions under the playhead, which the timeline's download button saves.
   $: playheadUtterances = recentHistory
     .filter(utterance => selected.has(utterance.channel)
@@ -878,6 +883,9 @@
 
   function changeShowHistoryList(nextShowHistoryList: boolean) {
     showHistoryList = nextShowHistoryList;
+    // Row highlights are only tracked while the list is shown.
+    rowHighlighter.clear();
+    if (showHistoryList) refreshVisiblePlaybackHighlights();
   }
 
   function leaveRealtimeNavigation() {
@@ -1405,7 +1413,8 @@
         endAtMillis
       }
     ];
-    const utterance = recentHistory.find(item =>
+    if (!showHistoryList) return;
+    const utterance = listedHistory().find(item =>
       item.channel === channel
         && targetMillis >= item.startMillis
         && targetMillis <= item.endMillis);
@@ -1413,10 +1422,16 @@
     rowHighlighter.mark(utterance, delayMillis, durationSeconds * 1000 + 150);
   }
 
+  /** The rows the list shows; read directly so it is current before the reactive slice updates. */
+  function listedHistory() {
+    return recentHistory.length > maxHistoryListRows ? recentHistory.slice(0, maxHistoryListRows) : recentHistory;
+  }
+
   function refreshVisiblePlaybackHighlights() {
     const nowMillis = performance.now();
     scheduledHistoryFrames = scheduledHistoryFrames.filter(frame => frame.endAtMillis > nowMillis);
-    for (const utterance of recentHistory) {
+    if (!showHistoryList || !scheduledHistoryFrames.length) return;
+    for (const utterance of listedHistory()) {
       const frame = scheduledHistoryFrames.find(item =>
         item.channel === utterance.channel
           && item.targetMillis >= utterance.startMillis
@@ -1853,7 +1868,7 @@
 
     {#if showHistoryList}
       <div class="history-list">
-        {#each recentHistory as utterance, index (utteranceKey(utterance))}
+        {#each historyListRows as utterance, index (utteranceKey(utterance))}
           {#if showDateSeparator(index)}
             <div class="history-date">{utcDate(utterance.startMillis)}</div>
           {/if}
@@ -1884,6 +1899,9 @@
             </div>
           </div>
         {/each}
+        {#if recentHistory.length > historyListRows.length}
+          <div class="history-date">{recentHistory.length - historyListRows.length} older not listed; zoom in</div>
+        {/if}
       </div>
 
       <div class="pager">
