@@ -16,6 +16,8 @@
     type HistoryPacketWindowRequest
   } from './lib/historyHttp';
   import { addMark, deleteMark, fetchMarks } from './lib/marks';
+  import { fetchMe, type Me } from './lib/session';
+  import KeysPanel from './components/KeysPanel.svelte';
   import { exportRecording, transmissionFile, type ExportLayout } from './lib/recordingExport';
   import { RowPlaybackHighlighter, utteranceKey } from './lib/rowPlayback';
   import { opusPacketsToWav } from './lib/wav';
@@ -176,8 +178,15 @@
     .filter(channel => selected.has(channel.name) && channel.active && channel.lastActivityMillis > 0)
     .map(channel => ({ name: channel.name, startMillis: channel.lastActivityMillis }));
 
+  /** What the key may do; until it is known, nothing beyond live listening is shown. */
+  let me: Me | null = null;
+  let accessOpen = false;
+
   onMount(() => {
-    void loadMarks();
+    void fetchMe().then(next => {
+      me = next;
+      if (next.marks) void loadMarks();
+    }).catch(error => status = error instanceof Error ? error.message : String(error));
     playbackVolume = storedPlaybackVolume(playbackVolume);
     try {
       if (localStorage.getItem(downloadFormatStorageKey) === 'wav') downloadFormat = 'wav';
@@ -1552,8 +1561,10 @@
           onclick={toggleWideView}>
           Wide
         </button>
-        <a class="page-link" href="/airband/spectrum.html" target="_blank" rel="noopener"
-          title="Live waterfall of the whole band">Waterfall</a>
+        {#if me?.waterfall}
+          <a class="page-link" href="/airband/spectrum.html" target="_blank" rel="noopener"
+            title="Live waterfall of the whole band">Waterfall</a>
+        {/if}
       </div>
       <div class="status">{status}</div>
     </div>
@@ -1566,7 +1577,8 @@
           live={live.has(channel.name)}
           replaying={replayingLast.has(channel.name)}
           onHistory={showChannelHistory} onAddFilter={addChannelHistoryFilter} onRemoveFilter={removeSelected}
-          onLive={toggleLive} onReplayLast={toggleLastUtterance} />
+          onLive={toggleLive} onReplayLast={toggleLastUtterance}
+            history={me?.history ?? false} />
       {/each}
     </div>
   </section>
@@ -1587,12 +1599,14 @@
             live={live.has(channel.name)}
             replaying={replayingLast.has(channel.name)}
             onHistory={showChannelHistory} onAddFilter={addChannelHistoryFilter} onRemoveFilter={removeSelected}
-            onLive={toggleLive} onReplayLast={toggleLastUtterance} />
+            onLive={toggleLive} onReplayLast={toggleLastUtterance}
+            history={me?.history ?? false} />
         {/each}
       </div>
     {/if}
   </details>
 
+  {#if me?.history}
   <section>
     <h2>Historical Playback</h2>
     <div class="filter-chips">
@@ -1633,6 +1647,7 @@
         <input value={historyHourSlot} type="range" min="0" max="47" step="1"
           aria-label="Timeline center time in Zulu" oninput={changeHistoryHour} />
       </label>
+      {#if me.marks}
       <form class="mark-form" onsubmit={saveMark}>
         <input bind:value={markNote} type="text" maxlength="2000" placeholder="Note (optional)"
           aria-label="Note for the mark" />
@@ -1643,6 +1658,7 @@
           Mark
         </button>
       </form>
+      {/if}
     </div>
 
     <HistoryTimeline utterances={recentHistory} fromMillis={timelineFromMillis} toMillis={timelineToMillis}
@@ -1710,6 +1726,7 @@
       </div>
     {/if}
 
+    {#if me.marks}
     <details bind:open={marksOpen}>
       <summary>Marks{marksLoaded ? ` (${marks.length})` : ''}</summary>
       {#if marksOpen}
@@ -1752,6 +1769,7 @@
         </div>
       {/if}
     </details>
+    {/if}
 
     {#if showHistoryList}
       <div class="history-list">
@@ -1794,4 +1812,14 @@
       </div>
     {/if}
   </section>
+  {/if}
+
+  {#if me}
+    <details bind:open={accessOpen}>
+      <summary>{me.delegate ? 'Access keys' : 'Access'}</summary>
+      {#if accessOpen}
+        <KeysPanel {me} channelNames={channelList.map(channel => channel.name)} />
+      {/if}
+    </details>
+  {/if}
 </main>

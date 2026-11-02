@@ -13,6 +13,7 @@
   import type { Channel, OpusPacket, RecordingBytes, ServerMessage } from '../lib/types';
   import { connectSocket, send } from '../lib/ws';
   import { DelayedPlayback } from './delayedPlayback';
+  import { fetchMe, type Me } from '../lib/session';
 
   const levelsStorageKey = 'jarband.spectrum.levels';
   // Shared with the main page, so both play at the same volume.
@@ -44,6 +45,8 @@
   type CursorReadout = { frequency: string; time: string; age: string; level: string; channel: string; station: string };
   let cursor = $state<CursorReadout | null>(null);
   let error = $state('');
+  /** The key's grants; replaying the past from the ruler needs history. */
+  let me = $state<Me | null>(null);
   let listening = $state<string[]>([]);
   let playbackVolume = $state(1);
   let agcEnabled = $state(false);
@@ -428,7 +431,7 @@
 
   /** On the ruler or the playhead: the line follows the pointer, and the audio seeks on release. */
   function onPlayheadDown(event: PointerEvent) {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || !me?.history) return;
     event.preventDefault();
     event.stopPropagation();
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
@@ -813,7 +816,17 @@
     if (waterfallCanvas.width !== oldWidth) sendView();
   }
 
-  onMount(() => {
+  onMount(async () => {
+    try {
+      me = await fetchMe();
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      return;
+    }
+    if (!me.waterfall) {
+      error = 'This key has no access to the waterfall.';
+      return;
+    }
     try {
       const saved = JSON.parse(localStorage.getItem(levelsStorageKey) ?? 'null');
       if (saved && Number.isFinite(saved.minDb) && Number.isFinite(saved.maxDb)) {
@@ -937,7 +950,7 @@
         <span class="field field-station">{cursor.station}</span>
       </span>
     {:else}
-      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen, right-click to listen to the strongest one nearby or stop one, click the ruler to replay the past.</span>
+      <span class="cursor-text">Scroll to zoom, drag to pan, click a channel to listen, right-click to listen to the strongest one nearby or stop one{me?.history ? ', click the ruler to replay the past' : ''}.</span>
     {/if}
     <!-- Only problems are worth a word; a working connection shows just the rates. -->
     <span class="status">{[status === 'Connected' ? '' : status, rateText].filter(Boolean).join(' · ')}</span>
@@ -947,7 +960,7 @@
       onwheel={onWheel} onpointerdown={onPointerDown} onpointermove={onPointerMove}
       onpointerup={onPointerUp} onpointerleave={onPointerLeave} oncontextmenu={onContextMenu}></canvas>
     <div class="cursor" bind:this={cursorLine}></div>
-    <canvas class="ruler" bind:this={rulerCanvas} style:width={`${rulerCssWidth}px`}
+    <canvas class="ruler" class:no-history={!me?.history} bind:this={rulerCanvas} style:width={`${rulerCssWidth}px`}
       title="Seconds into the past. Click to play the channels you listen to from there; click the top to go back to live."
       onpointerdown={onPlayheadDown} onpointermove={onPlayheadMove}
       onpointerup={onPlayheadUp} onpointercancel={onPlayheadCancel}></canvas>
@@ -1197,6 +1210,10 @@
 
   .waterfall canvas {
     height: 100%;
+  }
+
+  .waterfall .ruler.no-history {
+    display: none;
   }
 
   .waterfall .ruler {

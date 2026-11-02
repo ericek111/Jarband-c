@@ -1,3 +1,4 @@
+import { stillSignedIn } from '../lib/session';
 const LINE_MAGIC = 0x4a425350; // JBSP
 const HEADER_BYTES = 48;
 
@@ -65,7 +66,9 @@ export class SpectrumSocket {
     socket.addEventListener('close', () => {
       if (this.closed) return;
       this.onStatus('Disconnected; reconnecting...');
-      setTimeout(() => this.connect(), 1500);
+      setTimeout(async () => {
+        if (!this.closed && await stillSignedIn()) this.connect();
+      }, 1500);
     });
     socket.addEventListener('message', event => {
       if (typeof event.data === 'string') {

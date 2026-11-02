@@ -1,3 +1,4 @@
+import { stillSignedIn } from './session';
 import type { OpusPacket, RecordingBytes, ServerMessage } from './types';
 
 const MAGIC = 0x4a424f50;
@@ -22,7 +23,10 @@ export function connectSocket(
   });
   socket.addEventListener('close', () => {
     onStatus('Disconnected; reconnecting...');
-    setTimeout(() => connectSocket(onMessage, onPacket, onRecordingBytes, onStatus, onSocket), 1500);
+    // A key that was revoked or narrowed closes the socket too; a dead key goes to sign-in.
+    setTimeout(async () => {
+      if (await stillSignedIn()) connectSocket(onMessage, onPacket, onRecordingBytes, onStatus, onSocket);
+    }, 1500);
   });
   socket.addEventListener('message', event => {
     if (typeof event.data === 'string') {
