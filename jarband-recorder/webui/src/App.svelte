@@ -10,7 +10,6 @@
     fetchHistoryIndex,
     fetchRecentHistory,
     fetchUtterancePacketWindow,
-    fetchLastUtterance,
     fetchUtterancePackets,
     historyRangeCacheStats,
     rememberHistoryRecordingFile,
@@ -143,6 +142,8 @@
   let seekRequestId = 0;
   let playingRows = new Set<string>();
   let replayingLast = new Set<string>();
+  /** The last utterance heard on each channel since the page loaded; ↻ replays it without history. */
+  const lastHeard = new Map<string, Utterance>();
   let tickTimer: ReturnType<typeof setInterval>;
 
   const routeOptions: { route: AudioRoute; label: string; description: string }[] = [
@@ -238,7 +239,8 @@
         updateChannel(message.channel);
         break;
       case 'utterance_closed':
-        appendLiveUtterance(message.utterance);
+        lastHeard.set(message.utterance.channel, message.utterance);
+        if (me?.history) appendLiveUtterance(message.utterance);
         break;
       case 'error':
         replayingLast = new Set();
@@ -445,14 +447,13 @@
    */
   async function replayLastWithoutHistory(name: string) {
     const token = seekRequestId;
+    const utterance = lastHeard.get(name);
+    if (!utterance) {
+      replayingLast = new Set();
+      status = `Nothing heard on ${name} yet`;
+      return;
+    }
     try {
-      const utterance = await fetchLastUtterance(name);
-      if (token !== seekRequestId || !replayingLast.has(name)) return;
-      if (!utterance) {
-        replayingLast = new Set();
-        status = `No recording for ${name}`;
-        return;
-      }
       const packets = await fetchUtterancePackets(utterance, `history:${name}`);
       if (token !== seekRequestId || !replayingLast.has(name)) return;
       const playbackMode = {

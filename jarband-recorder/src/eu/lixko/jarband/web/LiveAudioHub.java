@@ -29,7 +29,7 @@ public final class LiveAudioHub implements OpusFrameSink {
     private final List<LogicalChannel> channels;
     private final ChannelActivity[] activity;
     private final CopyOnWriteArraySet<Client> clients = new CopyOnWriteArraySet<>();
-    /** Each channel's most recent closed utterance, which keys without history may replay. */
+    /** Each channel's most recent closed utterance: the only recording keys without history may fetch. */
     private final LastUtterance[] lastUtterances;
     private final StationDirectory stations;
 
@@ -258,8 +258,9 @@ public final class LiveAudioHub implements OpusFrameSink {
     private void broadcastUtteranceClosed(LogicalChannel channel, LastUtterance utterance) {
         String message = "{\"type\":\"utterance_closed\",\"utterance\":" + utteranceJson(channel, utterance) + "}";
         for (Client client : clients) {
-            // It points into the recording files, so only clients with history get it.
-            if (client.channel.isOpen() && client.canSeeHistory(channel.id())) {
+            // Clients without history use it only to replay this one utterance, which is all
+            // the recordings route serves them.
+            if (client.channel.isOpen() && client.canSee(channel.id())) {
                 WebSockets.sendText(message, client.channel, null);
             }
         }

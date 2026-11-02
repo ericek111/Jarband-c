@@ -25,14 +25,6 @@ export function fetchHistoryIndex(channels: string[], fromMillis: number, toMill
   return historyIndex.index(channels, fromMillis, toMillis);
 }
 
-/** A channel's last utterance, which any key that can see the channel may replay. */
-export async function fetchLastUtterance(channel: string): Promise<Utterance | null> {
-  const response = await fetch(`/airband/api/last-utterance?channel=${encodeURIComponent(channel)}`);
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`Failed to load the last recording (HTTP ${response.status})`);
-  return (await response.json() as { utterance: Utterance }).utterance;
-}
-
 export function fetchUtterancePackets(utterance: Utterance, streamKey: string, signal?: AbortSignal) {
   return opusPackets.utterance(utterance, streamKey, signal);
 }

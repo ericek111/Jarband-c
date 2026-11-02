@@ -91,7 +91,6 @@ public final class AirbandWebServer implements AutoCloseable {
                 .addExactPath("/airband/ws", Handlers.websocket(new Callback()))
                 .addExactPath("/airband/spectrum/ws", spectrumUpgrade(Handlers.websocket(new SpectrumCallback())))
                 .addExactPath("/airband/api/me", this::meResource)
-                .addExactPath("/airband/api/last-utterance", this::lastUtteranceResource)
                 .addPrefixPath("/airband/api/users", new UsersApi(auth))
                 .addExactPath("/airband/api/recording-files", this::recordingFilesResource)
                 .addExactPath("/airband/api/marks", this::marksResource)
@@ -149,22 +148,6 @@ public final class AirbandWebServer implements AutoCloseable {
                 upgrade.handleRequest(exchange);
             }
         };
-    }
-
-    /** A channel's last utterance, for replaying it; any key that can see the channel may ask. */
-    private void lastUtteranceResource(HttpServerExchange exchange) {
-        List<String> names = queryChannels(exchange.getQueryParameters());
-        var channel = names.size() == 1 ? hub.channelByName(names.get(0)) : null;
-        if (channel == null || !WebAuth.principal(exchange).grants().canSee(channel.name())) {
-            writeError(exchange, StatusCodes.NOT_FOUND, "No such channel");
-            return;
-        }
-        LiveAudioHub.LastUtterance last = hub.lastUtterance(channel.id());
-        if (last == null) {
-            writeError(exchange, StatusCodes.NOT_FOUND, "No recording yet");
-            return;
-        }
-        writeJson(exchange, "{\"utterance\":" + LiveAudioHub.utteranceJson(channel, last) + "}");
     }
 
     /**
