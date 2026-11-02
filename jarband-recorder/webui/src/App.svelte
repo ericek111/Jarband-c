@@ -1783,14 +1783,7 @@
                   </span>
                 {/each}
               </div>
-              <span class="mark-time">
-                {utcDate(mark.millis)} {utcTime(mark.millis)}
-                {#if mark.createdMillis > 0}
-                  <span class="mark-created" title="When the mark was made">
-                    added {utcDate(mark.createdMillis)} {utcTime(mark.createdMillis).slice(0, 5)}Z
-                  </span>
-                {/if}
-              </span>
+              <span class="mark-time">{utcDate(mark.millis)} {utcTime(mark.millis)}</span>
               <span class="mark-note">{mark.note}</span>
               <div class="utterance-actions">
                 <button type="button" class="icon-button" aria-label="Play from this mark"
