@@ -23,6 +23,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 
+import eu.lixko.jarband.web.auth.AuditLog;
 import eu.lixko.jarband.web.auth.Grants;
 import eu.lixko.jarband.web.auth.Principal;
 import eu.lixko.jarband.web.auth.UsersApi;
@@ -235,7 +236,10 @@ public final class AirbandWebServer implements AutoCloseable {
         } else if (exchange.getRequestMethod().equals(Methods.POST)) {
             exchange.getRequestReceiver().receiveFullString((ex, body) -> {
                 try {
-                    writeJson(ex, marks.add(body, principal));
+                    RecordingMarks.Mark mark = marks.add(body, principal);
+                    auth.audit(ex, "mark_add", principal, AuditLog.details("mark", mark.id(),
+                            "channels", String.join(",", mark.channels()), "at", java.time.Instant.ofEpochMilli(mark.millis())));
+                    writeJson(ex, mark.clientJson(mark.channels()).toString());
                 } catch (SecurityException e) {
                     writeError(ex, StatusCodes.FORBIDDEN, e.getMessage());
                 } catch (IllegalArgumentException e) {
@@ -249,7 +253,10 @@ public final class AirbandWebServer implements AutoCloseable {
             try {
                 long id = Long.parseLong(ids == null ? "" : ids.getFirst());
                 switch (marks.delete(id, principal)) {
-                    case DELETED -> writeJson(exchange, "{\"deleted\":" + id + "}");
+                    case DELETED -> {
+                        auth.audit(exchange, "mark_delete", principal, AuditLog.details("mark", id));
+                        writeJson(exchange, "{\"deleted\":" + id + "}");
+                    }
                     case NOT_FOUND -> writeError(exchange, StatusCodes.NOT_FOUND, "No mark " + id);
                     case FORBIDDEN -> writeError(exchange, StatusCodes.FORBIDDEN,
                             "No access to some channels");

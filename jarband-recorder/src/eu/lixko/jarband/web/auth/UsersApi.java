@@ -72,6 +72,8 @@ public final class UsersApi implements HttpHandler {
                     default -> error(ex, StatusCodes.NOT_FOUND, "Unknown action");
                 }
             } catch (SecurityException e) {
+                auth.audit(ex, "key_denied", caller, AuditLog.details("request", action.isEmpty() ? "/" : action,
+                        "target", first(form(body), "id"), "reason", e.getMessage()));
                 error(ex, StatusCodes.FORBIDDEN, e.getMessage());
             } catch (IllegalArgumentException e) {
                 error(ex, StatusCodes.BAD_REQUEST, e.getMessage());
@@ -103,7 +105,10 @@ public final class UsersApi implements HttpHandler {
         requireDelegate(caller);
         Grants grants = grants(form);
         requireWithin(grants, caller);
-        KeyStore.Created created = auth.store().create(caller.userId(), label(form, ""), grants);
+        String label = label(form, "");
+        KeyStore.Created created = auth.store().create(caller.userId(), label, grants);
+        auth.audit(exchange, "key_create", caller, AuditLog.details(
+                "target", created.id(), "label", label, "grants", AuditLog.describe(grants)));
         send(exchange, "{\"id\":\"" + escape(created.id()) + "\",\"key\":\"" + created.key() + "\"}");
     }
 
@@ -117,7 +122,17 @@ public final class UsersApi implements HttpHandler {
             requireWithin(grants, caller);
         }
         String disabled = first(form, "disabled");
-        auth.store().update(id, label(form, null), disabled == null ? null : flag(form, "disabled"), grants);
+        String label = label(form, null);
+        Boolean disabledFlag = disabled == null ? null : flag(form, "disabled");
+        KeyStore.User before = auth.store().user(id);
+        auth.store().update(id, label, disabledFlag, grants);
+        String action = disabledFlag == null || disabledFlag == before.disabled() ? "key_update"
+                : disabledFlag ? "key_disable" : "key_enable";
+        auth.audit(exchange, action, caller, AuditLog.details(
+                "target", id,
+                "label", label == null || label.equals(before.label()) ? null : before.label() + " -> " + label,
+                "grants", grants == null || grants.equals(before.grants()) ? null
+                        : AuditLog.describe(before.grants()) + " -> " + AuditLog.describe(grants)));
         send(exchange, "{\"updated\":\"" + escape(id) + "\"}");
     }
 
@@ -128,6 +143,7 @@ public final class UsersApi implements HttpHandler {
             requireDelegate(caller);
         }
         String key = auth.store().rotate(id);
+        auth.audit(exchange, "key_rotate", caller, AuditLog.details("target", id));
         if (id.equals(caller.userId())) {
             // Keep this browser signed in with the new key.
             WebAuth.setCookie(exchange, key);
@@ -195,6 +211,14 @@ public final class UsersApi implements HttpHandler {
     private static String first(Map<String, List<String>> form, String name) {
         List<String> values = form.get(name);
         return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    private static Map<String, List<String>> form(String body) {
+        try {
+            return parseForm(body);
+        } catch (IllegalArgumentException e) {
+            return Map.of();
+        }
     }
 
     static Map<String, List<String>> parseForm(String body) {

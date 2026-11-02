@@ -23,6 +23,8 @@ public final class AuthCli {
             return;
         }
         KeyStore store = new KeyStore(Path.of(args[0]));
+        AuditLog audit = AuditLog.beside(store.file());
+        String who = "cli:" + System.getProperty("user.name");
         String command = args[1];
         String argument = args.length > 2 ? args[2] : null;
         switch (command) {
@@ -43,11 +45,22 @@ public final class AuthCli {
             }
             case "add-root" -> {
                 KeyStore.Created created = store.create(null, argument == null ? "root" : argument, Grants.ALL);
+                audit.log("key_create", null, who, AuditLog.details("target", created.id(),
+                        "label", argument == null ? "root" : argument, "grants", AuditLog.describe(Grants.ALL)));
                 System.out.println(created.id() + " " + created.key());
             }
-            case "rotate" -> System.out.println(require(argument) + " " + store.rotate(argument));
-            case "disable" -> store.update(require(argument), null, true, null);
-            case "enable" -> store.update(require(argument), null, false, null);
+            case "rotate" -> {
+                System.out.println(require(argument) + " " + store.rotate(argument));
+                audit.log("key_rotate", null, who, AuditLog.details("target", argument));
+            }
+            case "disable" -> {
+                store.update(require(argument), null, true, null);
+                audit.log("key_disable", null, who, AuditLog.details("target", argument));
+            }
+            case "enable" -> {
+                store.update(require(argument), null, false, null);
+                audit.log("key_enable", null, who, AuditLog.details("target", argument));
+            }
             default -> usage();
         }
     }

@@ -7,3 +7,4 @@ target/
 /jarband-recorder/webui/node_modules/
 /web-keys.toml
 /web-keys.toml.*
+/web-audit.jsonl

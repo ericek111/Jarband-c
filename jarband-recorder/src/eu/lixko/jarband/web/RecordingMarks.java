@@ -117,10 +117,10 @@ final class RecordingMarks {
     }
 
     /**
-     * Adds a mark from a request body such as {"millis":…,"channels":[…],"note":"…"} and returns
-     * what the browser gets back. Every channel of the mark must be granted.
+     * Adds a mark from a request body such as {"millis":…,"channels":[…],"note":"…"}.
+     * Every channel of the mark must be granted.
      */
-    synchronized String add(String requestJson, Principal principal) throws IOException {
+    synchronized Mark add(String requestJson, Principal principal) throws IOException {
         Mark request = parse(requestJson);
         if (request == null || request.millis() <= 0 || request.channels().isEmpty()) {
             throw new IllegalArgumentException("A mark needs a time and at least one channel");
@@ -139,7 +139,7 @@ final class RecordingMarks {
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         marks.add(mark);
         marks.sort(Comparator.comparingLong(Mark::millis));
-        return mark.clientJson(mark.channels()).toString();
+        return mark;
     }
 
     /**

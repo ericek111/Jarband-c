@@ -38,6 +38,7 @@ public final class WebAuth {
 
     private final KeyStore store;
     private final String publicOrigin;
+    private final AuditLog audit;
 
     /**
      * @param store        the keys, or {@code null} to let everyone in with every grant; only for a
@@ -47,6 +48,7 @@ public final class WebAuth {
      */
     public WebAuth(KeyStore store, String publicOrigin) {
         this.store = store;
+        this.audit = store == null ? null : AuditLog.beside(store.file());
         this.publicOrigin = normalizeOrigin(publicOrigin);
     }
 
@@ -67,6 +69,8 @@ public final class WebAuth {
         KeyStore store = new KeyStore(keyFile);
         Path rootKey = store.bootstrapIfEmpty();
         if (rootKey != null) {
+            AuditLog.beside(keyFile).log("root_bootstrap", store.users().get(0).id(), "local",
+                    AuditLog.details("key_file", rootKey));
             System.out.println("Airband web: created a root key in " + rootKey
                     + " -- sign in with it, then delete that file");
         }
@@ -84,6 +88,32 @@ public final class WebAuth {
 
     public boolean enabled() {
         return store != null;
+    }
+
+    /** Records an action; does nothing when authentication is off. */
+    public void audit(HttpServerExchange exchange, String action, Principal principal, java.util.Map<String, ?> details) {
+        if (audit != null) {
+            audit.log(action, principal == null ? null : principal.userId(), clientIp(exchange), details);
+        }
+    }
+
+    /**
+     * The client's address. Behind the reverse proxy, every request comes from the proxy, so the
+     * last {@code X-Forwarded-For} entry (the one the proxy added) is used instead, but only for
+     * requests from loopback: from anywhere else the header could say anything.
+     */
+    public static String clientIp(HttpServerExchange exchange) {
+        var source = exchange.getSourceAddress();
+        String direct = source == null || source.getAddress() == null ? "unknown"
+                : source.getAddress().getHostAddress();
+        if (source != null && source.getAddress() != null && source.getAddress().isLoopbackAddress()) {
+            String forwarded = exchange.getRequestHeaders().getLast(Headers.X_FORWARDED_FOR);
+            if (forwarded != null && !forwarded.isBlank()) {
+                String[] hops = forwarded.split(",");
+                return hops[hops.length - 1].strip();
+            }
+        }
+        return direct;
     }
 
     public KeyStore store() {
@@ -142,6 +172,10 @@ public final class WebAuth {
                 if (!exchange.getRequestMethod().equals(Methods.POST)) {
                     exchange.setStatusCode(StatusCodes.METHOD_NOT_ALLOWED);
                 } else if (sameOrigin(exchange)) {
+                    Principal leaving = store == null ? null : authenticate(exchange);
+                    if (leaving != null) {
+                        audit(exchange, "logout", leaving, null);
+                    }
                     setCookie(exchange, "", 0);
                     exchange.setStatusCode(StatusCodes.NO_CONTENT);
                 } else {
@@ -199,13 +233,16 @@ public final class WebAuth {
             Principal principal = store == null ? Principal.LOCAL
                     : key.length() > MAX_KEY_LENGTH ? null : store.authenticate(key);
             if (principal == null) {
-                System.err.println("Airband web: rejected a sign-in from " + ex.getSourceAddress());
+                System.err.println("Airband web: rejected a sign-in from " + clientIp(ex));
+                audit(ex, "login_failed", null, null);
                 ex.setStatusCode(StatusCodes.UNAUTHORIZED);
                 ex.endExchange();
                 return;
             }
             if (store != null) {
                 setCookie(ex, key, COOKIE_MAX_AGE_SECONDS);
+                audit(ex, "login", principal,
+                        AuditLog.details("user_agent", ex.getRequestHeaders().getFirst(Headers.USER_AGENT)));
             }
             ex.setStatusCode(StatusCodes.NO_CONTENT);
             ex.endExchange();
