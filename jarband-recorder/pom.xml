@@ -84,7 +84,6 @@
                 <configuration>
                     <mainClass>${exec.mainClass}</mainClass>
                     <jvmArgs>
-                        <jvmArg>--enable-preview</jvmArg>
                         <jvmArg>--add-modules</jvmArg>
                         <jvmArg>jdk.incubator.vector</jvmArg>
                     </jvmArgs>
