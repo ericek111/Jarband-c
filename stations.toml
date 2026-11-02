@@ -1,19 +1,1759 @@
-# Per-channel station metadata for the web UI. The table name is the channel designator as shown
-# in the UI and the recording folders. Every field is optional.
+# Per-channel station metadata for the web UI. The table name is the channel designator as
+# shown in the UI and the recording folders. Every field is optional.
 #
 #   label = station name shown under the frequency, e.g. "LZIB APP"
 #   bot   = lower vertical limit in hundreds of feet, e.g. "040" is 4000 ft (not octal)
 #   top   = upper vertical limit in hundreds of feet
 #
-# Quote the values to keep leading zeros; bare numbers work too.
+# Generated from ofmx_lz.xml (open flightmaps OFMX snapshot); hand edits are fine.
 
-["134.480"]
-label = "LZBB M"
-bot = 0
-top = 330
+["118.005"]
+label = "LKOL RADIO"
+bot = "000"
+top = "040"
+callsign = "OLOMOUC RADIO"
+
+["118.030"]
+label = "LOGP RADIO"
+callsign = "PINKAFELD RADIO"
+
+["118.055"]
+label = "LKMT ATIS"
+callsign = "MOSNOV ATIS"
+
+["118.080"]
+label = "EPKA RADIO"
+callsign = "MASLOW RADIO"
+
+# also: SALZBURG TOWER
+["118.100"]
+label = "LOWK TWR"
+callsign = "KLAGENFURT TOWER"
+
+["118.105"]
+label = "EPKK GND"
+callsign = "KRAKÓW GROUND"
+
+["118.140"]
+label = "LZDN"
+callsign = "NIVA LETISKO"
+
+["118.155"]
+label = "LKNA APP"
+bot = "000"
+top = "245"
+callsign = "NAMEST APPROACH/RADAR"
+
+["118.200"]
+label = "LOWG TWR"
+bot = "000"
+top = "160"
+callsign = "GRAZ TOWER"
+
+["118.260"]
+label = "EPGL RADIO"
+bot = "000"
+top = "095"
+callsign = "GLIWICE RADIO"
+
+["118.265"]
+label = "LZBIDO"
+callsign = "BIDOVCE TRAFFIC"
+
+["118.280"]
+label = "LKBO RADIO"
+bot = "000"
+top = "040"
+callsign = "BOHUNOVICE RADIO"
+
+["118.305"]
+label = "LZIB TWR"
+bot = "000"
+top = "050"
+callsign = "STEFANIK TOWER"
+
+["118.330"]
+label = "BIELSKO RADIO RADIO"
+bot = "000"
+top = "225"
+callsign = "BIELSKO RADIO"
+
+["118.375"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["118.465"]
+label = "LHCC"
+callsign = "BUDAPEST CONTROL"
+
+# also: TURBIA RADIO
+["118.480"]
+label = "LJUBLJANA INFO"
+bot = "125"
+top = "195"
+callsign = "LJUBLJANA INFORMATION"
+
+["118.525"]
+label = "TFI INFO"
+bot = "000"
+top = "245"
+callsign = "WIEN INFORMATION"
+
+# also: CERKLJE TOWER
+["118.555"]
+label = "LJCE APP"
+bot = "000"
+top = "075"
+callsign = "CERKLJE APPROACH"
+
+["118.580"]
+label = "LZPP TWR"
+bot = "000"
+top = "050"
+callsign = "PIESTANY TOWER"
+
+# also: VÖSLAU RADIO
+["118.605"]
+label = "EPKP RADIO"
+callsign = "POBIEDNIK RADIO"
+
+["118.715"]
+label = "LHBP TWR"
+bot = "000"
+top = "035"
+callsign = "BUDAPEST TOWER"
+
+["118.735"]
+label = "LZJANO"
+callsign = "LEHOTA TRAFFIC"
+
+["118.740"]
+label = "LKLETO RADIO"
+callsign = "LETOVICE RADIO"
+
+["118.755"]
+label = "LKZL RADIO"
+bot = "000"
+top = "040"
+callsign = "ZLIN RADIO"
+
+# also: WARSZAWA INFORMATION
+["118.775"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN RADAR"
+
+["118.830"]
+label = "EPDE APP"
+bot = "000"
+top = "315"
+callsign = "DĘBLIN PRECISION"
+
+["118.900"]
+label = "TULLN TWR"
+bot = "000"
+top = "045"
+callsign = "TULLN TOWER"
+
+["118.905"]
+label = "LOXT TWR"
+bot = "000"
+top = "025"
+callsign = "TULLN AERODROME"
+
+["118.930"]
+label = "EPLK APP"
+bot = "025"
+top = "095"
+callsign = "LASK PRECISION"
+
+["118.980"]
+label = "LZIB APP"
+bot = "000"
+top = "215"
+callsign = "STEFANIK RADAR"
+
+# also: JAROMER RADIO
+["119.105"]
+label = "EPML INFO"
+bot = "000"
+top = "115"
+callsign = "MIELEC INFORMATION"
+
+# also: RADOM GROUND
+["119.155"]
+label = "LZSL APP"
+bot = "080"
+top = "125"
+callsign = "SLIAČ RADAR"
+
+# also: MARIBOR TOWER
+["119.205"]
+label = "MARIBOR APP"
+bot = "000"
+top = "125"
+callsign = "MARIBOR APPROACH"
+
+["119.275"]
+label = "KRAKÓW-ZACHOD INFO"
+bot = "000"
+top = "095"
+callsign = "KRAKOW INFORMATION"
+
+["119.305"]
+label = "EPPT RADIO"
+callsign = "PIOTRKÓW RADIO"
+
+["119.350"]
+label = "LHCC FIC N"
+bot = "000"
+top = "125"
+callsign = "BUDAPEST INFO"
+
+["119.375"]
+label = "LKMT APP"
+bot = "000"
+callsign = "PRAHA RADAR"
+
+["119.400"]
+label = "LOWW TWR"
+bot = "000"
+top = "065"
+callsign = "WIEN TOWER"
+
+["119.410"]
+label = "LHNY INFO"
+callsign = "NYIREGYHAZA INFO"
+
+["119.450"]
+label = "WARSZAWA-WSCHOD INFO"
+bot = "000"
+top = "095"
+callsign = "WARSZAWA INFORMATION"
+
+["119.455"]
+label = "LOXT TWR"
+bot = "000"
+top = "025"
+callsign = "TULLN RADIO (GLIDERS)"
+
+["119.510"]
+label = "LHBP APP"
+bot = "020"
+top = "195"
+callsign = "BUDAPEST APPROACH"
+
+["119.535"]
+label = "EPLB"
+bot = "000"
+top = "095"
+callsign = "NEW STATION"
+
+["119.555"]
+label = "EPKR"
+callsign = "KROSNO RADIO 2"
+
+["119.580"]
+label = "EPCD RADIO"
+callsign = "DEPULTYCZE RADIO"
+
+["119.605"]
+label = "LKTB TWR"
+bot = "000"
+top = "025"
+callsign = "TURANY TOWER"
+
+["119.610"]
+label = "LKDK RADIO"
+bot = "000"
+top = "040"
+callsign = "DVUR RADIO"
+
+["119.655"]
+label = "LKBA RADIO"
+bot = "000"
+top = "040"
+callsign = "BRECLAV RADIO"
+
+["119.800"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN ARRIVAL"
+
+["119.850"]
+label = "LZKZ RADAR"
+callsign = "KOSICE RADAR"
+
+["119.855"]
+label = "LZKZ APP"
+bot = "010"
+top = "135"
+callsign = "KOSICE RADAR"
+
+["119.885"]
+label = "LJUBLJANA ACC"
+callsign = "LJUBLJANA RADAR"
+
+["119.950"]
+label = "KRAKÓW-WSCHOD INFO"
+bot = "000"
+top = "095"
+callsign = "KRAKOW INFORMATION"
+
+["120.005"]
+label = "LKSLUS RADIO"
+callsign = "SLUSOVICE RADIO"
+
+["120.010"]
+label = "LZKV"
+callsign = "KVETOSLAVOV AERODROME"
+
+["120.040"]
+label = "LZMA"
+bot = "000"
+top = "040"
+callsign = "MARTIN TRAFFIC"
+
+["120.055"]
+label = "LZNZ"
+bot = "000"
+top = "040"
+callsign = "NOVE ZAMKY TRAFFIC"
+
+["120.060"]
+label = "EPZW RADIO"
+callsign = "ZAWISZYN RADIO"
+
+# also: KUNOVICE INFORMATION
+["120.105"]
+label = "LKKU TWR"
+bot = "000"
+top = "050"
+callsign = "KUNOVICE VĚŽ TOWER"
+
+# also: CHOTEBOR RADIO
+["120.110"]
+label = "CHOJNA RADIO RADIO"
+callsign = "CHOJNA RADIO"
+
+# also: KUNĚTICE RADIO
+["120.155"]
+label = "LKPD TWR"
+bot = "000"
+top = "050"
+callsign = "PARDUBICE TOWER"
+
+["120.230"]
+label = "EPKT ATIS"
+callsign = "ATIS"
+
+["120.250"]
+label = "LHKE APP"
+bot = "020"
+top = "125"
+callsign = "KECSKEMET APP"
+
+["120.255"]
+label = "EPWR TWR"
+bot = "000"
+top = "021"
+callsign = "WROCŁAW TOWER"
+
+["120.275"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["120.290"]
+label = "DEBRZNO RADIO RADIO"
+callsign = "DEBRZNO RADIO"
+
+["120.315"]
+label = "LKHC RADIO"
+bot = "000"
+top = "040"
+callsign = "HORICE RADIO"
+
+["120.330"]
+label = "LKVY RADIO"
+bot = "000"
+top = "040"
+callsign = "VYSKOV RADIO"
+
+["120.375"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["120.380"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["120.405"]
+label = "LZKZ TWR"
+bot = "000"
+top = "050"
+callsign = "KOŠICE TOWER"
+
+["120.465"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["120.660"]
+label = "EPTO RADIO"
+callsign = "TORUN RADIO"
+
+["120.665"]
+label = "LKMIRA RADIO"
+callsign = "AIRCON RADIO"
+
+["120.680"]
+label = "LKSB RADIO"
+bot = "000"
+top = "040"
+callsign = "STICHOVICE RADIO"
+
+["120.685"]
+label = "LKCHOC RADIO"
+callsign = "CHOCEN RADIO"
+
+# also: TOMASZÓW PRECISION
+["120.755"]
+label = "LZMC APP"
+bot = "020"
+top = "125"
+callsign = "MALACKY RADAR"
+
+["120.805"]
+label = "LKMT TWR"
+bot = "000"
+top = "025"
+callsign = "MOSNOV TOWER"
+
+["120.850"]
+label = "LHKE APP"
+bot = "020"
+top = "125"
+callsign = "KECSKEMET PAR"
+
+["120.865"]
+label = "LKTRBH RADIO"
+callsign = "TREBIHOST RADIO"
+
+["120.905"]
+label = "LZIB GND"
+callsign = "STEFANIK GROUND"
+
+["120.985"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+# also: KRAKÓW APPROACH, KRAKÓW DIRECTOR
+["121.075"]
+label = "KRAKÓW APP"
+bot = "023"
+top = "285"
+callsign = "KRAKÓW APPROACH"
+
+["121.330"]
+label = "LJUBLJANA ACC"
+callsign = "LJUBLJANA RADAR"
+
+["121.350"]
+label = "LZTT TWR"
+bot = "000"
+top = "135"
+callsign = "TATRY TOWER"
+
+["121.390"]
+label = "EPLR RADIO"
+bot = "000"
+top = "145"
+callsign = "RADAWIEC RADIO"
+
+["121.405"]
+label = "EPJS RADIO"
+callsign = "JEŻÓW RADIO"
+
+["121.600"]
+label = "LOWW GND"
+callsign = "WIEN GROUND (EN)"
+
+["121.705"]
+label = "LZKZ APN"
+callsign = "KOŠICE GROUND"
+
+["121.730"]
+label = "LOWW ATIS"
+callsign = "ATIS DEP"
+
+["121.750"]
+label = "LHKE GND"
+callsign = "KECSKEMET GROUND"
+
+["121.775"]
+label = "LOWW GND"
+callsign = "WIEN GROUND (EN)"
+
+# also: KATOWICE GROUND
+# also: WROCŁAW ROUND
+["121.805"]
+label = "EPRZ GND"
+callsign = "RZESZÓW DELIVERY"
+
+["121.905"]
+label = "LHBP GND"
+callsign = "BUDAPEST GROUND"
+
+["121.980"]
+label = "EPKK GND"
+callsign = "KRAKÓW DELIVERY"
+
+["122.005"]
+label = "LKHK RADIO"
+bot = "000"
+top = "040"
+callsign = "KRAL RADIO"
+
+["122.065"]
+label = "LZTT"
+bot = "000"
+top = "040"
+callsign = "TATRY TRAFFIC"
+
+["122.080"]
+label = "LOAS RADIO"
+callsign = "SPITZERBERG RADIO"
+
+["122.125"]
+label = "LOWW GND"
+callsign = "WIEN DELIVERY (EN)"
+
+["122.135"]
+label = "LZRY"
+bot = "000"
+top = "040"
+callsign = "RAZNANY TRAFFIC"
+
+["122.180"]
+label = "LOGW RADIO"
+callsign = "WEITZ RADIO"
+
+["122.190"]
+label = "LKVP RADIO"
+bot = "000"
+top = "040"
+callsign = "HRONOV RADIO"
+
+# also: MICHAŁKÓW RADIO
+["122.205"]
+label = "LKKM RADIO"
+bot = "000"
+top = "040"
+callsign = "KROMERIZ RADIO"
+
+["122.210"]
+label = "LKUO RADIO"
+bot = "000"
+top = "040"
+callsign = "USTI RADIO"
+
+["122.230"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["122.305"]
+label = "EPNT RADIO"
+bot = "000"
+top = "245"
+callsign = "NOWY TARG RADIO"
+
+["122.340"]
+label = "LZDB"
+bot = "000"
+top = "080"
+callsign = "DUBNICA TRAFFIC"
+
+["122.355"]
+label = "LZTEKO"
+callsign = "TEKOVSKY HRADOK TRAFFIC"
+
+["122.360"]
+label = "EPOP RADIO"
+bot = "000"
+top = "055"
+callsign = "OPOLE RADIO"
+
+["122.380"]
+label = "LOAS RADIO"
+callsign = "SPITZERBERG RADIO"
+
+# also: MEDLANKY RADIO
+# also: PIŁA RADIO
+["122.405"]
+label = "EPRG RADIO"
+callsign = "RYBNIK RADIO"
+
+["122.505"]
+label = "LJPT"
+bot = "000"
+top = "027"
+callsign = "PTUJ AERODROME (EN/SLO)"
+
+["122.540"]
+label = "EPZA RADIO"
+bot = "000"
+top = "155"
+callsign = "ZAMOŚĆ RADIO"
+
+# also: POLICKA RADIO
+["122.590"]
+label = "LKMIST RADIO"
+callsign = "MÍSTEK RADIO"
+
+# also: LASZKI RADIO
+["122.600"]
+label = "EPPZ RADIO"
+callsign = "PRZASNYSZ RADIO"
+
+# also: SLADKOVICOVO TRAFFIC
+# also: SUMPERK RADIO
+["122.605"]
+label = "LZKC"
+bot = "000"
+top = "040"
+callsign = "KAMENICA TRAFFIC"
+
+# also: ZAMBERK RADIO
+["122.610"]
+label = "LKKR RADIO"
+bot = "000"
+top = "040"
+callsign = "KRNOV RADIO"
+
+["122.655"]
+label = "LOAN RADIO"
+bot = "000"
+top = "030"
+callsign = "WIENER NEUSTADT RADIO"
+
+["122.700"]
+label = "EPKT RADIO"
+bot = "000"
+top = "035"
+callsign = "KATOWICE RADIO"
+
+# also: FÜRSTENFELD RADIO
+["122.705"]
+label = "LZKMOS RADIO"
+callsign = "KAMENNY MOST RADIO"
+
+["122.750"]
+label = "LHSN APP"
+callsign = "SZOLNOK PRECISION"
+
+["122.755"]
+label = "EPDE TWR"
+bot = "000"
+top = "025"
+callsign = "DEBLIN TOWER"
+
+["122.800"]
+label = "BEZMIECHOWA RADIO"
+callsign = "BEZMIECHOWA RADIO"
+
+# also: CHRUDIM RADIO
+# also: HATĚ RADIO
+# also: ŠTÍPA RADIO
+["122.805"]
+label = "EPZR RADIO"
+bot = "095"
+top = "135"
+callsign = "ŻAR RADIO"
+
+["122.810"]
+label = "LHUD INFO"
+bot = "000"
+top = "095"
+callsign = "SZEGED INFORMATION"
+
+["122.835"]
+label = "BRZESKA WOLA RADIO RADIO"
+callsign = "BRZESKA WOLA RADIO"
+
+["122.855"]
+label = "LOAU RADIO"
+callsign = "STOCKERAU RADIO"
+
+# also: PIASTÓW RADIO
+# also: JELENIA GÓRA RADIO
+["122.905"]
+label = "LZSL TWR"
+bot = "000"
+top = "080"
+callsign = "SLIAČ TOWER"
+
+["122.955"]
+label = "LOWW ATIS"
+callsign = "ATIS ARR"
+
+["122.980"]
+label = "LHBP APP"
+bot = "020"
+top = "195"
+callsign = "BUDAPEST APPROACH"
+
+["123.030"]
+label = "LZRU"
+bot = "000"
+top = "040"
+callsign = "RUZOMBEROK TRAFFIC"
+
+["123.040"]
+label = "POZNAŃ APP"
+bot = "016"
+top = "195"
+callsign = "POZNAŃ APPROACH"
+
+["123.055"]
+label = "LZPE"
+bot = "000"
+top = "080"
+callsign = "PRIEVIDZA TRAFFIC"
+
+["123.060"]
+label = "LZLU"
+bot = "000"
+top = "040"
+callsign = "LUCENEC TRAFFIC"
+
+# also: PUNITZ RADIO
+["123.205"]
+label = "BIAŁYSTOK RADIO RADIO"
+callsign = "BIAŁYSTOK RADIO"
+
+["123.250"]
+label = "WR. NEUSTADT WEST TWR"
+bot = "000"
+top = "065"
+callsign = "WR, NEUSTADT TOWER"
+
+# also: NEUSTADT TOWER
+["123.255"]
+label = "EPKK TWR"
+bot = "000"
+top = "023"
+callsign = "KRAKÓW TOWER"
+
+["123.260"]
+label = "LHBC INFO"
+callsign = "BÉKÉSCSABA INFO"
+
+# also: SVIDNIK TRAFFIC
+# also: MESTO RADIO
+["123.405"]
+label = "LZNI"
+bot = "000"
+top = "040"
+callsign = "NITRA TRAFFIC"
+
+["123.480"]
+label = "LKKOTV RADIO"
+callsign = "KOTVRDOVICE RADIO"
+
+# also: FRYDLANT RADIO
+# also: JIHLAVA RADIO
+["123.490"]
+label = "LKBR RADIO"
+bot = "000"
+top = "040"
+callsign = "BROUMOV RADIO"
+
+["123.500"]
+label = "LZTRNA RADIO"
+callsign = "KOPANKA RADIO"
+
+# also: MURSKA SOBOTA AERODROME (EN/SLO)
+["123.505"]
+label = "LZSV"
+bot = "000"
+top = "040"
+callsign = "SPISSKA TRAFFIC"
+
+# also: JESENIK RADIO
+# also: SKUTEC RADIO
+["123.510"]
+label = "LKHN RADIO"
+bot = "000"
+top = "040"
+callsign = "HRANICE RADIO"
+
+["123.590"]
+label = "LKPN RADIO"
+bot = "000"
+top = "095"
+callsign = "PODHORANY RADIO"
+
+# also: SENICA TRAFFIC
+# also: ZABREH RADIO
+["123.605"]
+label = "LZOC"
+bot = "000"
+top = "040"
+callsign = "OCOVA TRAFFIC"
+
+["123.665"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["123.680"]
+label = "LZHL"
+bot = "000"
+top = "040"
+callsign = "HOLIC TRAFFIC"
+
+["123.800"]
+label = "LOWW TWR"
+bot = "000"
+top = "065"
+callsign = "WIEN TOWER"
+
+["123.860"]
+label = "LHBP APP"
+bot = "020"
+top = "195"
+callsign = "BUDAPEST APPROACH"
+
+["123.880"]
+label = "LJUBLJANA INFO"
+bot = "125"
+top = "195"
+callsign = "LJUBLJANA INFORMATION"
+
+["123.930"]
+label = "LZDV"
+bot = "000"
+top = "040"
+callsign = "DUBOVA TRAFFIC"
+
+["123.935"]
+label = "LZPT"
+bot = "000"
+top = "040"
+callsign = "PARTIZANSKE TRAFFIC"
+
+["123.975"]
+label = "WARSZAWA-POLNOC 1 INFO"
+callsign = "WARSZAWA INFORMATION"
+
+["124.050"]
+label = "LKMT APP"
+bot = "000"
+callsign = "PRAHA RADAR"
+
+["124.080"]
+label = "EPKT GND"
+callsign = "KATOWICE DELIVERY"
+
+["124.115"]
+label = "EPWS RADIO"
+bot = "000"
+top = "055"
+callsign = "SZYMANÓW RADIO"
+
+["124.155"]
+label = "LZZI TWR"
+bot = "000"
+top = "095"
+callsign = "ZILINA TOWER"
+
+["124.300"]
+label = "BRATISLAVA-WEST INFO"
+bot = "000"
+top = "080"
+callsign = "BRATISLAVA INFORMATION"
+
+["124.330"]
+label = "EPWR ATIS"
+callsign = "WROCŁAW ATIS"
+
+["124.400"]
+label = "FIC SOUTH INFO"
+bot = "000"
+top = "245"
+callsign = "WIEN INFORMATION"
+
+["124.515"]
+label = "LKBREZ RADIO"
+callsign = "BREZI RADIO"
+
+["124.565"]
+label = "EPWR DEL"
+callsign = "WROCŁAW DELIVERY"
+
+["124.775"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["124.880"]
+label = "PORTOROZ APP"
+callsign = "PORTOROZ APPROACH"
+
+["124.955"]
+label = "EPRZ ATIS"
+callsign = "ATIS"
+
+["125.030"]
+label = "EPTM TWR"
+bot = "000"
+top = "055"
+callsign = "TOMASZÓW TWR"
+
+["125.055"]
+label = "WARSZAWA APP"
+bot = "035"
+top = "245"
+callsign = "WARSZAWA APPROACH"
+
+["125.090"]
+label = "LKBANO RADIO"
+callsign = "BÁNOV RADIO"
+
+["125.110"]
+label = "LOAG RADIO"
+callsign = "KREMS RADIO"
+
+["125.175"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN RADAR"
+
+["125.255"]
+label = "LOAR RADIO"
+callsign = "ALTLICHTENWARTH RADIO"
+
+["125.275"]
+label = "GDANSK-ZACHOD INFO"
+callsign = "GDANSK INFORMATION"
+
+["125.285"]
+label = "LKLU RADIO"
+bot = "000"
+top = "095"
+callsign = "LUHAČOVICE RADIO"
+
+["125.300"]
+label = "LHSN ATIS"
+callsign = "SZOLNOK ATIS"
+
+["125.330"]
+label = "LKVR RADIO"
+bot = "000"
+top = "040"
+callsign = "VRCHLABI RADIO"
+
+["125.355"]
+label = "EPLK APP"
+bot = "025"
+top = "095"
+callsign = "LASK APPROACH"
+
+["125.375"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["125.430"]
+label = "LKTB GND"
+callsign = "TURANY GROUND"
+
+["125.450"]
+label = "WARSZAWA ACC"
+callsign = "WARSZAWA CONTROL"
+
+["125.500"]
+label = "LHCC FIC W"
+bot = "000"
+top = "125"
+callsign = "BUDAPEST INFO"
+
+["125.605"]
+label = "LOAD RADIO"
+callsign = "VÖLTENDORF RADIO"
+
+["125.610"]
+label = "LKPI RADIO"
+bot = "000"
+top = "040"
+callsign = "PRIBYSLAV RADIO"
+
+["125.680"]
+label = "LZKOMO"
+callsign = "KOMOCA TRAFFIC"
+
+# also: BOJKOVICE RADIO
+# also: BOLERADICE RADIO
+# also: BORITOV RADIO
+# also: BOROVNIK RADIO
+# also: BORSICE RADIO
+# also: BRŤOV RADIO
+# also: BRUSNE RADIO
+# also: BUDISKOVICE RADIO
+# also: BUDKOV RADIO
+# also: BYSTRICE RADIO
+# also: CEBIN RADIO
+# also: CHORNICE RADIO
+# also: CHOTEC RADIO
+# also: CHVOJENEC RADIO
+# also: TŘEBOVÁ RADIO
+# also: DĚTŘICHOV RADIO
+# also: HARTA RADIO
+# also: HAŤ RADIO
+# also: JEHNEDI RADIO
+# also: KOZMICE RADIO
+# also: KVASINY RADIO
+# also: LUKLA RADIO
+# also: BEROUN RADIO
+# also: MIROSLAV RADIO
+# also: ZVOLE RADIO
+# also: OPAVA RADIO
+# also: PĚNČÍN RADIO
+# also: PRIM RADIO
+# also: SAZOMIN RADIO
+# also: SEDLIŠTĚ RADIO
+# also: SKUDLY RADIO
+# also: STRÁŽNICE RADIO
+# also: STUDENEC RADIO
+# also: ŠUMVALD RADIO
+# also: TŘEBÍČ RADIO
+# also: TRNÁVKA RADIO
+# also: TRUTNOV RADIO
+# also: VESELÍ RADIO
+# also: ZÁHOŘÍ RADIO
+["125.830"]
+label = "LKBOBR RADIO"
+callsign = "BOBROVA RADIO"
+
+["125.910"]
+label = "LHDC INFO"
+callsign = "DEBRECEN INFO"
+
+["125.965"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["126.030"]
+label = "EPRA RADIO"
+callsign = "RADOM TOWER"
+
+["126.100"]
+label = "PRAHA W INFO"
+bot = "000"
+top = "095"
+callsign = "PRAHA INFORMATION"
+
+["126.130"]
+label = "EPKK ATIS"
+callsign = "KRAKÓW ATIS"
+
+["126.300"]
+label = "POZNAN-POLNOC INFO"
+bot = "000"
+top = "095"
+callsign = "POZNAN INFORMATION"
+
+["126.375"]
+label = "LHPA ATIS"
+callsign = "PAPA AIRBASE INFORMATION"
+
+["126.385"]
+label = "EPLK ATIS"
+callsign = "ŁASK ATIS"
+
+["126.475"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["126.505"]
+label = "LKNA TWR"
+bot = "000"
+top = "030"
+callsign = "NAMEST TOWER"
+
+# also: KRAKÓW APPROACH, KRAKÓW DIRECTOR
+["126.530"]
+label = "KRAKÓW APP"
+bot = "023"
+top = "285"
+callsign = "KRAKÓW APPROACH"
+
+["126.805"]
+label = "EPRZ TWR"
+bot = "000"
+top = "145"
+callsign = "RZESZÓW TOWER"
+
+["126.875"]
+label = "LHKE ATIS"
+callsign = "KECSKEMET AIRBASE INFORMATION"
+
+["126.900"]
+label = "UZHOROD TWR"
+bot = "000"
+top = "085"
+callsign = "UZHHOROD"
+
+["126.905"]
+label = "LKPJ RADIO"
+bot = "000"
+top = "040"
+callsign = "PROSTEJOV RADIO"
+
+["126.915"]
+label = "LHPP INFO"
+callsign = "POGÁNY INFORMATION"
+
+["126.975"]
+label = "KRAKÓW APP"
+bot = "023"
+top = "285"
+callsign = "KRAKÓW APPROACH"
+
+["127.105"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["127.125"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["127.150"]
+label = "GDANSK-WSCHOD INFO"
+callsign = "GDANSK INFORMATION"
+
+["127.210"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["127.250"]
+label = "POZNAN-POLUDNIE INFO"
+bot = "000"
+top = "095"
+callsign = "POZNAN INFORMATION"
+
+["127.280"]
+label = "GDAŃSK APP"
+callsign = "GDAŃSK APPROACH"
+
+["127.350"]
+label = "LKTB APP"
+bot = "000"
+callsign = "PRAHA RADAR"
+
+["127.425"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["127.750"]
+label = "LHSN APP"
+callsign = "SZOLNOK APP"
+
+["127.780"]
+label = "LKPO RADIO"
+bot = "000"
+top = "075"
+callsign = "PREROV RADIO"
+
+["127.825"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["127.860"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["127.885"]
+label = "EPTM ATIS"
+callsign = "TOMASZÓW ATIS"
+
+["127.940"]
+label = "EPNL RADIO"
+callsign = "ŁOSOSINA RADIO"
+
+["128.100"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["128.105"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["128.230"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["128.255"]
+label = "EPDE APP"
+bot = "000"
+top = "315"
+callsign = "DEBLIN APPROACH"
+
+["128.365"]
+label = "LKPD APP"
+bot = "000"
+top = "095"
+callsign = "PARDUBICE APPROACH / RADAR"
+
+["128.525"]
+label = "LKMT DEL"
+callsign = "MOSNOV DELIVERY"
+
+["128.575"]
+label = "WARSZAWA-ZACHOD INFO"
+bot = "000"
+top = "095"
+callsign = "WARSZAWA INFORMATION"
+
+["128.655"]
+label = "LZIB ATIS"
+callsign = "ŠTEFÁNIK DEPARTURE"
+
+["128.680"]
+label = "EPRA APP"
+bot = "000"
+top = "245"
+callsign = "RADOM APPROACH"
+
+["128.700"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["128.805"]
+label = "WARSZAWA APP"
+bot = "035"
+top = "245"
+callsign = "WARSZAWA APPROACH"
+
+["128.880"]
+label = "LJUBLJANA ACC"
+callsign = "LJUBLJANA RADAR"
+
+["128.905"]
+label = "LKHB RADIO"
+bot = "000"
+top = "040"
+callsign = "BROD RADIO"
+
+["128.925"]
+label = "POZNAŃ APP"
+bot = "016"
+top = "195"
+callsign = "POZNAŃ APPROACH"
+
+["128.950"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["129.005"]
+label = "EPRA APP"
+bot = "000"
+top = "245"
+callsign = "RADOM PRECISION"
+
+["129.050"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN RADAR"
+
+["129.255"]
+label = "EPKT TWR"
+bot = "000"
+top = "023"
+callsign = "KATOWICE TOWER"
+
+["129.275"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["129.355"]
+label = "LZKZ APP"
+bot = "010"
+top = "135"
+callsign = "KOSICE RADAR"
+
+["129.380"]
+label = "WARSZAWA APP"
+bot = "035"
+top = "245"
+callsign = "WARSZAWA DIRECTOR"
+
+["129.500"]
+label = "LHPA TWR"
+bot = "000"
+top = "040"
+callsign = "PAPA TWR"
+
+# also: MALACKY TOWER
+["129.575"]
+label = "LZMC APP"
+bot = "020"
+top = "125"
+callsign = "MALACKY RADAR"
+
+["129.805"]
+label = "PORTOROZ APP"
+callsign = "PORTOROZ APPROACH"
+
+["129.910"]
+label = "LHPR INFO"
+callsign = "PER INFORMATION"
+
+["130.005"]
+label = "LOAN RADIO"
+bot = "000"
+top = "030"
+callsign = "WIENER NEUSTADT RADIO"
+
+["130.130"]
+label = "LZJS"
+bot = "000"
+top = "040"
+callsign = "JASNA TRAFFIC"
+
+["130.150"]
+label = "WR. NEUSTADT WEST TWR"
+bot = "000"
+top = "065"
+callsign = "WR, NEUSTADT TOWER"
+
+["130.155"]
+label = "LOXN TWR"
+callsign = "NEUSTADT WEST RADIO"
+
+["130.235"]
+label = "LJUBLJANA ACC"
+callsign = "LJUBLJANA RADAR"
+
+["130.250"]
+label = "LHSN GND"
+callsign = "SZOLNOK GND"
+
+["130.255"]
+label = "EPTM APP"
+callsign = "TOMASZÓW APPROACH"
+
+["130.540"]
+label = "LKMK RADIO"
+bot = "000"
+top = "040"
+callsign = "TREBOVA RADIO"
+
+# also: PAVLOVICE RADIO
+["130.555"]
+label = "LKKRAV RADIO"
+callsign = "KRAVI HORA RADIO"
+
+["130.560"]
+label = "LKNACH RADIO"
+callsign = "NACHOD RADIO"
+
+["130.575"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["130.580"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["130.590"]
+label = "LKZN RADIO"
+bot = "000"
+top = "040"
+callsign = "ZNOJMO RADIO"
+
+["130.605"]
+label = "LKVM RADIO"
+bot = "000"
+top = "095"
+callsign = "MYTO RADIO"
+
+["130.610"]
+label = "LKKY RADIO"
+bot = "000"
+top = "095"
+callsign = "KYJOV RADIO"
+
+["131.005"]
+label = "BYDGOSZCZ INFORMATION INFO"
+callsign = "BYDGOSZCZ INFORMATION"
+
+["131.025"]
+label = "WIEN ACC"
+callsign = "MILITARY RADAR"
+
+["131.105"]
+label = "LKTB ATIS"
+callsign = "TURANY ATIS"
+
+["131.150"]
+label = "MIL OP INFO"
+callsign = "MIL(ITARY) OPERATION"
+
+["131.250"]
+label = "LHPA APP"
+bot = "020"
+top = "095"
+callsign = "PAPA APP"
+
+["131.325"]
+label = "BRATISLAVA-EAST INFO"
+bot = "000"
+top = "100"
+callsign = "BRATISLAVA INFORMATION"
+
+["131.850"]
+label = "LZTT GND"
+callsign = "TATRY HANDLING"
+
+["132.015"]
+label = "LZTN"
+bot = "000"
+top = "040"
+callsign = "TRENCIN TRAFFIC"
+
+["132.055"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["132.065"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["132.080"]
+label = "LZTR"
+bot = "000"
+top = "050"
+callsign = "BOLERAZ TRAFFIC"
+
+["132.355"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["132.380"]
+label = "LHBP ATIS"
+callsign = "ATIS"
+
+["132.480"]
+label = "LJUBLJANA ACC"
+callsign = "LJUBLJANA RADAR"
+
+["132.500"]
+label = "LHSN TWR"
+bot = "000"
+top = "040"
+callsign = "SZOLNOK TWR"
+
+["132.600"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["132.735"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["132.785"]
+label = "LZSY"
+bot = "000"
+top = "040"
+callsign = "SURANY TRAFFIC"
+
+["132.790"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["132.805"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["132.890"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["133.000"]
+label = "LHCC FIC E"
+bot = "000"
+top = "125"
+callsign = "BUDAPEST INFO"
+
+["133.080"]
+label = "EPLK TWR"
+bot = "000"
+top = "025"
+callsign = "LASK TOWER"
+
+["133.130"]
+label = "LZTT ATIS"
+callsign = "TATRY ATIS"
+
+["133.155"]
+label = "LKKA RADIO"
+bot = "000"
+top = "040"
+callsign = "KRIZANOV RADIO"
+
+["133.200"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["133.205"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["133.250"]
+label = "LHPA GND"
+callsign = "PAPA GROUND"
+
+["133.390"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["133.410"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["133.530"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["133.535"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["133.660"]
+label = "GDAŃSK APP"
+callsign = "GDAŃSK APP"
+
+["133.730"]
+label = "LZKZ ATIS"
+callsign = "KOŠICE ATIS"
+
+["133.880"]
+label = "LZIB ATIS"
+callsign = "ŠTEFÁNIK ARRIVAL"
+
+["134.125"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN ARRIVAL"
+
+["134.305"]
+label = "MARIBOR APP"
+bot = "000"
+top = "125"
+callsign = "MARIBOR APPROACH"
+
+["134.325"]
+label = "LZPW RADAR"
+bot = "050"
+top = "080"
+callsign = "PREŠOV RADAR"
+
+["134.365"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["134.475"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["134.540"]
+label = "LHBP GND"
+callsign = "BUDAPEST DELIVERY"
+
+["134.585"]
+label = "LHSM INFO"
+callsign = "BALATON INFO"
+
+["134.590"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["134.625"]
+label = "FIC NORTH INFO"
+bot = "000"
+top = "245"
+callsign = "WIEN INFORMATION"
+
+["134.675"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN RADAR"
+
+["134.855"]
+label = "LHCC FIC NE"
+bot = "000"
+top = "125"
+callsign = "BUDAPEST INFORMATION"
+
+["134.925"]
+label = "WARSZAWA ACC"
+callsign = "WARSZAWA CONTROL"
 
 ["134.930"]
 label = "LZIB APP"
-bot = 0
-top = 120
+bot = "000"
+top = "215"
+callsign = "STEFANIK RADAR"
 
+["135.115"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["135.135"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["135.180"]
+label = "EPKC RADIO"
+callsign = "CZYŻYNY RADIO"
+
+# also: BUDAPEST CONTROL
+["135.205"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["135.280"]
+label = "LJUBLJANA ACC"
+callsign = "LJUBLJANA RADAR"
+
+["135.300"]
+label = "LHPA APP"
+bot = "020"
+top = "095"
+callsign = "PAPA PRECISION"
+
+["135.330"]
+label = "LKBUDK RADIO"
+callsign = "BUDKOVICE RADIO"
+
+["135.405"]
+label = "KRAKÓW APP"
+bot = "023"
+top = "285"
+callsign = "KRAKÓW APPROACH, KRAKÓW DIRECTOR"
+
+["135.460"]
+label = "PRAHA CTL"
+bot = "035"
+top = "225"
+callsign = "PRAHA CONTROL"
+
+["135.505"]
+label = "LZPW TWR"
+bot = "000"
+top = "050"
+callsign = "PREŠOV TOWER"
+
+# also: BUDAPEST CONTROL
+["135.555"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["135.700"]
+label = "LH01 INFO"
+callsign = "KASTELY INFO(HUN,EN,GE"
+
+["135.750"]
+label = "LHKE TWR"
+bot = "000"
+top = "040"
+callsign = "TOWER"
+
+["135.965"]
+label = "BRATISLAVA RADAR"
+bot = "000"
+callsign = "BRATISLAVA RADAR"
+
+["136.125"]
+label = "TULLN APP"
+bot = "000"
+top = "065"
+callsign = "TULLN RADAR"
+
+["136.175"]
+label = "PRAHA E INFO"
+bot = "000"
+callsign = "PRAHA INFORMATION"
+
+["136.215"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["136.250"]
+label = "WIEN APP"
+bot = "000"
+top = "245"
+callsign = "WIEN RADAR"
+
+["136.275"]
+label = "MORAVA INFO"
+bot = "000"
+top = "095"
+callsign = "PRAHA INFORMATION"
+
+["136.380"]
+label = "BUDAPEST RADAR"
+callsign = "BUDAPEST CONTROL/RADAR"
+
+["136.430"]
+label = "EPLB TWR"
+bot = "000"
+top = "135"
+callsign = "LUBLIN TOWER"
+
+["136.625"]
+label = "TULLN TWR"
+bot = "000"
+top = "045"
+callsign = "TULLN TOWER"
