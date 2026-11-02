@@ -210,6 +210,10 @@ public final class WebAuth {
         }, StandardCharsets.UTF_8);
     }
 
+    static void setCookie(HttpServerExchange exchange, String key) {
+        setCookie(exchange, key, COOKIE_MAX_AGE_SECONDS);
+    }
+
     private static void setCookie(HttpServerExchange exchange, String value, int maxAgeSeconds) {
         exchange.getResponseHeaders().add(Headers.SET_COOKIE, COOKIE + "=" + value
                 + "; Path=" + COOKIE_PATH + "; Max-Age=" + maxAgeSeconds

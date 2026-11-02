@@ -113,6 +113,12 @@ public final class KeyStore {
         reloadIfChanged();
         User user = byKeyHash.get(keySha256);
         if (user == null) {
+            // Perhaps a key added from the shell a moment ago. This costs only a stat unless
+            // the file changed.
+            reloadNow();
+            user = byKeyHash.get(keySha256);
+        }
+        if (user == null) {
             return null;
         }
         Grants grants = effectiveGrants(user.id());
@@ -142,17 +148,80 @@ public final class KeyStore {
         return List.copyOf(byId.values());
     }
 
-    /** Adds a key under {@code parentId} (or a new root when null) and returns the key itself. */
-    public synchronized String create(String parentId, String label, Grants grants) throws IOException {
+    /** A new user's id and its key, which is never stored and so is only known this once. */
+    public record Created(String id, String key) {
+    }
+
+    /** Adds a key under {@code parentId}, or a new root when null. */
+    public synchronized Created create(String parentId, String label, Grants grants) throws IOException {
+        reloadNow();
         if (parentId != null && !byId.containsKey(parentId)) {
             throw new IllegalArgumentException("No user " + parentId);
         }
         String key = newKey();
-        addUser(parentId, label, grants, key);
+        return new Created(addUser(parentId, label, grants, key), key);
+    }
+
+    /** Gives the user a new key and returns it. The old key stops working at once. */
+    public synchronized String rotate(String id) throws IOException {
+        reloadNow();
+        MutableTomlTable table = table(id);
+        String key = newKey();
+        table.set("key_sha256", sha256(key));
+        save();
         return key;
     }
 
-    private void addUser(String parentId, String label, Grants grants, String key) throws IOException {
+    /** Replaces the user's label, disabled flag and grants; a null argument leaves that part as is. */
+    public synchronized void update(String id, String label, Boolean disabled, Grants grants) throws IOException {
+        reloadNow();
+        MutableTomlTable table = table(id);
+        if (label != null) {
+            table.set("label", label);
+        }
+        if (disabled != null) {
+            table.set("disabled", disabled);
+        }
+        if (grants != null) {
+            writeGrants(table, grants);
+        }
+        save();
+    }
+
+    /** Whether {@code id} is below {@code ancestorId} in the tree, not counting itself. */
+    public synchronized boolean isBelow(String id, String ancestorId) {
+        Set<String> seen = new HashSet<>();
+        User user = byId.get(id);
+        while (user != null && user.parentId() != null && seen.add(user.id())) {
+            if (user.parentId().equals(ancestorId)) {
+                return true;
+            }
+            user = byId.get(user.parentId());
+        }
+        return false;
+    }
+
+    private MutableTomlTable table(String id) {
+        if (!byId.containsKey(id)) {
+            throw new IllegalArgumentException("No user " + id);
+        }
+        MutableTomlArray array = (MutableTomlArray) document.getArray("user");
+        for (int i = 0; i < array.size(); i++) {
+            MutableTomlTable table = array.getTable(i);
+            if (id.equals(table.getString("id"))) {
+                return table;
+            }
+        }
+        throw new IllegalStateException("User " + id + " is indexed but not in the document");
+    }
+
+    /** Picks up a hand edit before changing the file, so the change does not undo it. */
+    private void reloadNow() {
+        lastReloadCheckMillis = 0;
+        reloadIfChanged();
+    }
+
+    private String addUser(String parentId, String label, Grants grants, String key) throws IOException {
         String id;
         do {
             id = "u_" + randomBase32(5);
@@ -169,6 +238,7 @@ public final class KeyStore {
         writeGrants(table, grants);
         document.getOrCreateArray("user").add(table);
         save();
+        return id;
     }
 
     private static void writeGrants(MutableTomlTable table, Grants grants) {

@@ -25,6 +25,7 @@ import java.util.zip.ZipFile;
 
 import eu.lixko.jarband.web.auth.Grants;
 import eu.lixko.jarband.web.auth.Principal;
+import eu.lixko.jarband.web.auth.UsersApi;
 import eu.lixko.jarband.web.auth.WebAuth;
 import io.undertow.Handlers;
 import io.undertow.Undertow;
@@ -89,6 +90,7 @@ public final class AirbandWebServer implements AutoCloseable {
                 .addExactPath("/airband/ws", Handlers.websocket(new Callback()))
                 .addExactPath("/airband/spectrum/ws", spectrumUpgrade(Handlers.websocket(new SpectrumCallback())))
                 .addExactPath("/airband/api/me", this::meResource)
+                .addPrefixPath("/airband/api/users", new UsersApi(auth))
                 .addExactPath("/airband/api/recording-files", this::recordingFilesResource)
                 .addExactPath("/airband/api/marks", this::marksResource)
                 .addPrefixPath("/airband/recordings", this::recordingResource)
