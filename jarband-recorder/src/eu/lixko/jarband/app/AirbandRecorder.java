@@ -261,6 +261,7 @@ public final class AirbandRecorder {
             }
 
             long lastStatusNanos = System.nanoTime();
+            long statsIntervalNanos = config.statsIntervalSeconds() * 1_000_000_000L;
             long lastRepaintNanos = 0L;
             while (!Thread.currentThread().isInterrupted()) {
                 boolean anyDone = false;
@@ -288,7 +289,7 @@ public final class AirbandRecorder {
                     lastRepaintNanos = now;
                     debug.repaintActivity();
                 }
-                if (now - lastStatusNanos > 1_000_000_000L) {
+                if (statsIntervalNanos > 0 && now - lastStatusNanos > statsIntervalNanos) {
                     lastStatusNanos = now;
                     for (SdrPipeline pipeline : pipelines) {
                         System.out.printf("SDR %d: %s; squelch open %,d / %,d channels, above threshold %,d, "

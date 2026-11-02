@@ -76,11 +76,12 @@ public final class AcarsProcessor implements AutoCloseable {
                     counters.opens(), counters.writeFailures(),
                     counters.connected() ? "connected" : "no reader"));
         }
-        for (AcarsChannelProcessor channel : channels) {
-            AcarsChannelProcessor.Levels levels = channel.levelsAndReset();
-            status.append(String.format(Locale.ROOT, "%n  %.3f: envelope RMS %.1f dBFS, peak %.1f dBFS",
-                    levels.frequencyHz() / 1_000_000.0, levels.rmsDbfs(), levels.peakDbfs()));
-        }
+        // Per-channel envelope levels, off to keep the console short.
+        // for (AcarsChannelProcessor channel : channels) {
+        //     AcarsChannelProcessor.Levels levels = channel.levelsAndReset();
+        //     status.append(String.format(Locale.ROOT, "%n  %.3f: envelope RMS %.1f dBFS, peak %.1f dBFS",
+        //             levels.frequencyHz() / 1_000_000.0, levels.rmsDbfs(), levels.peakDbfs()));
+        // }
         return status.toString();
     }
 

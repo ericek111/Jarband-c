@@ -65,6 +65,8 @@ preroll_millis = 80
 [debug]
 waterfall = false
 channel_waterfall = false
+# Console receiver stats (RF level, squelch, VDL2/ACARS output) every this many seconds; 0 = off.
+stats_interval_seconds = 1
 
 [web]
 enabled = true

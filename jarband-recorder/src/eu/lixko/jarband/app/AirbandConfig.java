@@ -42,6 +42,8 @@ public record AirbandConfig(
         int squelchPrerollMillis,
         boolean waterfall,
         boolean channelWaterfall,
+        // How often the console prints receiver stats; 0 turns them off.
+        int statsIntervalSeconds,
         boolean webEnabled,
         String webHost,
         int webPort,
@@ -134,6 +136,7 @@ public record AirbandConfig(
             80,
             false,
             false,
+            1,
             true,
             "127.0.0.1",
             8080,
@@ -200,6 +203,7 @@ public record AirbandConfig(
                 (int) number(toml, "squelch.preroll_millis", DEFAULTS.squelchPrerollMillis),
                 bool(toml, "debug.waterfall", DEFAULTS.waterfall),
                 bool(toml, "debug.channel_waterfall", DEFAULTS.channelWaterfall),
+                statsInterval(toml),
                 bool(toml, "web.enabled", DEFAULTS.webEnabled),
                 string(toml, "web.host", DEFAULTS.webHost),
                 (int) number(toml, "web.port", DEFAULTS.webPort),
@@ -245,6 +249,14 @@ public record AirbandConfig(
     private static boolean bool(TomlParseResult toml, String key, boolean fallback) {
         Boolean value = toml.getBoolean(key);
         return value != null ? value : fallback;
+    }
+
+    private static int statsInterval(TomlParseResult toml) {
+        int seconds = (int) number(toml, "debug.stats_interval_seconds", DEFAULTS.statsIntervalSeconds);
+        if (seconds < 0) {
+            throw new IllegalArgumentException("debug.stats_interval_seconds must be 0 or more");
+        }
+        return seconds;
     }
 
     private static Vdl2MatchedFilter.Config matchedFilter(TomlParseResult toml,
