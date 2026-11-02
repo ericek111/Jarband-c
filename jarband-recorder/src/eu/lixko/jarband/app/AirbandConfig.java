@@ -53,7 +53,8 @@ public record AirbandConfig(
         // Every web route needs a key from this file. Turning it off is allowed only on loopback.
         boolean webAuth,
         Path webAuthFile,
-        // The origin browsers see through the reverse proxy, e.g. "https://airband.example".
+        // Optional: the origin browsers see through the reverse proxy, e.g. "https://airband.example".
+        // When set, state-changing requests and WebSocket upgrades must come from it.
         String webPublicOrigin,
         boolean vdl2Enabled,
         List<Integer> vdl2FrequenciesHz,

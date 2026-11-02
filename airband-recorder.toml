@@ -80,8 +80,9 @@ spectrum_lines_per_second = 20
 # auth = false is refused unless host is loopback.
 auth = true
 auth_file = "web-keys.toml"
-# The origin browsers see through the reverse proxy. Requests that change something and
-# WebSocket upgrades must come from it. When unset, the Origin is compared with the Host header.
+# Optional. Only needed if other, less trusted sites share this domain (sibling subdomains
+# count as the same site for the cookie): requests that change something and WebSocket
+# upgrades must then come from this origin, the one browsers see through the reverse proxy.
 # public_origin = "https://airband.example"
 
 [vdl2]

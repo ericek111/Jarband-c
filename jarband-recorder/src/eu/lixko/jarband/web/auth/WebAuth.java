@@ -22,9 +22,11 @@ import io.undertow.websockets.spi.WebSocketHttpExchange;
  * so a restart keeps people signed in and rotating or disabling a key takes effect on the next
  * request. Anonymous visitors only get the sign-in page.
  *
- * <p>The cookie is {@code SameSite=Lax} so that following a bookmark from another site still
- * signs in; requests that change something and WebSocket upgrades must also come from our own
- * origin, which stops other sites from using the cookie.
+ * <p>The cookie is {@code SameSite=Lax}: following a bookmark from another site still signs in,
+ * but other sites cannot make the browser use the cookie for anything else. Pages on a sibling
+ * subdomain count as the same site, though; for a domain shared with other content, setting
+ * {@code web.public_origin} also requires requests that change something and WebSocket
+ * upgrades to come from that origin.
  */
 public final class WebAuth {
     public static final String COOKIE = "jb_key";
@@ -41,7 +43,7 @@ public final class WebAuth {
      * @param store        the keys, or {@code null} to let everyone in with every grant; only for a
      *                     server that listens on loopback
      * @param publicOrigin the scheme, host and port the browser sees through the reverse proxy,
-     *                     such as {@code https://airband.example}; blank to compare with the Host header
+     *                     such as {@code https://airband.example}; blank to skip the Origin check
      */
     public WebAuth(KeyStore store, String publicOrigin) {
         this.store = store;
@@ -226,6 +228,10 @@ public final class WebAuth {
      * cannot read the answer to a plain GET.
      */
     private boolean sameOrigin(HttpServerExchange exchange) {
+        if (publicOrigin.isEmpty()) {
+            // Off unless configured; SameSite=Lax alone keeps other sites out.
+            return true;
+        }
         boolean safe = (exchange.getRequestMethod().equals(Methods.GET)
                 || exchange.getRequestMethod().equals(Methods.HEAD))
                 && !isWebSocketUpgrade(exchange);
@@ -237,16 +243,7 @@ public final class WebAuth {
             // Not a browser, so not a page riding on someone's cookie.
             return true;
         }
-        origin = normalizeOrigin(origin);
-        if (!publicOrigin.isEmpty()) {
-            return origin.equals(publicOrigin);
-        }
-        String host = exchange.getRequestHeaders().getFirst(Headers.HOST);
-        if (host == null) {
-            return false;
-        }
-        int scheme = origin.indexOf("://");
-        return scheme >= 0 && origin.substring(scheme + 3).equals(host.toLowerCase(Locale.ROOT));
+        return normalizeOrigin(origin).equals(publicOrigin);
     }
 
     private static boolean isWebSocketUpgrade(HttpServerExchange exchange) {
