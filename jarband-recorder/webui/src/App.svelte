@@ -135,7 +135,7 @@
   /** The range selected on the timeline, to download. */
   let selection: TimeRange | null = null;
   /** Channels in the history filter left out of the download. */
-  let exportExcluded = new Set<string>();
+  let selectTool = false;
   let exportLayout: ExportLayout = 'mix';
   let exportAbort: AbortController | null = null;
   let exportProgress = '';
@@ -172,7 +172,6 @@
   $: markChannels = [...(selected.size > 0 ? selected : live)].sort();
   $: if (marksOpen) void loadMarks();
   $: exportChoices = [...selected].sort();
-  $: exportChannels = exportChoices.filter(name => !exportExcluded.has(name));
   $: timelineMarks = marks
     .filter(mark => mark.channels.some(name => selected.has(name)))
     .map((mark): TimelineMark => ({
@@ -565,6 +564,11 @@
   }
 
   /** Moves one end of the selection to the playhead, as Audacity's [ and ] do. */
+  /** Selected, non-muted channels. */
+  function exportChannelNames() {
+    return exportChoices.filter(name => !mutedHistoryChannels.has(name));
+  }
+
   function setSelectionEdge(edge: 'from' | 'to') {
     const millis = currentTimelinePlayhead();
     const from = edge === 'from' ? millis : selection?.fromMillis ?? millis;
@@ -572,16 +576,10 @@
     changeSelection({ fromMillis: Math.min(from, to), toMillis: Math.max(from, to) });
   }
 
-  function toggleExportChannel(name: string) {
-    const next = new Set(exportExcluded);
-    if (!next.delete(name)) next.add(name);
-    exportExcluded = next;
-  }
-
   async function downloadExport() {
     if (!selection || exportAbort) return;
     const controller = new AbortController();
-    const channels = exportChannels;
+    const channels = exportChannelNames();
     exportAbort = controller;
     try {
       const { blob, fileName } = await exportRecording({
@@ -603,12 +601,12 @@
   }
 
   function durationText(millis: number) {
-    if (millis < 60_000) return `${(millis / 1000).toFixed(1)} s`;
+    if (millis < 60_000) return `${(millis / 1000).toFixed(1).padStart(4, '0')} s`;
     const seconds = Math.round(millis / 1000);
     const h = Math.floor(seconds / 3600);
-    const m = Math.floor(seconds / 60) % 60;
-    const s = seconds % 60;
-    return h ? `${h} h ${m} min` : m ? `${m} min ${s} s` : `${s} s`;
+    const m = String(Math.floor(seconds / 60) % 60).padStart(2, '0');
+    const s = String(seconds % 60).padStart(2, '0');
+    return h ? `${h} h ${m} min` : `${m} min ${s} s`;
   }
 
   function sortedMarks(items: RecordingMark[]) {
@@ -1760,12 +1758,29 @@
       onSpeedChange={changePlaybackSpeed}
       onSkipSilenceChange={changeSkipSilence}
       onShowListChange={changeShowHistoryList}
-      marks={timelineMarks} {selection} onSelectionChange={changeSelection}
+      marks={timelineMarks} {selection} bind:selectTool onSelectionChange={changeSelection}
       downloadCount={playheadUtterances.length} onDownload={downloadPlayheadUtterances}
       {downloadFormat} onDownloadFormatChange={changeDownloadFormat} />
 
     {#if selected.size > 0}
       <div class="export-panel">
+        <span class="export-label">Download:</span>
+        <span class="export-tools">
+          <button type="button" class="icon-button" class:tool-on={selectTool}
+            aria-pressed={selectTool} aria-label="Select a range"
+            title="Select a range: drag across the timeline (or hold Shift and drag). Drag an edge to adjust it, Esc clears it."
+            onclick={() => selectTool = !selectTool}>
+            <span class="icon-symbol">⇹</span>
+          </button>
+          <button type="button" class="icon-button" disabled={exportAbort !== null} onclick={() => setSelectionEdge('from')}
+            aria-label="Start range at playhead" title="Start range at playhead">
+            <span class="icon-symbol">↦</span>
+          </button>
+          <button type="button" class="icon-button" disabled={exportAbort !== null} onclick={() => setSelectionEdge('to')}
+            aria-label="End range at playhead" title="End range at playhead">
+            <span class="icon-symbol">↤</span>
+          </button>
+        </span>
         {#if selection}
           <span class="export-range">
             {utcDate(selection.fromMillis)} {utcTime(selection.fromMillis)} to
@@ -1776,34 +1791,19 @@
         {:else}
           <span class="filter-empty">No range selected. Use ⇹ or Shift+drag on the timeline.</span>
         {/if}
-        <button type="button" disabled={exportAbort !== null} onclick={() => setSelectionEdge('from')}
-          title="Start the range at the playhead">Start at playhead</button>
-        <button type="button" disabled={exportAbort !== null} onclick={() => setSelectionEdge('to')}
-          title="End the range at the playhead">End at playhead</button>
         {#if selection}
-          {#if exportChoices.length > 1}
-            <div class="export-channels">
-              {#each exportChoices as name}
-                <label>
-                  <input type="checkbox" checked={!exportExcluded.has(name)} disabled={exportAbort !== null}
-                    onchange={() => toggleExportChannel(name)} />
-                  {name}
-                </label>
-              {/each}
-            </div>
-          {/if}
-          {#if exportChannels.length > 1}
+          {#if exportChannelNames().length > 1}
             <select bind:value={exportLayout} disabled={exportAbort !== null}
               aria-label="How to download several channels">
-              <option value="mix">Mix into one mono track</option>
-              <option value="separate">One file per channel (zip)</option>
+              <option value="mix">mix into mono</option>
+              <option value="separate">per channel (zip)</option>
             </select>
           {/if}
           {#if exportAbort}
             <button type="button" onclick={() => exportAbort?.abort()}>Cancel</button>
           {:else}
             <button type="button" onclick={downloadExport}
-              disabled={exportChannels.length === 0 || selection.toMillis <= selection.fromMillis}>
+              disabled={exportChannelNames().length === 0 || selection.toMillis <= selection.fromMillis}>
               Download
             </button>
             <button type="button" onclick={() => changeSelection(null)}>Clear</button>

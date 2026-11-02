@@ -40,6 +40,7 @@
     realtime,
     marks,
     selection,
+    selectTool = $bindable(false),
     downloadCount,
     downloadFormat,
     onNavigate,
@@ -73,6 +74,8 @@
     realtime: boolean;
     marks: TimelineMark[];
     selection: TimeRange | null;
+    /** Plain drag selects a range. */
+    selectTool?: boolean;
     /** How many transmissions are under the playhead, for the download button. */
     downloadCount: number;
     downloadFormat: 'ogg' | 'wav';
@@ -101,7 +104,6 @@
   let dragAnchorMillis = 0;
   /** A drag that began a new selection seeks instead when it turns out to be a click. */
   let dragStartedSelection = false;
-  let selectTool = $state(false);
   let hoverCursor = $state('');
   let hoverTitle = $state('');
   let viewFromMillis = $state(0);
@@ -665,25 +667,16 @@
       </button>
     </div>
     <div class="control-group select-tool">
-      <button type="button" class="icon-button" disabled={!selected || downloadCount === 0}
-        aria-label="Download the transmissions under the playhead"
-        title={downloadCount > 1
-          ? `Download the ${downloadCount} transmissions under the playhead, as ${downloadCount > 4 ? 'a zip of ' : ''}${downloadFormat.toUpperCase()} files`
-          : downloadCount === 1 ? `Download the transmission under the playhead, as ${downloadFormat.toUpperCase()}`
-          : 'Nothing under the playhead to download'}
-        onclick={onDownload}>
-        <span class="icon-symbol">⤓</span>
-      </button>
       <button type="button" class="format-toggle"
         title="What transmissions download as, here and in the list: OGG keeps the recorded Opus as it is, WAV decodes it. Click to switch."
         onclick={() => onDownloadFormatChange(downloadFormat === 'ogg' ? 'wav' : 'ogg')}>
         {downloadFormat.toUpperCase()}
       </button>
-      <button type="button" class="icon-button" class:tool-on={selectTool} disabled={!selected}
-        aria-pressed={selectTool} aria-label="Select a range"
-        title="Select a range: drag across the timeline (or hold Shift and drag). Drag an edge to adjust it, Esc clears it."
-        onclick={() => selectTool = !selectTool}>
-        <span class="icon-symbol">⇹</span>
+      <button type="button" class="icon-button" disabled={!selected || downloadCount === 0}
+        aria-label={downloadCount > 1 ? `Download ${downloadCount} utterances` : 'Download single utterance'}
+        title={downloadCount > 1 ? `Download ${downloadCount} utterances` : 'Download single utterance'}
+        onclick={onDownload}>
+        <span class="icon-symbol">⤓</span>
       </button>
     </div>
     <div class="control-group zoom-buttons">
@@ -842,12 +835,6 @@
     cursor: grab;
     touch-action: none;
     user-select: none;
-  }
-
-  .tool-on {
-    border-color: #8fb6ff;
-    background: rgb(120 170 255 / 0.2);
-    color: #d6e4ff;
   }
 
   .history-timeline:active {

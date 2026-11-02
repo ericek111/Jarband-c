@@ -555,14 +555,6 @@ button.live {
   overflow-wrap: anywhere;
 }
 
-.export-channels input[type="checkbox"] {
-  min-height: 0;
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  padding: 0;
-}
-
 .export-panel {
   display: flex;
   flex-wrap: wrap;
@@ -575,16 +567,19 @@ button.live {
   color: #e8edf2;
 }
 
-.export-channels {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
+.export-tools {
+  display: inline-flex;
+  gap: 6px;
 }
 
-.export-channels label {
-  display: flex;
-  gap: 6px;
-  align-items: center;
+.export-label {
+  color: #aab6c2;
+}
+
+.tool-on {
+  border-color: #8fb6ff;
+  background: rgb(120 170 255 / 0.2);
+  color: #d6e4ff;
 }
 
 .export-panel select {
