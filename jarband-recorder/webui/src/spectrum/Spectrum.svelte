@@ -824,7 +824,7 @@
       return;
     }
     if (!me.waterfall) {
-      error = 'This key has no access to the waterfall.';
+      error = 'No waterfall access.';
       return;
     }
     try {

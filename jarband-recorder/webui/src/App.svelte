@@ -1816,7 +1816,7 @@
 
   {#if me}
     <details bind:open={accessOpen}>
-      <summary>{me.delegate ? 'Access keys' : 'Access'}</summary>
+      <summary>Access</summary>
       {#if accessOpen}
         <KeysPanel {me} channelNames={channelList.map(channel => channel.name)} />
       {/if}

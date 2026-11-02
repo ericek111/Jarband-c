@@ -8,10 +8,10 @@
 
   type Flag = 'history' | 'waterfall' | 'marks' | 'delegate';
   const flags: { flag: Flag; label: string; description: string }[] = [
-    { flag: 'history', label: 'History', description: 'Play and download recordings of its channels' },
-    { flag: 'waterfall', label: 'Waterfall', description: 'See the live waterfall of the whole band' },
-    { flag: 'marks', label: 'Marks', description: 'See, add and delete marks on its channels' },
-    { flag: 'delegate', label: 'Create keys', description: 'Hand out keys with a part of its own access' }
+    { flag: 'history', label: 'History', description: 'Recordings' },
+    { flag: 'waterfall', label: 'Waterfall', description: 'Full-band waterfall' },
+    { flag: 'marks', label: 'Marks', description: 'Read and write marks' },
+    { flag: 'delegate', label: 'Create keys', description: 'Manage sub-keys' }
   ];
   const chipLimit = 6;
 
@@ -145,13 +145,13 @@
   }
 
   function rotate(user: KeyUser) {
-    if (!confirm(`Give "${user.label || user.id}" a new key? The current one stops working at once.`)) return;
+    if (!confirm(`Rotate key "${user.label || user.id}"? The old key stops working.`)) return;
     void run(async () => reveal(user.label || user.id, (await rotateUser(user.id)).key));
   }
 
   function rotateOwn() {
-    if (!confirm('Replace your own key? This browser stays signed in; everywhere else that uses it is signed out.')) return;
-    void run(async () => reveal('your own key', (await rotateUser(me.id)).key));
+    if (!confirm('Rotate your key? Other sessions get signed out.')) return;
+    void run(async () => reveal('you', (await rotateUser(me.id)).key));
   }
 
   function reveal(label: string, key: string) {
@@ -165,7 +165,7 @@
       await navigator.clipboard.writeText(which === 'key' ? revealed.key : signInLink(revealed.key));
       copied = which;
     } catch {
-      error = 'Copying failed; select the key and copy it by hand.';
+      error = 'Copy failed.';
     }
   }
 
@@ -177,7 +177,7 @@
 
   function statusOf(user: KeyUser) {
     if (user.disabled) return { text: 'Disabled', kind: 'off' };
-    if (!user.active) return { text: 'Off: a key above is disabled', kind: 'off' };
+    if (!user.active) return { text: 'Parent disabled', kind: 'off' };
     return null;
   }
 
@@ -207,52 +207,48 @@
   <form class="editor" onsubmit={save}>
     <div class="editor-head">
       <h3>{editing === 'new' ? 'New key' : 'Edit key'}</h3>
-      {#if editing === 'new'}<span class="muted">It gets at most what your own key has.</span>{/if}
     </div>
 
     <label class="field">
       <span class="field-label">Label</span>
-      <input bind:value={form.label} maxlength="100" placeholder="Who or what this key is for, e.g. tower laptop" />
+      <input bind:value={form.label} maxlength="100" placeholder="e.g. tower laptop" />
     </label>
 
     <div class="field">
       <div class="field-row">
         <span class="field-label">Channels</span>
-        {#if !form.all}<span class="muted">{form.channels.size} of {grantable.length} selected</span>{/if}
+        {#if !form.all}<span class="muted">{form.channels.size}/{grantable.length}</span>{/if}
       </div>
       {#if allChannels}
         <label class="toggle">
           <input type="checkbox" bind:checked={form.all} />
-          <span>All channels, including ones added later</span>
+          <span>All channels</span>
         </label>
       {/if}
       {#if !form.all}
         <div class="channel-tools">
           <input type="search" bind:value={channelFilter} placeholder="Filter channels" aria-label="Filter channels" />
-          <button type="button" onclick={() => selectShown(true)}>Select {channelFilter ? 'shown' : 'all'}</button>
-          <button type="button" onclick={() => selectShown(false)}>Clear {channelFilter ? 'shown' : 'all'}</button>
+          <button type="button" onclick={() => selectShown(true)}>All</button>
+          <button type="button" onclick={() => selectShown(false)}>None</button>
         </div>
         <div class="channel-picker">
           {#each shownChannels as name (name)}
             <button type="button" class="pick" class:picked={form.channels.has(name)}
               aria-pressed={form.channels.has(name)} onclick={() => toggleChannel(name)}>{name}</button>
           {:else}
-            <span class="muted">No channel matches.</span>
+            <span class="muted">No match</span>
           {/each}
         </div>
       {/if}
     </div>
 
     <div class="field">
-      <span class="field-label">Also allow</span>
+      <span class="field-label">Permissions</span>
       <div class="permissions">
         {#each grantableFlags as item}
-          <label class="permission">
+          <label class="permission" title={item.description}>
             <input type="checkbox" bind:checked={form[item.flag]} />
-            <span>
-              <strong>{item.label}</strong>
-              <span class="muted">{item.description}</span>
-            </span>
+            <span>{item.label}</span>
           </label>
         {/each}
       </div>
@@ -260,8 +256,8 @@
 
     <div class="actions">
       <button type="submit" class="primary" disabled={busy || !formValid}
-        title={formValid ? '' : 'Give it at least one channel or the waterfall'}>
-        {editing === 'new' ? 'Create key' : 'Save changes'}
+        title={formValid ? '' : 'Select a channel'}>
+        {editing === 'new' ? 'Create' : 'Save'}
       </button>
       <button type="button" onclick={() => (editing = null)}>Cancel</button>
     </div>
@@ -271,12 +267,12 @@
 <div class="keys-panel">
   <div class="card own">
     <div class="own-text">
-      <span class="eyebrow">Signed in</span>
+      <span class="eyebrow">Your access</span>
       {@render grantChips(me)}
     </div>
     {#if me.auth}
       <div class="actions">
-        <button type="button" disabled={busy} onclick={rotateOwn}>Replace my key</button>
+        <button type="button" disabled={busy} onclick={rotateOwn}>Rotate my key</button>
         <button type="button" onclick={() => void signOut()}>Sign out</button>
       </div>
     {/if}
@@ -285,17 +281,16 @@
   {#if revealed}
     <div class="card revealed" role="status">
       <div>
-        <strong>New key for {revealed.label}</strong>
-        <span class="muted">Copy it now. It is not stored and cannot be shown again.</span>
+        <strong>Key for {revealed.label}</strong>
+        <span class="muted">Shown only once.</span>
       </div>
       <code class="key-text" aria-label="The new key">{revealed.key}</code>
       <div class="actions">
         <button type="button" class:primary={copied !== 'key'} onclick={() => void copy('key')}>
           {copied === 'key' ? 'Copied ✓' : 'Copy key'}
         </button>
-        <button type="button" onclick={() => void copy('link')}
-          title="Opening this link signs in with the key; anyone you send it to gets this access">
-          {copied === 'link' ? 'Link copied ✓' : 'Copy sign-in link'}
+        <button type="button" onclick={() => void copy('link')} title="Login link with the key">
+          {copied === 'link' ? 'Copied ✓' : 'Copy link'}
         </button>
         <button type="button" onclick={() => (revealed = null)}>Done</button>
       </div>
@@ -306,7 +301,7 @@
 
   {#if me.delegate}
     <div class="list-head">
-      <h3>Keys you manage {#if loaded}<span class="muted">({users.length})</span>{/if}</h3>
+      <h3>Keys {#if loaded}<span class="muted">({users.length})</span>{/if}</h3>
       {#if editing !== 'new'}
         <button type="button" class="primary" onclick={startCreate}>+ New key</button>
       {/if}
@@ -315,7 +310,7 @@
     {#if editing === 'new'}{@render editor()}{/if}
 
     {#if loaded && users.length === 0 && editing !== 'new'}
-      <p class="empty">No keys yet. A new key can get any part of your own access, and you can change or disable it later.</p>
+      <p class="empty">No keys.</p>
     {/if}
 
     <div class="tree">
@@ -325,7 +320,7 @@
           <div class="card key" class:inactive={status !== null}>
             <div class="key-main">
               <div class="key-title">
-                <strong>{user.label || 'Unnamed key'}</strong>
+                <strong>{user.label || '(unnamed)'}</strong>
                 {#if status}<span class="pill pill-{status.kind}">{status.text}</span>{/if}
               </div>
               {@render grantChips(user)}
@@ -337,8 +332,7 @@
               <button type="button" disabled={busy} onclick={() => toggleDisabled(user)}>
                 {user.disabled ? 'Enable' : 'Disable'}
               </button>
-              <button type="button" disabled={busy} onclick={() => rotate(user)}
-                title="Replace the key; the current one stops working">New key</button>
+              <button type="button" disabled={busy} onclick={() => rotate(user)}>Rotate</button>
             </div>
           </div>
           {#if editing === user.id}{@render editor()}{/if}
@@ -409,9 +403,7 @@
   .channel-picker { display: flex; flex-wrap: wrap; gap: 6px; max-height: 240px; overflow: auto; padding: 2px; }
   .pick { padding: 4px 10px; border-radius: 999px; font-size: 13px; color: #aab6c2; }
   .pick.picked { background: #175f40; border-color: #2fbe75; color: #effff5; }
-  .permissions { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
-  .permission { padding: 8px 10px; border: 1px solid #2a3440; border-radius: 6px; }
-  .permission > span { display: grid; gap: 2px; }
+  .permissions { display: flex; flex-wrap: wrap; gap: 8px 20px; }
 
   @media (max-width: 640px) {
     .node { margin-left: calc(var(--depth) * 12px); }

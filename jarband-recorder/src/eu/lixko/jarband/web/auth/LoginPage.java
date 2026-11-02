@@ -43,7 +43,7 @@ final class LoginPage {
             <body>
             <form id="form">
               <h1>Jarband</h1>
-              <label for="key">Access key</label>
+              <label for="key">Key</label>
               <input id="key" name="key" type="password" autocomplete="current-password" required autofocus>
               <button id="submit" type="submit">Sign in</button>
               <p id="error" role="alert"></p>
@@ -71,9 +71,9 @@ final class LoginPage {
                   location.replace(nextPath());
                   return;
                 }
-                error.textContent = response.status === 401 ? 'This key is not valid.' : 'Sign-in failed.';
+                error.textContent = response.status === 401 ? 'Invalid key.' : 'Sign-in failed.';
               } catch {
-                error.textContent = 'The server could not be reached.';
+                error.textContent = 'Server unreachable.';
               }
               button.disabled = false;
             }

@@ -142,20 +142,20 @@ public final class UsersApi implements HttpHandler {
         }
         boolean self = id.equals(caller.userId());
         if ((self && !selfAllowed) || (!self && !auth.store().isBelow(id, caller.userId()))) {
-            throw new SecurityException("Not a key you manage: " + id);
+            throw new SecurityException("Not your key: " + id);
         }
         return id;
     }
 
     private static void requireDelegate(Principal caller) {
         if (!caller.grants().delegate()) {
-            throw new SecurityException("This key cannot manage other keys");
+            throw new SecurityException("No permission to manage keys");
         }
     }
 
     private static void requireWithin(Grants grants, Principal caller) {
         if (!grants.isSubsetOf(caller.grants())) {
-            throw new SecurityException("A key can only be given what you have yourself");
+            throw new SecurityException("Grants exceed your own");
         }
     }
 

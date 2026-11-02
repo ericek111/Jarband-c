@@ -126,7 +126,7 @@ final class RecordingMarks {
             throw new IllegalArgumentException("A mark needs a time and at least one channel");
         }
         if (!request.channels().stream().allMatch(principal.grants()::canSee)) {
-            throw new SecurityException("No access to some of the mark's channels");
+            throw new SecurityException("No access to some channels");
         }
         String note = request.note().strip();
         if (note.length() > MAX_NOTE_LENGTH) {

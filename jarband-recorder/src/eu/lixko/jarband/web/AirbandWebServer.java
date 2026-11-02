@@ -252,7 +252,7 @@ public final class AirbandWebServer implements AutoCloseable {
                     case DELETED -> writeJson(exchange, "{\"deleted\":" + id + "}");
                     case NOT_FOUND -> writeError(exchange, StatusCodes.NOT_FOUND, "No mark " + id);
                     case FORBIDDEN -> writeError(exchange, StatusCodes.FORBIDDEN,
-                            "The mark also covers channels you have no access to");
+                            "No access to some channels");
                 }
             } catch (NumberFormatException e) {
                 writeError(exchange, StatusCodes.BAD_REQUEST, "A mark id is needed");
