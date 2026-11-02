@@ -6,6 +6,8 @@ import java.net.URI;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 import io.undertow.server.HttpHandler;
@@ -13,6 +15,7 @@ import io.undertow.server.HttpServerExchange;
 import io.undertow.server.handlers.Cookie;
 import io.undertow.util.AttachmentKey;
 import io.undertow.util.Headers;
+import io.undertow.util.HttpString;
 import io.undertow.util.Methods;
 import io.undertow.util.StatusCodes;
 import io.undertow.websockets.spi.WebSocketHttpExchange;
@@ -35,9 +38,11 @@ public final class WebAuth {
     private static final String LOGIN_PATH = "/airband/login";
     private static final int MAX_KEY_LENGTH = 256;
     private static final AttachmentKey<Principal> PRINCIPAL = AttachmentKey.create(Principal.class);
+    private static final HttpString X_REAL_IP = new HttpString("X-Real-IP");
 
     private final KeyStore store;
     private final String publicOrigin;
+    private final List<Cidr> trustedProxies;
     private final AuditLog audit;
 
     /**
@@ -45,26 +50,33 @@ public final class WebAuth {
      *                     server that listens on loopback
      * @param publicOrigin the scheme, host and port the browser sees through the reverse proxy,
      *                     such as {@code https://airband.example}; blank to skip the Origin check
+     * @param trustedProxies IPs or CIDRs of reverse proxies whose forwarding headers are believed,
+     *                     in addition to loopback
      */
-    public WebAuth(KeyStore store, String publicOrigin) {
+    public WebAuth(KeyStore store, String publicOrigin, List<String> trustedProxies) {
         this.store = store;
         this.audit = store == null ? null : AuditLog.beside(store.file());
         this.publicOrigin = normalizeOrigin(publicOrigin);
+        var proxies = new ArrayList<Cidr>();
+        for (String proxy : trustedProxies) {
+            proxies.add(Cidr.parse(proxy));
+        }
+        this.trustedProxies = List.copyOf(proxies);
     }
 
     /**
      * Opens the key store, or refuses to run without one unless the server only listens on
      * loopback. Makes and reports a root key the first time.
      */
-    public static WebAuth open(boolean enabled, Path keyFile, String publicOrigin, String listenHost)
-            throws IOException {
+    public static WebAuth open(boolean enabled, Path keyFile, String publicOrigin, List<String> trustedProxies,
+            String listenHost) throws IOException {
         if (!enabled) {
             if (!isLoopback(listenHost)) {
                 throw new IllegalArgumentException("web.auth = false is only allowed when web.host is loopback, not "
                         + listenHost);
             }
             System.err.println("Airband web: authentication is OFF; every visitor has every grant");
-            return new WebAuth(null, publicOrigin);
+            return new WebAuth(null, publicOrigin, trustedProxies);
         }
         KeyStore store = new KeyStore(keyFile);
         Path rootKey = store.bootstrapIfEmpty();
@@ -75,7 +87,7 @@ public final class WebAuth {
                     + " -- sign in with it, then delete that file");
         }
         System.out.printf("Airband web: %,d keys from %s%n", store.users().size(), store.file());
-        return new WebAuth(store, publicOrigin);
+        return new WebAuth(store, publicOrigin, trustedProxies);
     }
 
     private static boolean isLoopback(String host) {
@@ -98,22 +110,96 @@ public final class WebAuth {
     }
 
     /**
-     * The client's address. Behind the reverse proxy, every request comes from the proxy, so the
-     * last {@code X-Forwarded-For} entry (the one the proxy added) is used instead, but only for
-     * requests from loopback: from anywhere else the header could say anything.
+     * The client's address. Requests from loopback or {@code web.trusted_proxies} use the
+     * forwarding headers: {@code X-Forwarded-For} is walked from the right past trusted hops, so
+     * the result is the address the outermost trusted proxy saw; without it, {@code X-Real-IP}.
+     * From anywhere else the headers could say anything, so the socket address is used.
      */
-    public static String clientIp(HttpServerExchange exchange) {
+    public String clientIp(HttpServerExchange exchange) {
         var source = exchange.getSourceAddress();
-        String direct = source == null || source.getAddress() == null ? "unknown"
-                : source.getAddress().getHostAddress();
-        if (source != null && source.getAddress() != null && source.getAddress().isLoopbackAddress()) {
-            String forwarded = exchange.getRequestHeaders().getLast(Headers.X_FORWARDED_FOR);
-            if (forwarded != null && !forwarded.isBlank()) {
-                String[] hops = forwarded.split(",");
-                return hops[hops.length - 1].strip();
+        if (source == null || source.getAddress() == null) {
+            return "unknown";
+        }
+        InetAddress direct = source.getAddress();
+        if (!trusted(direct)) {
+            return direct.getHostAddress();
+        }
+        String forwarded = String.join(",", exchange.getRequestHeaders().get(Headers.X_FORWARDED_FOR) == null
+                ? List.of() : exchange.getRequestHeaders().get(Headers.X_FORWARDED_FOR));
+        String[] hops = forwarded.split(",");
+        String client = null;
+        for (int i = hops.length - 1; i >= 0; i--) {
+            String hop = hops[i].strip();
+            if (hop.isEmpty()) {
+                continue;
+            }
+            client = hop;
+            InetAddress address = literal(hop);
+            if (address == null || !trusted(address)) {
+                break;
             }
         }
-        return direct;
+        if (client == null) {
+            client = exchange.getRequestHeaders().getFirst(X_REAL_IP);
+        }
+        return client == null || client.isBlank() ? direct.getHostAddress() : client.strip();
+    }
+
+    private boolean trusted(InetAddress address) {
+        if (address.isLoopbackAddress()) {
+            return true;
+        }
+        for (Cidr proxy : trustedProxies) {
+            if (proxy.contains(address)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** An IP literal, or {@code null} for anything else; never a DNS lookup. */
+    private static InetAddress literal(String text) {
+        if (text.startsWith("[") && text.endsWith("]")) {
+            text = text.substring(1, text.length() - 1);
+        }
+        if (!text.matches("[0-9a-fA-F.:]+")) {
+            return null;
+        }
+        try {
+            return InetAddress.getByName(text);
+        } catch (UnknownHostException e) {
+            return null;
+        }
+    }
+
+    private record Cidr(byte[] network, int bits) {
+        static Cidr parse(String text) {
+            String[] parts = text.strip().split("/", 2);
+            InetAddress address = literal(parts[0]);
+            if (address == null) {
+                throw new IllegalArgumentException("web.trusted_proxies: not an IP or CIDR: " + text);
+            }
+            byte[] bytes = address.getAddress();
+            int bits = parts.length == 2 ? Integer.parseInt(parts[1]) : bytes.length * 8;
+            if (bits < 0 || bits > bytes.length * 8) {
+                throw new IllegalArgumentException("web.trusted_proxies: bad prefix length: " + text);
+            }
+            return new Cidr(bytes, bits);
+        }
+
+        boolean contains(InetAddress address) {
+            byte[] bytes = address.getAddress();
+            if (bytes.length != network.length) {
+                return false;
+            }
+            for (int bit = 0; bit < bits; bit += 8) {
+                int mask = bits - bit >= 8 ? 0xff : (0xff << (8 - (bits - bit))) & 0xff;
+                if (((bytes[bit / 8] ^ network[bit / 8]) & mask) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     public KeyStore store() {

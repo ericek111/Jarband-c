@@ -86,6 +86,9 @@ auth_file = "web-keys.toml"
 # count as the same site for the cookie): requests that change something and WebSocket
 # upgrades must then come from this origin, the one browsers see through the reverse proxy.
 # public_origin = "https://airband.example"
+# Reverse proxies whose X-Forwarded-For / X-Real-IP give the client address in logs. IPs or CIDRs.
+# Loopback is always trusted; requests from anywhere else are logged with their own address.
+# trusted_proxies = ["192.168.1.10", "172.16.0.0/12"]
 
 [vdl2]
 enabled = true

@@ -58,6 +58,8 @@ public record AirbandConfig(
         // Optional: the origin browsers see through the reverse proxy, e.g. "https://airband.example".
         // When set, state-changing requests and WebSocket upgrades must come from it.
         String webPublicOrigin,
+        // Reverse proxies (IPs or CIDRs) whose X-Forwarded-For / X-Real-IP is believed. Loopback is always trusted.
+        List<String> webTrustedProxies,
         boolean vdl2Enabled,
         List<Integer> vdl2FrequenciesHz,
         InetSocketAddress vdl2Output,
@@ -147,6 +149,7 @@ public record AirbandConfig(
             true,
             Path.of("web-keys.toml"),
             "",
+            List.of(),
             false,
             List.of(136_675_000, 136_725_000, 136_775_000, 136_825_000,
                     136_875_000, 136_900_000, 136_975_000),
@@ -214,6 +217,7 @@ public record AirbandConfig(
                 bool(toml, "web.auth", DEFAULTS.webAuth),
                 Path.of(string(toml, "web.auth_file", DEFAULTS.webAuthFile.toString())),
                 string(toml, "web.public_origin", DEFAULTS.webPublicOrigin),
+                strings(toml.getArray("web.trusted_proxies")),
                 bool(toml, "vdl2.enabled", DEFAULTS.vdl2Enabled),
                 intFrequencies(toml.getArray("vdl2.frequencies_hz"), DEFAULTS.vdl2FrequenciesHz),
                 new InetSocketAddress(vdl2Host, vdl2Port),

@@ -165,7 +165,7 @@ public final class AirbandRecorder {
                 ? new AirbandWebServer(config.webHost(), config.webPort(), config.webRecentChannelLimit(),
                         config.outputDirectory(), liveAudio, config.opusSampleRateHz(), config.opusFrameMillis(),
                         spectra, WebAuth.open(config.webAuth(), config.webAuthFile(), config.webPublicOrigin(),
-                                config.webHost()))
+                                config.webTrustedProxies(), config.webHost()))
                 : null;
         if (web != null) {
             System.out.printf("Airband web dashboard: http://%s:%d/airband/%n", config.webHost(), config.webPort());
