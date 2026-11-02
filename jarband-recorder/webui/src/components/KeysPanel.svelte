@@ -8,10 +8,10 @@
 
   type Flag = 'history' | 'waterfall' | 'marks' | 'delegate';
   const flags: { flag: Flag; label: string; description: string }[] = [
-    { flag: 'history', label: 'History', description: 'Recordings' },
-    { flag: 'waterfall', label: 'Waterfall', description: 'Full-band waterfall' },
-    { flag: 'marks', label: 'Marks', description: 'Read and write marks' },
-    { flag: 'delegate', label: 'Create keys', description: 'Manage sub-keys' }
+    { flag: 'history', label: 'History', description: 'Play and download recordings' },
+    { flag: 'waterfall', label: 'Waterfall', description: 'See the live waterfall of the whole band' },
+    { flag: 'marks', label: 'Marks', description: 'View, add and delete marks' },
+    { flag: 'delegate', label: 'Create keys', description: 'Create keys with a subset of these permissions' }
   ];
   const chipLimit = 6;
 
@@ -150,7 +150,7 @@
   }
 
   function rotateOwn() {
-    if (!confirm('Rotate your key? Other sessions get signed out.')) return;
+    if (!confirm('Rotate your key? Other devices using it will be signed out.')) return;
     void run(async () => reveal('you', (await rotateUser(me.id)).key));
   }
 
@@ -177,7 +177,7 @@
 
   function statusOf(user: KeyUser) {
     if (user.disabled) return { text: 'Disabled', kind: 'off' };
-    if (!user.active) return { text: 'Parent disabled', kind: 'off' };
+    if (!user.active) return { text: 'Disabled by parent key', kind: 'off' };
     return null;
   }
 
@@ -217,26 +217,26 @@
     <div class="field">
       <div class="field-row">
         <span class="field-label">Channels</span>
-        {#if !form.all}<span class="muted">{form.channels.size}/{grantable.length}</span>{/if}
+        {#if !form.all}<span class="muted">{form.channels.size} of {grantable.length} selected</span>{/if}
       </div>
       {#if allChannels}
         <label class="toggle">
           <input type="checkbox" bind:checked={form.all} />
-          <span>All channels</span>
+          <span>All channels, including future ones</span>
         </label>
       {/if}
       {#if !form.all}
         <div class="channel-tools">
           <input type="search" bind:value={channelFilter} placeholder="Filter channels" aria-label="Filter channels" />
-          <button type="button" onclick={() => selectShown(true)}>All</button>
-          <button type="button" onclick={() => selectShown(false)}>None</button>
+          <button type="button" onclick={() => selectShown(true)}>Select all</button>
+          <button type="button" onclick={() => selectShown(false)}>Clear</button>
         </div>
         <div class="channel-picker">
           {#each shownChannels as name (name)}
             <button type="button" class="pick" class:picked={form.channels.has(name)}
               aria-pressed={form.channels.has(name)} onclick={() => toggleChannel(name)}>{name}</button>
           {:else}
-            <span class="muted">No match</span>
+            <span class="muted">No matching channels</span>
           {/each}
         </div>
       {/if}
@@ -246,9 +246,12 @@
       <span class="field-label">Permissions</span>
       <div class="permissions">
         {#each grantableFlags as item}
-          <label class="permission" title={item.description}>
+          <label class="permission">
             <input type="checkbox" bind:checked={form[item.flag]} />
-            <span>{item.label}</span>
+            <span>
+              <strong>{item.label}</strong>
+              <span class="muted">{item.description}</span>
+            </span>
           </label>
         {/each}
       </div>
@@ -256,7 +259,7 @@
 
     <div class="actions">
       <button type="submit" class="primary" disabled={busy || !formValid}
-        title={formValid ? '' : 'Select a channel'}>
+        title={formValid ? '' : 'Select at least one channel'}>
         {editing === 'new' ? 'Create' : 'Save'}
       </button>
       <button type="button" onclick={() => (editing = null)}>Cancel</button>
@@ -282,15 +285,15 @@
     <div class="card revealed" role="status">
       <div>
         <strong>Key for {revealed.label}</strong>
-        <span class="muted">Shown only once.</span>
+        <span class="muted">Copy it now, it won't be shown again.</span>
       </div>
       <code class="key-text" aria-label="The new key">{revealed.key}</code>
       <div class="actions">
         <button type="button" class:primary={copied !== 'key'} onclick={() => void copy('key')}>
           {copied === 'key' ? 'Copied ✓' : 'Copy key'}
         </button>
-        <button type="button" onclick={() => void copy('link')} title="Login link with the key">
-          {copied === 'link' ? 'Copied ✓' : 'Copy link'}
+        <button type="button" onclick={() => void copy('link')} title="Opening the link signs in with this key">
+          {copied === 'link' ? 'Copied ✓' : 'Copy login link'}
         </button>
         <button type="button" onclick={() => (revealed = null)}>Done</button>
       </div>
@@ -310,7 +313,7 @@
     {#if editing === 'new'}{@render editor()}{/if}
 
     {#if loaded && users.length === 0 && editing !== 'new'}
-      <p class="empty">No keys.</p>
+      <p class="empty">No keys yet.</p>
     {/if}
 
     <div class="tree">
@@ -332,7 +335,8 @@
               <button type="button" disabled={busy} onclick={() => toggleDisabled(user)}>
                 {user.disabled ? 'Enable' : 'Disable'}
               </button>
-              <button type="button" disabled={busy} onclick={() => rotate(user)}>Rotate</button>
+              <button type="button" disabled={busy} onclick={() => rotate(user)}
+                title="Issue a new key; the old one stops working">Rotate</button>
             </div>
           </div>
           {#if editing === user.id}{@render editor()}{/if}
@@ -403,7 +407,9 @@
   .channel-picker { display: flex; flex-wrap: wrap; gap: 6px; max-height: 240px; overflow: auto; padding: 2px; }
   .pick { padding: 4px 10px; border-radius: 999px; font-size: 13px; color: #aab6c2; }
   .pick.picked { background: #175f40; border-color: #2fbe75; color: #effff5; }
-  .permissions { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+  .permissions { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+  .permission { padding: 8px 10px; border: 1px solid #2a3440; border-radius: 6px; }
+  .permission > span { display: grid; gap: 2px; }
 
   @media (max-width: 640px) {
     .node { margin-left: calc(var(--depth) * 12px); }

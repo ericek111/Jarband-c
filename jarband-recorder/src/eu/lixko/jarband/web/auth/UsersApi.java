@@ -149,13 +149,13 @@ public final class UsersApi implements HttpHandler {
 
     private static void requireDelegate(Principal caller) {
         if (!caller.grants().delegate()) {
-            throw new SecurityException("No permission to manage keys");
+            throw new SecurityException("This key can't create or manage keys");
         }
     }
 
     private static void requireWithin(Grants grants, Principal caller) {
         if (!grants.isSubsetOf(caller.grants())) {
-            throw new SecurityException("Grants exceed your own");
+            throw new SecurityException("You can't grant more than your own key has");
         }
     }
 
