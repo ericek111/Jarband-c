@@ -18,6 +18,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 
+import eu.lixko.jarband.web.auth.WebAuth;
 import io.undertow.Handlers;
 import io.undertow.Undertow;
 import io.undertow.server.HttpHandler;
@@ -52,7 +53,7 @@ public final class AirbandWebServer implements AutoCloseable {
 
     public AirbandWebServer(String host, int port, int recentChannelLimit, Path outputDir,
                             LiveAudioHub hub, int opusSampleRateHz, int opusFrameMillis,
-                            List<LiveSpectrum> spectra) {
+                            List<LiveSpectrum> spectra, WebAuth auth) {
         this.hub = hub;
         this.spectra = List.copyOf(spectra);
         this.outputDir = outputDir;
@@ -79,7 +80,7 @@ public final class AirbandWebServer implements AutoCloseable {
                 .addExactPath("/", exchange -> redirect(exchange, "/airband/"));
         this.undertow = Undertow.builder()
                 .addHttpListener(port, host)
-                .setHandler(routes)
+                .setHandler(auth.wrap(routes))
                 .build();
     }
 
@@ -179,7 +180,7 @@ public final class AirbandWebServer implements AutoCloseable {
         if (relative.startsWith("/")) {
             relative = relative.substring(1);
         }
-        if (relative.isBlank() || relative.contains("..")) {
+        if (!isRecordingPath(relative)) {
             exchange.setStatusCode(StatusCodes.NOT_FOUND);
             return;
         }
@@ -247,6 +248,24 @@ public final class AirbandWebServer implements AutoCloseable {
                 remaining -= read;
             }
         }
+    }
+
+    /**
+     * Only a channel's own recordings are served: {@code <channel>/<name>.udb} or {@code .opus}.
+     * Everything else in the output directory, such as {@code marks.jsonl}, stays private.
+     */
+    private boolean isRecordingPath(String relative) {
+        int slash = relative.indexOf('/');
+        if (slash <= 0 || slash != relative.lastIndexOf('/')) {
+            return false;
+        }
+        String channel = relative.substring(0, slash);
+        String name = relative.substring(slash + 1);
+        return hub.channelByName(channel) != null
+                && !name.startsWith(".")
+                && (name.endsWith(".udb") || name.endsWith(".opus"))
+                && !relative.contains("..")
+                && !relative.contains("\\");
     }
 
     private static void redirect(HttpServerExchange exchange, String location) {

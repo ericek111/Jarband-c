@@ -76,6 +76,13 @@ recent_channel_limit = 32
 spectrum = true
 spectrum_fft_size = 262_144
 spectrum_lines_per_second = 20
+# Every page and API needs a key. The first start writes a root key next to auth_file.
+# auth = false is refused unless host is loopback.
+auth = true
+auth_file = "web-keys.toml"
+# The origin browsers see through the reverse proxy. Requests that change something and
+# WebSocket upgrades must come from it. When unset, the Origin is compared with the Host header.
+# public_origin = "https://airband.example"
 
 [vdl2]
 enabled = true

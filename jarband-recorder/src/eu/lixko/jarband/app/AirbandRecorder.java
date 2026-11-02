@@ -47,6 +47,7 @@ import eu.lixko.jarband.recording.RecorderBank;
 import eu.lixko.jarband.web.AirbandWebServer;
 import eu.lixko.jarband.web.LiveAudioHub;
 import eu.lixko.jarband.web.LiveSpectrum;
+import eu.lixko.jarband.web.auth.WebAuth;
 import eu.lixko.jsoapy.util.NativeUtils;
 
 public final class AirbandRecorder {
@@ -163,7 +164,8 @@ public final class AirbandRecorder {
         AirbandWebServer web = config.webEnabled()
                 ? new AirbandWebServer(config.webHost(), config.webPort(), config.webRecentChannelLimit(),
                         config.outputDirectory(), liveAudio, config.opusSampleRateHz(), config.opusFrameMillis(),
-                        spectra)
+                        spectra, WebAuth.open(config.webAuth(), config.webAuthFile(), config.webPublicOrigin(),
+                                config.webHost()))
                 : null;
         if (web != null) {
             System.out.printf("Airband web dashboard: http://%s:%d/airband/%n", config.webHost(), config.webPort());

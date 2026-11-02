@@ -5,3 +5,5 @@ target/
 /recordings/
 /jarband-recorder/src/main/resources/airband/
 /jarband-recorder/webui/node_modules/
+/web-keys.toml
+/web-keys.toml.*
