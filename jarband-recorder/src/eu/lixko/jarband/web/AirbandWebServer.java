@@ -224,15 +224,18 @@ public final class AirbandWebServer implements AutoCloseable {
     }
 
     private void marksResource(HttpServerExchange exchange) {
-        if (!WebAuth.require(exchange, WebAuth.principal(exchange).grants().marks())) {
+        Principal principal = WebAuth.principal(exchange);
+        if (!WebAuth.require(exchange, principal.grants().marks())) {
             return;
         }
         if (exchange.getRequestMethod().equals(Methods.GET)) {
-            writeJson(exchange, marks.listJson());
+            writeJson(exchange, marks.listJson(principal.grants()));
         } else if (exchange.getRequestMethod().equals(Methods.POST)) {
             exchange.getRequestReceiver().receiveFullString((ex, body) -> {
                 try {
-                    writeJson(ex, marks.add(body).toJson());
+                    writeJson(ex, marks.add(body, principal));
+                } catch (SecurityException e) {
+                    writeError(ex, StatusCodes.FORBIDDEN, e.getMessage());
                 } catch (IllegalArgumentException e) {
                     writeError(ex, StatusCodes.BAD_REQUEST, e.getMessage());
                 } catch (IOException e) {
@@ -243,10 +246,11 @@ public final class AirbandWebServer implements AutoCloseable {
             Deque<String> ids = exchange.getQueryParameters().get("id");
             try {
                 long id = Long.parseLong(ids == null ? "" : ids.getFirst());
-                if (marks.delete(id)) {
-                    writeJson(exchange, "{\"deleted\":" + id + "}");
-                } else {
-                    writeError(exchange, StatusCodes.NOT_FOUND, "No mark " + id);
+                switch (marks.delete(id, principal)) {
+                    case DELETED -> writeJson(exchange, "{\"deleted\":" + id + "}");
+                    case NOT_FOUND -> writeError(exchange, StatusCodes.NOT_FOUND, "No mark " + id);
+                    case FORBIDDEN -> writeError(exchange, StatusCodes.FORBIDDEN,
+                            "The mark also covers channels you have no access to");
                 }
             } catch (NumberFormatException e) {
                 writeError(exchange, StatusCodes.BAD_REQUEST, "A mark id is needed");

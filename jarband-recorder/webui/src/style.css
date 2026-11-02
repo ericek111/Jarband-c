@@ -549,6 +549,12 @@ button.live {
   white-space: nowrap;
 }
 
+.mark-created {
+  display: block;
+  color: #7d8a97;
+  font-size: 0.85em;
+}
+
 .mark-note {
   color: #e8edf2;
   white-space: pre-wrap;
