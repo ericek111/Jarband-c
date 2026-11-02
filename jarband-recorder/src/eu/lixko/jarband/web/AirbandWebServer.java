@@ -13,11 +13,18 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 
+import eu.lixko.jarband.web.auth.Grants;
+import eu.lixko.jarband.web.auth.Principal;
 import eu.lixko.jarband.web.auth.WebAuth;
 import io.undertow.Handlers;
 import io.undertow.Undertow;
@@ -50,12 +57,20 @@ public final class AirbandWebServer implements AutoCloseable {
     private final int opusFrameMillis;
     private final Path runtimeJar = runtimeJarPath();
     private final List<LiveSpectrum> spectra;
+    private final WebAuth auth;
+    private final Set<Watched> sockets = ConcurrentHashMap.newKeySet();
+    private final ScheduledExecutorService sweeper = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "airband-web-auth-sweep");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public AirbandWebServer(String host, int port, int recentChannelLimit, Path outputDir,
                             LiveAudioHub hub, int opusSampleRateHz, int opusFrameMillis,
                             List<LiveSpectrum> spectra, WebAuth auth) {
         this.hub = hub;
         this.spectra = List.copyOf(spectra);
+        this.auth = auth;
         this.outputDir = outputDir;
         this.opusSampleRateHz = opusSampleRateHz;
         this.opusFrameMillis = opusFrameMillis;
@@ -72,7 +87,8 @@ public final class AirbandWebServer implements AutoCloseable {
         this.recentChannelLimit = recentChannelLimit;
         HttpHandler routes = Handlers.path()
                 .addExactPath("/airband/ws", Handlers.websocket(new Callback()))
-                .addExactPath("/airband/spectrum/ws", Handlers.websocket(new SpectrumCallback()))
+                .addExactPath("/airband/spectrum/ws", spectrumUpgrade(Handlers.websocket(new SpectrumCallback())))
+                .addExactPath("/airband/api/me", this::meResource)
                 .addExactPath("/airband/api/recording-files", this::recordingFilesResource)
                 .addExactPath("/airband/api/marks", this::marksResource)
                 .addPrefixPath("/airband/recordings", this::recordingResource)
@@ -86,6 +102,68 @@ public final class AirbandWebServer implements AutoCloseable {
 
     public void start() {
         undertow.start();
+        sweeper.scheduleWithFixedDelay(this::sweepSockets, SWEEP_SECONDS, SWEEP_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * A WebSocket and its principal. Sockets live for hours, so they are re-checked here rather
+     * than per request: once the key is rotated, disabled or its grants change, the socket is
+     * closed and the page reconnects with whatever the key now allows.
+     */
+    private record Watched(WebSocketChannel channel, Principal principal, Runnable revoke) {
+    }
+
+    private static final long SWEEP_SECONDS = 2;
+
+    private void watch(WebSocketChannel channel, Principal principal, Runnable revoke) {
+        Watched watched = new Watched(channel, principal, revoke);
+        sockets.add(watched);
+        channel.addCloseTask(ch -> sockets.remove(watched));
+    }
+
+    private void sweepSockets() {
+        try {
+            for (Watched watched : sockets) {
+                Principal now = auth.refresh(watched.principal());
+                if (now == null || !now.grants().equals(watched.principal().grants())) {
+                    sockets.remove(watched);
+                    watched.revoke().run();
+                    WebSockets.sendClose(CLOSE_GRANTS_CHANGED, "Access changed", watched.channel(), null);
+                }
+            }
+        } catch (RuntimeException e) {
+            System.err.println("Airband web: socket sweep failed: " + e);
+        }
+    }
+
+    // A private-use close code: the page reconnects and finds out what it may still do.
+    private static final int CLOSE_GRANTS_CHANGED = 4403;
+
+    private HttpHandler spectrumUpgrade(HttpHandler upgrade) {
+        return exchange -> {
+            if (WebAuth.require(exchange, WebAuth.principal(exchange).grants().waterfall())) {
+                upgrade.handleRequest(exchange);
+            }
+        };
+    }
+
+    private void meResource(HttpServerExchange exchange) {
+        Principal principal = WebAuth.principal(exchange);
+        Grants grants = principal.grants();
+        StringBuilder json = new StringBuilder(256);
+        json.append("{\"id\":\"").append(LiveAudioHub.escape(principal.userId())).append("\",\"channels\":[");
+        List<String> channels = grants.channelList();
+        for (int i = 0; i < channels.size(); i++) {
+            if (i > 0) json.append(',');
+            json.append('"').append(LiveAudioHub.escape(channels.get(i))).append('"');
+        }
+        json.append("],\"history\":").append(grants.history())
+                .append(",\"waterfall\":").append(grants.waterfall())
+                .append(",\"marks\":").append(grants.marks())
+                .append(",\"delegate\":").append(grants.delegate())
+                .append(",\"auth\":").append(auth.enabled())
+                .append('}');
+        writeJson(exchange, json.toString());
     }
 
     private void staticResource(HttpServerExchange exchange) throws IOException {
@@ -102,11 +180,18 @@ public final class AirbandWebServer implements AutoCloseable {
     }
 
     private void recordingFilesResource(HttpServerExchange exchange) throws IOException {
+        Grants grants = WebAuth.principal(exchange).grants();
+        if (!WebAuth.require(exchange, grants.history())) {
+            return;
+        }
         List<String> channelNames = queryChannels(exchange.getQueryParameters());
         StringBuilder json = new StringBuilder(4096);
         json.append("{\"files\":[");
         int count = 0;
         for (String channel : channelNames.isEmpty() ? allChannelNames() : channelNames) {
+            if (!grants.canSee(channel) || hub.channelByName(channel) == null) {
+                continue;
+            }
             Path channelDir = outputDir.resolve(channel);
             if (!Files.isDirectory(channelDir)) {
                 continue;
@@ -139,6 +224,9 @@ public final class AirbandWebServer implements AutoCloseable {
     }
 
     private void marksResource(HttpServerExchange exchange) {
+        if (!WebAuth.require(exchange, WebAuth.principal(exchange).grants().marks())) {
+            return;
+        }
         if (exchange.getRequestMethod().equals(Methods.GET)) {
             writeJson(exchange, marks.listJson());
         } else if (exchange.getRequestMethod().equals(Methods.POST)) {
@@ -182,6 +270,11 @@ public final class AirbandWebServer implements AutoCloseable {
         }
         if (!isRecordingPath(relative)) {
             exchange.setStatusCode(StatusCodes.NOT_FOUND);
+            return;
+        }
+        Grants grants = WebAuth.principal(exchange).grants();
+        if (!WebAuth.require(exchange, grants.history()
+                && grants.canSee(relative.substring(0, relative.indexOf('/'))))) {
             return;
         }
         Path file = outputDir.resolve(relative).normalize();
@@ -338,17 +431,20 @@ public final class AirbandWebServer implements AutoCloseable {
 
     @Override
     public void close() {
+        sweeper.shutdownNow();
         undertow.stop();
     }
 
     private final class Callback implements WebSocketConnectionCallback {
         @Override
         public void onConnect(WebSocketHttpExchange exchange, WebSocketChannel channel) {
-            LiveAudioHub.Client client = hub.register(channel);
+            Principal principal = WebAuth.principal(exchange);
+            LiveAudioHub.Client client = hub.register(channel, principal.grants());
             channel.getReceiveSetter().set(new Receiver(client));
             channel.addCloseTask(ch -> hub.unregister(client));
+            watch(channel, principal, () -> hub.unregister(client));
             channel.resumeReceives();
-            sendText(channel, hub.channelListJson(recentChannelLimit));
+            sendText(channel, hub.channelListJson(recentChannelLimit, client.grants()));
         }
     }
 
@@ -377,11 +473,13 @@ public final class AirbandWebServer implements AutoCloseable {
         private void handle(WebSocketChannel channel, String json) {
             try {
                 switch (type(json)) {
-                    case "list_channels" -> sendText(channel, hub.channelListJson(recentChannelLimit));
+                    case "list_channels" -> sendText(channel, hub.channelListJson(recentChannelLimit, client.grants()));
                     case "subscribe_live" -> {
-                        List<String> names = channels(json);
-                        client.subscribe(names);
+                        List<String> refused = client.subscribe(channels(json));
                         sendText(channel, "{\"type\":\"subscribed\"}");
+                        if (!refused.isEmpty()) {
+                            error(channel, "No access to " + String.join(", ", refused));
+                        }
                     }
                     case "unsubscribe_live" -> {
                         client.unsubscribe(channels(json));
@@ -402,11 +500,13 @@ public final class AirbandWebServer implements AutoCloseable {
     private final class SpectrumCallback implements WebSocketConnectionCallback {
         @Override
         public void onConnect(WebSocketHttpExchange exchange, WebSocketChannel channel) {
+            Principal principal = WebAuth.principal(exchange);
             var receiver = new SpectrumReceiver();
             channel.getReceiveSetter().set(receiver);
             channel.addCloseTask(ch -> receiver.detach());
+            watch(channel, principal, receiver::detach);
             channel.resumeReceives();
-            sendText(channel, spectrumSourcesJson());
+            sendText(channel, spectrumSourcesJson(principal.grants()));
         }
     }
 
@@ -461,7 +561,8 @@ public final class AirbandWebServer implements AutoCloseable {
         }
     }
 
-    private String spectrumSourcesJson() {
+    /** The SDRs and the granted channels on them. The waterfall itself covers each SDR's whole span. */
+    private String spectrumSourcesJson(Grants grants) {
         StringBuilder json = new StringBuilder(4096);
         json.append("{\"type\":\"spectrum_sources\",\"sources\":[");
         for (int i = 0; i < spectra.size(); i++) {
@@ -478,6 +579,9 @@ public final class AirbandWebServer implements AutoCloseable {
         json.append("],\"maxBins\":").append(LiveSpectrum.MAX_BINS).append(",\"channels\":[");
         int count = 0;
         for (var channel : hub.channels()) {
+            if (!grants.canSee(channel.name())) {
+                continue;
+            }
             if (count++ > 0) json.append(',');
             json.append("{\"name\":\"").append(LiveAudioHub.escape(channel.name()))
                     .append("\",\"frequencyHz\":").append(Math.round(channel.frequencyHz())).append('}');

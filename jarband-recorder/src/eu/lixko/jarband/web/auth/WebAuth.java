@@ -105,13 +105,22 @@ public final class WebAuth {
         return principal;
     }
 
-    /** The principal for a key that is still valid, for re-checking a long-lived connection. */
+    /**
+     * The connection's principal as it stands now, or {@code null} once its key was rotated,
+     * disabled or deleted. Long-lived connections call this to pick up changes.
+     */
     public Principal refresh(Principal principal) {
-        if (store == null) {
-            return principal;
+        return store == null || principal.keySha256() == null ? principal
+                : store.authenticateHash(principal.keySha256());
+    }
+
+    /** Sends 403 and returns false when the request's principal lacks a grant. */
+    public static boolean require(HttpServerExchange exchange, boolean granted) {
+        if (!granted) {
+            exchange.setStatusCode(StatusCodes.FORBIDDEN);
+            exchange.endExchange();
         }
-        Grants grants = store.effectiveGrants(principal.userId());
-        return grants == null ? null : new Principal(principal.userId(), grants);
+        return granted;
     }
 
     public HttpHandler wrap(HttpHandler next) {

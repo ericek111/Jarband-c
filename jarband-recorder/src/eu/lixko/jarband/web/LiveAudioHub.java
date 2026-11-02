@@ -16,6 +16,7 @@ import eu.lixko.jarband.dsp.channelizer.ChannelPlan;
 import eu.lixko.jarband.dsp.channelizer.LogicalChannel;
 import eu.lixko.jarband.recording.EncodedOpusFrame;
 import eu.lixko.jarband.recording.OpusFrameSink;
+import eu.lixko.jarband.web.auth.Grants;
 import io.undertow.websockets.core.WebSocketChannel;
 import io.undertow.websockets.core.WebSockets;
 
@@ -43,8 +44,8 @@ public final class LiveAudioHub implements OpusFrameSink {
         }
     }
 
-    public Client register(WebSocketChannel channel) {
-        Client client = new Client(channel);
+    public Client register(WebSocketChannel channel, Grants grants) {
+        Client client = new Client(channel, grants);
         clients.add(client);
         return client;
     }
@@ -74,16 +75,23 @@ public final class LiveAudioHub implements OpusFrameSink {
         item.lastActivityMillis = Math.max(item.lastActivityMillis, unixMillis);
     }
 
-    public String channelListJson(int recentLimit) {
+    /** The channels the grants reach, and the most recently active of them. */
+    public String channelListJson(int recentLimit, Grants grants) {
         stations.refreshIfModified();
+        List<LogicalChannel> visible = new ArrayList<>(channels.size());
+        for (LogicalChannel channel : channels) {
+            if (grants.canSee(channel.name())) {
+                visible.add(channel);
+            }
+        }
         StringBuilder json = new StringBuilder(8192);
         json.append("{\"type\":\"channels\",\"channels\":[");
-        for (int i = 0; i < channels.size(); i++) {
+        for (int i = 0; i < visible.size(); i++) {
             if (i > 0) json.append(',');
-            appendChannel(json, channels.get(i));
+            appendChannel(json, visible.get(i));
         }
         json.append("],\"recent\":[");
-        List<LogicalChannel> recent = new ArrayList<>(channels);
+        List<LogicalChannel> recent = new ArrayList<>(visible);
         recent.sort(Comparator.comparingLong((LogicalChannel c) -> activity[c.id()].lastActivityMillis).reversed());
         int emitted = 0;
         for (LogicalChannel channel : recent) {
@@ -158,7 +166,8 @@ public final class LiveAudioHub implements OpusFrameSink {
     @Override
     public void recordingBytes(OpusFrameSink.RecordingBytes bytes) {
         for (Client client : clients) {
-            if (client.isSubscribed(bytes.channelId())) {
+            // These are pieces of the recording files, so they are history.
+            if (client.isSubscribed(bytes.channelId()) && client.canSeeHistory(bytes.channelId())) {
                 client.sendRecordingBytes(bytes);
             }
         }
@@ -180,7 +189,7 @@ public final class LiveAudioHub implements OpusFrameSink {
     private void broadcastActivity(LogicalChannel channel) {
         String message = activityJson(channel);
         for (Client client : clients) {
-            if (client.channel.isOpen()) {
+            if (client.channel.isOpen() && client.canSee(channel.id())) {
                 WebSockets.sendText(message, client.channel, null);
             }
         }
@@ -214,7 +223,8 @@ public final class LiveAudioHub implements OpusFrameSink {
                 .append("}}");
         String message = json.toString();
         for (Client client : clients) {
-            if (client.channel.isOpen()) {
+            // It points into the recording files, so only clients with history get it.
+            if (client.channel.isOpen() && client.canSeeHistory(channel.id())) {
                 WebSockets.sendText(message, client.channel, null);
             }
         }
@@ -249,18 +259,43 @@ public final class LiveAudioHub implements OpusFrameSink {
         private final WebSocketChannel channel;
         private final Set<Integer> subscriptions = new HashSet<>();
         private final ConcurrentHashMap<Integer, Batch> batches = new ConcurrentHashMap<>();
+        private volatile Grants grants;
 
-        private Client(WebSocketChannel channel) {
+        private Client(WebSocketChannel channel, Grants grants) {
             this.channel = channel;
+            this.grants = grants;
         }
 
-        public synchronized void subscribe(List<String> names) {
+        public Grants grants() {
+            return grants;
+        }
+
+        /** Takes new grants and drops live subscriptions to channels they no longer reach. */
+        public synchronized void setGrants(Grants grants) {
+            this.grants = grants;
+            subscriptions.removeIf(id -> !canSee(id));
+        }
+
+        public boolean canSee(int channelId) {
+            return grants.canSee(channels.get(channelId).name());
+        }
+
+        public boolean canSeeHistory(int channelId) {
+            return grants.history() && canSee(channelId);
+        }
+
+        /** Subscribes to the granted channels among {@code names} and returns the refused ones. */
+        public synchronized List<String> subscribe(List<String> names) {
+            var refused = new ArrayList<String>();
             for (String name : names) {
                 LogicalChannel channel = channelByName(name);
-                if (channel != null) {
+                if (channel != null && canSee(channel.id())) {
                     subscriptions.add(channel.id());
+                } else {
+                    refused.add(name);
                 }
             }
+            return refused;
         }
 
         public synchronized void unsubscribe(List<String> names) {

@@ -105,13 +105,18 @@ public final class KeyStore {
         if (key == null || !key.startsWith(KEY_PREFIX)) {
             return null;
         }
+        return authenticateHash(sha256(key));
+    }
+
+    /** Like {@link #authenticate}, for a connection that only kept the key's hash. */
+    public synchronized Principal authenticateHash(String keySha256) {
         reloadIfChanged();
-        User user = byKeyHash.get(sha256(key));
+        User user = byKeyHash.get(keySha256);
         if (user == null) {
             return null;
         }
         Grants grants = effectiveGrants(user.id());
-        return grants == null ? null : new Principal(user.id(), grants);
+        return grants == null ? null : new Principal(user.id(), keySha256, grants);
     }
 
     /** The user's own grants narrowed by every ancestor's, or {@code null} if any of them is disabled. */
