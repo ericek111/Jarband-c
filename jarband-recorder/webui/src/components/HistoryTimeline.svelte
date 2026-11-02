@@ -247,6 +247,8 @@
     if (element.hasPointerCapture(event.pointerId)) {
       element.releasePointerCapture(event.pointerId);
     }
+    // Commit seek drag so draggingPlayhead is cleared.
+    if (dragMode === 'seek') onSeek(millisFromTimelineEvent(event, element));
     dragMode = null;
   }
 

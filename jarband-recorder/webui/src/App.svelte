@@ -29,11 +29,13 @@
   import { connectSocket, send } from './lib/ws';
 
   const historyPageSize = 20;
-  const recentWindowMillis = 180_000;
+  const recentWindowMillis = 600_000;
   const defaultTimelineWindowMillis = 60 * 60 * 1000;
   const minTimelineWindowMillis = 60 * 1000;
   const historySkipMillis = 5_000;
   const playbackFetchWindowMillis = 30_000;
+  /** Audio start delay for a history window (decode headroom). */
+  const historyStartLeadSeconds = 0.15;
   const halfHourMillis = 30 * 60 * 1000;
   const playbackVolumeStorageKey = 'jarband.playbackVolume';
   const downloadFormatStorageKey = 'jarband.downloadFormat';
@@ -78,6 +80,8 @@
     cursors: Map<string, HistoryUtteranceCursor>;
     activeStreams: Set<string>;
     fetching: boolean;
+    /** End of queued audio, playback-timeline millis. Clock is clamped to it. */
+    scheduledUntilMillis: number;
   };
 
   type HistorySelectionOptions = {
@@ -109,6 +113,8 @@
   let playheadMillis = 0;
   let historyPlaying = false;
   let historyPaused = false;
+  /** Set by playhead drag preview, cleared by seek. */
+  let draggingPlayhead = false;
   let realtimePlayback = false;
   let playbackSpeed = 1;
   let playbackVolume = 1;
@@ -155,8 +161,10 @@
   $: channelList = sortedChannels(channelVersion);
   $: recordedChannels = channelList.filter(channel => channel.lastActivityMillis > 0);
   $: filteredChannels = recordedChannels.filter(channel => matchesFilter(channel, filter));
+  // Expire tiles in 1 min steps; add immediately.
+  $: recentPruneMillis = Math.floor(now / 60_000) * 60_000;
   $: recentChannels = recordedChannels
-    .filter(channel => channel.active || now - channel.lastActivityMillis <= recentWindowMillis)
+    .filter(channel => channel.active || recentPruneMillis - channel.lastActivityMillis <= recentWindowMillis)
     .sort((a, b) => a.frequencyHz - b.frequencyHz);
   $: timelineSpanMillis = Math.max(minTimelineWindowMillis, timelineToMillis - timelineFromMillis);
   $: channelsByName = new Map(channelList.map(channel => [channel.name, channel]));
@@ -703,7 +711,8 @@
     const span = timelineSpanMillis;
     timelineToMillis = latestTo;
     timelineFromMillis = Math.max(0, latestTo - span);
-    if (!historyPlaying || historyPaused || scheduledHistoryFrames.length === 0) {
+    // Stopped: playhead tracks now.
+    if (!historyPlaying && !historyPaused && !draggingPlayhead) {
       playheadMillis = timelineToMillis;
     }
     syncHistoryRangeControls((timelineFromMillis + timelineToMillis) / 2);
@@ -795,39 +804,46 @@
   function skipTimeline(deltaMillis: number) {
     const targetMillis = clamp(currentTimelinePlayhead() + deltaMillis, timelineFromMillis, timelineToMillis);
     playheadMillis = targetMillis;
-    if (historyPlaying) {
+    if (historyPlaying || isHistoryStopped()) {
       seekHistoryTo(targetMillis);
     }
   }
 
   function previewTimelinePlayhead(millis: number) {
+    draggingPlayhead = true;
     playheadMillis = clamp(millis, timelineFromMillis, timelineToMillis);
   }
 
   function handleTimelineSeek(targetMillis: number) {
+    draggingPlayhead = false;
     playheadMillis = targetMillis;
-    if (historyPlaying) {
+    if (historyPlaying || isHistoryStopped()) {
       seekHistoryTo(targetMillis);
     } else {
       historyPaused = true;
     }
   }
 
+  /** Not playing, not paused. Seek starts playback. */
+  function isHistoryStopped() {
+    return !historyPlaying && !historyPaused && selected.size > 0;
+  }
+
   function changePlaybackSpeed(speed: number) {
     const nextSpeed = clamp(speed, 0.5, 4);
     if (nextSpeed === playbackSpeed) return;
-    const currentPlayhead = currentTimelinePlayhead();
+    // Playback-timeline millis (compacted with skip silence).
+    const currentPlaybackMillis = playbackClockMillis();
     playbackSpeed = nextSpeed;
     // Live audio always plays at 1x; a history clock would run the playhead ahead of real time.
     if (!historyPlaying || (realtimePlayback && !historySession)) return;
 
-    playbackClockOriginMillis = currentPlayhead;
-    playbackClockStartedAt = performance.now();
     const session = historySession;
     if (session) {
       session.playbackMode.speed = nextSpeed;
-      session.playbackMode.originMillis = currentPlayhead;
+      session.playbackMode.originMillis = currentPlaybackMillis ?? session.originMillis;
       session.playbackMode.originAudioTime = audio.audioTime(0.05);
+      syncPlaybackClock(session);
     }
   }
 
@@ -974,7 +990,7 @@
     const playbackMode = {
       realtime: true,
       originMillis,
-      originAudioTime: audio.audioTime(0.15),
+      originAudioTime: audio.audioTime(historyStartLeadSeconds),
       speed: playbackSpeed
     } satisfies PlaybackMode;
     const compact = !realtime;
@@ -1000,7 +1016,8 @@
       nextMillis: originMillis,
       cursors: new Map(),
       activeStreams: new Set(),
-      fetching: false
+      fetching: false,
+      scheduledUntilMillis: originMillis
     };
     historySession.compactIntervals = compact
       ? buildCompactPlaybackIntervals(historySession, uniqueUtterances, originMillis) : [];
@@ -1061,18 +1078,22 @@
         }
 
         extendOpenExtents(session, playablePackets);
-        const streams = new Set(playablePackets.map(packet => packet.streamKey));
-        for (const streamKey of streams) {
-          session.activeStreams.add(streamKey);
+        const playbackPackets = playablePackets
+          .map(packet => historyPlaybackPacket(session, packet))
+          .filter((packet): packet is OpusPacket => packet !== null);
+        // Streams without queued packets never go idle; don't track them.
+        if (!playbackPackets.length) continue;
+        anchorPlaybackWindow(session, playbackPackets);
+        for (const packet of playbackPackets) {
+          session.activeStreams.add(packet.streamKey);
         }
-        for (const packet of playablePackets) {
+        for (const packet of playbackPackets) {
           if (session.abort.signal.aborted) break;
-          const playbackPacket = historyPlaybackPacket(session, packet);
-          if (playbackPacket) {
-            audio.enqueue(playbackPacket, session.playbackMode);
-          }
+          audio.enqueue(packet, session.playbackMode);
+          session.scheduledUntilMillis = Math.max(session.scheduledUntilMillis,
+            (packet.playbackMillis ?? packet.unixMillis) + packet.durationMillis);
         }
-        status = `Queued ${playablePackets.length} historical packets`;
+        status = `Queued ${playbackPackets.length} historical packets`;
         return;
       }
     } catch (error) {
@@ -1084,6 +1105,25 @@
     }
   }
 
+
+  /** Window fetched after the previous one played out is late; shift the audio origin by the lateness. */
+  function anchorPlaybackWindow(session: HistoryPlaybackSession, packets: OpusPacket[]) {
+    const mode = session.playbackMode;
+    const firstMillis = Math.min(...packets.map(packet => packet.playbackMillis ?? packet.unixMillis));
+    const dueAudioTime = mode.originAudioTime + (firstMillis - mode.originMillis) / (1000 * mode.speed);
+    const earliestAudioTime = audio.audioTime(historyStartLeadSeconds);
+    if (dueAudioTime < earliestAudioTime) {
+      mode.originAudioTime += earliestAudioTime - dueAudioTime;
+    }
+    syncPlaybackClock(session);
+  }
+
+  /** Align playhead clock with the audio origin. */
+  function syncPlaybackClock(session: HistoryPlaybackSession) {
+    const mode = session.playbackMode;
+    playbackClockOriginMillis = mode.originMillis;
+    playbackClockStartedAt = performance.now() + (mode.originAudioTime - audio.currentTime()) * 1000;
+  }
 
   /** Still being recorded: the recorder writes the record with no duration until the utterance closes. */
   function isOpenUtterance(utterance: Utterance) {
@@ -1395,6 +1435,14 @@
     playheadMillis = currentTimelinePlayhead();
   }
 
+  /** Clock position in playback-timeline millis, clamped to [origin, scheduledUntil]. */
+  function playbackClockMillis(nowMillis = performance.now()) {
+    if (!historyPlaying || playbackClockOriginMillis <= 0 || playbackClockStartedAt <= 0) return null;
+    const playbackMillis = playbackClockOriginMillis + (nowMillis - playbackClockStartedAt) * playbackSpeed;
+    const session = historySession;
+    return session ? clamp(playbackMillis, session.originMillis, session.scheduledUntilMillis) : playbackMillis;
+  }
+
   function currentTimelinePlayhead() {
     const nowMillis = performance.now();
     const activeFrame = scheduledHistoryFrames
@@ -1403,8 +1451,8 @@
     if (activeFrame) {
       return activeFrame.targetMillis;
     }
-    if (historyPlaying && playbackClockOriginMillis > 0 && playbackClockStartedAt > 0) {
-      const playbackMillis = playbackClockOriginMillis + (nowMillis - playbackClockStartedAt) * playbackSpeed;
+    const playbackMillis = playbackClockMillis(nowMillis);
+    if (playbackMillis !== null) {
       return historySession?.compact ? originalMillisForCompactPlayback(historySession, playbackMillis) : playbackMillis;
     }
     if (realtimePlayback && historyPlaying && !historyPaused) {
