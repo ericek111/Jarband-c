@@ -59,8 +59,33 @@ public final class StationDirectory {
         return stations;
     }
 
+    /**
+     * Station for a channel designator. Without an exact entry, falls back to the designator of the
+     * same frequency on the other raster: "134.480" (8.33 kHz) -> "134.475" (25 kHz) and back.
+     */
     public Station get(String channelName) {
-        return stations.get(channelName);
+        Map<String, Station> current = stations;
+        Station station = current.get(channelName);
+        if (station != null) {
+            return station;
+        }
+        String alternative = sameFrequencyDesignator(channelName);
+        return alternative == null ? null : current.get(alternative);
+    }
+
+    /** The other raster's designator for the same frequency, or null if there is none. */
+    static String sameFrequencyDesignator(String channelName) {
+        long kHz;
+        try {
+            kHz = Math.round(Double.parseDouble(channelName) * 1000.0);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        return switch ((int) Math.floorMod(kHz, 25L)) {
+            case 0 -> ChannelPlan.designator((kHz + 5) * 1000.0);
+            case 5 -> ChannelPlan.designator((kHz - 5) * 1000.0);
+            default -> null;
+        };
     }
 
     /** Re-parses the file if it changed since the last read. Call before serving station data. */
