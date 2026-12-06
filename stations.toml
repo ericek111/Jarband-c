@@ -1757,3 +1757,145 @@ label = "TULLN TWR"
 bot = "000"
 top = "045"
 callsign = "TULLN TOWER"
+
+# ACC/sector frequencies missing from the OFMX snapshot, taken from the national AIPs:
+#   WIEN ACC: AIP Austria ENR 2.1 (AIRAC AMDT 296)
+#   BUDAPEST ACC: AIP Hungary ENR 2.1 (AIRAC 2026-11-26)
+#   PRAHA CTL: AIP Czech Republic ENR 2.1 (current)
+#   BRATISLAVA RADAR: AIP SR ENR 6-3 sector chart (AIRAC AMDT 09/25)
+
+["118.560"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["118.730"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["119.880"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["120.530"]
+label = "PRAHA CTL"
+callsign = "PRAHA CONTROL"
+
+["120.785"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["121.265"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["122.040"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["122.265"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["122.865"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["125.785"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["126.280"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["126.935"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["127.580"]
+label = "PRAHA CTL"
+callsign = "PRAHA CONTROL"
+
+["129.125"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["129.200"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["129.860"]
+label = "BUDAPEST ACC"
+callsign = "BUDAPEST CONTROL"
+
+["129.965"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["130.360"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["130.490"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["131.350"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["132.160"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["132.190"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["132.465"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["132.765"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["132.950"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["133.600"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["133.800"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["133.965"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["133.985"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["134.350"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["134.440"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["135.635"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["136.325"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
+
+["136.390"]
+label = "WIEN ACC"
+callsign = "WIEN RADAR"
