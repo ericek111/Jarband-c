@@ -9,6 +9,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
@@ -36,6 +38,8 @@ public final class WebAuth {
     private static final String COOKIE_PATH = "/airband";
     private static final int COOKIE_MAX_AGE_SECONDS = 400 * 24 * 3600;
     private static final String LOGIN_PATH = "/airband/login";
+    /** Fetched by the UI on page load and after a socket drops; used as the session-start hook. */
+    private static final String ME_PATH = "/airband/api/me";
     private static final int MAX_KEY_LENGTH = 256;
     private static final AttachmentKey<Principal> PRINCIPAL = AttachmentKey.create(Principal.class);
     private static final HttpString X_REAL_IP = new HttpString("X-Real-IP");
@@ -44,6 +48,8 @@ public final class WebAuth {
     private final String publicOrigin;
     private final List<Cidr> trustedProxies;
     private final AuditLog audit;
+    /** Last client IP per key id. In memory only: the first sight of each key after start is logged. */
+    private final Map<String, String> lastIp = new ConcurrentHashMap<>();
 
     /**
      * @param store        the keys, or {@code null} to let everyone in with every grant; only for a
@@ -103,9 +109,13 @@ public final class WebAuth {
     }
 
     /** Records an action; does nothing when authentication is off. */
-    public void audit(HttpServerExchange exchange, String action, Principal principal, java.util.Map<String, ?> details) {
+    public void audit(HttpServerExchange exchange, String action, Principal principal, Map<String, ?> details) {
+        audit(exchange, clientIp(exchange), action, principal, details);
+    }
+
+    private void audit(HttpServerExchange exchange, String ip, String action, Principal principal, Map<String, ?> details) {
         if (audit != null) {
-            audit.log(action, principal == null ? null : principal.userId(), clientIp(exchange), details);
+            audit.log(action, principal == null ? null : principal.userId(), ip, details);
         }
     }
 
@@ -284,6 +294,14 @@ public final class WebAuth {
                 return;
             }
             exchange.putAttachment(PRINCIPAL, principal);
+            if (store != null && path.equals(ME_PATH)) {
+                String ip = clientIp(exchange);
+                String prev = lastIp.put(principal.userId(), ip);
+                if (!ip.equals(prev)) {
+                    audit(exchange, ip, "session_ip", principal, AuditLog.details(
+                            "user_agent", exchange.getRequestHeaders().getFirst(Headers.USER_AGENT)));
+                }
+            }
             exchange.getResponseHeaders().put(Headers.CACHE_CONTROL, "private, no-store");
             next.handleRequest(exchange);
         };
@@ -319,16 +337,20 @@ public final class WebAuth {
             Principal principal = store == null ? Principal.LOCAL
                     : key.length() > MAX_KEY_LENGTH ? null : store.authenticate(key);
             if (principal == null) {
-                System.err.println("Airband web: rejected a sign-in from " + clientIp(ex));
-                audit(ex, "login_failed", null, null);
+                String ip = clientIp(ex);
+                System.err.println("Airband web: rejected a sign-in from " + ip);
+                audit(ex, ip, "login_failed", null,
+                        AuditLog.details("user_agent", ex.getRequestHeaders().getFirst(Headers.USER_AGENT)));
                 ex.setStatusCode(StatusCodes.UNAUTHORIZED);
                 ex.endExchange();
                 return;
             }
             if (store != null) {
                 setCookie(ex, key, COOKIE_MAX_AGE_SECONDS);
-                audit(ex, "login", principal,
-                        AuditLog.details("user_agent", ex.getRequestHeaders().getFirst(Headers.USER_AGENT)));
+                String ip = clientIp(ex);
+                lastIp.put(principal.userId(), ip);
+                audit(ex, ip, "login", principal, AuditLog.details(
+                        "user_agent", ex.getRequestHeaders().getFirst(Headers.USER_AGENT)));
             }
             ex.setStatusCode(StatusCodes.NO_CONTENT);
             ex.endExchange();
