@@ -1,0 +1,490 @@
+Archived, not deployed. Soft-decision (GMD) erasure decoding for dumpvdl2's
+Reed-Solomon, fed by JV2S v2 per-symbol reliability (5 bits, high bits of the
+symbol byte; sender side is the disabled branch in Vdl2SymbolSocket).
+Apply on top of dumpvdl2-symbol-tcp.patch (checked against dumpvdl2 v2.7.0).
+VDL2_GMD_ERAS=0..6 caps the erasures tried; 0 = stock decoding.
+
+Measured 2026-07-24, full-band replay: 7706 -> 7718 frames (+0.16%),
+strict superset of stock, saturates at 4 erasures. RS failures are
+low-SNR bursts far past any erasure budget.
+
+diff --git a/src/bitstream.c b/src/bitstream.c
+index d6f6fee..cbcc914 100644
+--- a/src/bitstream.c
++++ b/src/bitstream.c
+@@ -29,6 +29,7 @@ bitstream_t *bitstream_init(uint32_t len) {
+ 	if(len == 0) return NULL;
+ 	NEW(bitstream_t, ret);
+ 	ret->buf = XCALLOC(len, sizeof(uint8_t));
++	ret->rel = XCALLOC(len, sizeof(uint8_t));
+ 	ret->start = ret->end = ret->descrambler_pos = 0;
+ 	ret->len = len;
+ 	return ret;
+@@ -39,7 +40,10 @@ void bitstream_reset(bitstream_t *bs) {
+ }
+ 
+ void bitstream_destroy(bitstream_t *bs) {
+-	if(bs != NULL) XFREE(bs->buf);
++	if(bs != NULL) {
++		XFREE(bs->buf);
++		XFREE(bs->rel);
++	}
+ 	XFREE(bs);
+ }
+ 
+@@ -49,8 +53,27 @@ int bitstream_append_msbfirst(bitstream_t *bs, uint8_t const *bytes,
+ 		return -1;
+ 	for(uint32_t i = 0; i < numbytes; i++) {
+ 		uint8_t t = bytes[i];
+-		for(int j = numbits - 1; j >= 0; j--)
++		for(int j = numbits - 1; j >= 0; j--) {
++			bs->rel[bs->end] = 0xff;
++			bs->buf[bs->end++] = (t >> j) & 0x01;
++		}
++	}
++	return 0;
++}
++
++// As bitstream_append_msbfirst, but tags every appended bit with the same reliability. Used by
++// the Jarband symbol stream, where each D8PSK symbol carries one soft-decision confidence that
++// applies equally to its BPS bits.
++int bitstream_append_msbfirst_rel(bitstream_t *bs, uint8_t const *bytes,
++		uint32_t numbytes, uint32_t numbits, uint8_t rel) {
++	if(bs->end + numbits * numbytes > bs->len)
++		return -1;
++	for(uint32_t i = 0; i < numbytes; i++) {
++		uint8_t t = bytes[i];
++		for(int j = numbits - 1; j >= 0; j--) {
++			bs->rel[bs->end] = rel;
+ 			bs->buf[bs->end++] = (t >> j) & 0x01;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -61,8 +84,10 @@ int bitstream_append_lsbfirst(bitstream_t *bs, uint8_t const *bytes,
+ 		return -1;
+ 	for(uint32_t i = 0; i < numbytes; i++) {
+ 		uint8_t t = bytes[i];
+-		for(uint32_t j = 0; j < numbits; j++)
++		for(uint32_t j = 0; j < numbits; j++) {
++			bs->rel[bs->end] = 0xff;
+ 			bs->buf[bs->end++] = (t >> j) & 0x01;
++		}
+ 	}
+ 	return 0;
+ }
+diff --git a/src/decode.c b/src/decode.c
+index 75a1bbb..540dea4 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -132,7 +132,10 @@ static int get_fec_octetcount(uint32_t len) {
+ 		return 6;
+ }
+ 
+-static int deinterleave(uint8_t *in, uint32_t len, uint32_t rows, uint32_t cols, uint8_t out[][cols], uint32_t fillwidth, uint32_t offset) {
++// `pad` is written into the one short-block cell the interleave skips. It is 0x00 for octet data
++// (the RS shortening is known-zero) and 0xff for the reliability shadow (an unfilled cell is a
++// perfectly-certain octet the erasure decoder must never pick).
++static int deinterleave(uint8_t *in, uint32_t len, uint32_t rows, uint32_t cols, uint8_t out[][cols], uint32_t fillwidth, uint32_t offset, uint8_t pad) {
+ 	if(rows == 0 || cols == 0 || fillwidth == 0)
+ 		return -1;
+ 	uint32_t last_row_len = len % fillwidth;
+@@ -149,7 +152,7 @@ static int deinterleave(uint8_t *in, uint32_t len, uint32_t rows, uint32_t cols,
+ 	last_row_len += offset;
+ 	for(uint32_t i = 0; i < len; i++) {
+ 		if(row == rows - 1 && col >= last_row_len) {
+-			out[row][col] = 0x00;
++			out[row][col] = pad;
+ 			row = 0;
+ 			col++;
+ 		}
+@@ -193,6 +196,57 @@ static void decode_frame(vdl2_channel_t const *v,
+ 	avlc_decoder_queue_push(metadata, octet_string_new(copy, len), flags);
+ }
+ 
++// Where bursts are lost, to size what soft-decision decoding could buy. The symbol-stream input
++// drives every channel from one thread, so plain counters are safe there. Dumped periodically as
++// well as at exit, since the A/B harness kills decoders rather than letting them finish.
++static struct {
++	uint64_t hdr_ok;        // bursts that produced a plausible header
++	uint64_t blocks;        // RS blocks presented to the decoder
++	uint64_t corr[4];       // real corrected octets in blocks that passed, by error budget t
++	uint64_t at_ceiling;    // ...of which used the whole budget, i.e. sat one error from failing
++	uint64_t nofec;         // blocks too short to carry any FEC
++	uint64_t block_fail;    // blocks the RS decoder could not correct
++	uint64_t fail_by_t[4];  // ...by their error budget
++	uint64_t fail_at_first; // ...of which the burst's very first block
++	uint64_t burst_fec_ok;  // bursts whose blocks all passed
++	uint64_t frames;        // AVLC frames recovered
++	uint64_t snr_ok[11];    // burst SNR in 3 dB bins, bursts that decoded
++	uint64_t snr_bad[11];   // ...and bursts that failed FEC
++} dstats;
++
++// Which bin a burst's signal-to-noise estimate falls in, 3 dB wide, 0 dB and below in bin 0.
++static int snr_bin(vdl2_channel_t const *v) {
++	float snr = 10.0f * log10f(v->frame_pwr) - 20.0f * log10f(v->mag_nf + 0.001f);
++	int bin = (int)(snr / 3.0f);
++	return bin < 0 ? 0 : (bin > 10 ? 10 : bin);
++}
++
++static void snr_hist_dump(char const *label, uint64_t const *h) {
++	fprintf(stderr, "DSNR %s", label);
++	for(int i = 0; i < 11; i++) {
++		fprintf(stderr, " %lu", h[i]);
++	}
++	fprintf(stderr, "\n");
++}
++
++void decode_stats_dump(void) {
++	// Erasure decoding would buy exactly the blocks sitting just past the error budget. Whether any
++	// exist is readable off the shape of corr[]: a fat tail running up to at_ceiling means bursts
++	// fail one error at a time and a wider budget would catch them, whereas mass only at corr[0]
++	// means bursts arrive either clean or hopeless and nothing is waiting just over the line.
++	fprintf(stderr, "DSTATS hdr_ok=%lu blocks=%lu nofec=%lu block_fail=%lu fail_at_first=%lu"
++			" burst_fec_ok=%lu frames=%lu corr=%lu/%lu/%lu/%lu at_ceiling=%lu"
++			" fail_by_t=%lu/%lu/%lu/%lu\n",
++			dstats.hdr_ok, dstats.blocks, dstats.nofec, dstats.block_fail, dstats.fail_at_first,
++			dstats.burst_fec_ok, dstats.frames,
++			dstats.corr[0], dstats.corr[1], dstats.corr[2], dstats.corr[3], dstats.at_ceiling,
++			dstats.fail_by_t[0], dstats.fail_by_t[1], dstats.fail_by_t[2], dstats.fail_by_t[3]);
++	// Whether the failures are marginal real bursts or noise that talked its way past the header
++	// check. Real bursts sit well above the noise floor; false syncs pile up in the low bins.
++	snr_hist_dump("ok ", dstats.snr_ok);
++	snr_hist_dump("bad", dstats.snr_bad);
++}
++
+ void decode_vdl2_burst(vdl2_channel_t *v) {
+ 	switch(v->decoder_state) {
+ 		case DEC_HEADER:
+@@ -255,12 +309,18 @@ void decode_vdl2_burst(vdl2_channel_t *v) {
+ 			}
+ 			v->requested_bits = 8 * (v->datalen_octets + v->fec_octets);
+ 			v->decoder_state = DEC_DATA;
++			if(++dstats.hdr_ok % 5000 == 0) {
++				decode_stats_dump();
++			}
+ 			return;
+ 		case DEC_DATA:
+ #ifdef WITH_STATSD
+ 			gettimeofday(&v->tstart, NULL);
+ #endif
+ 			bitstream_descramble(v->bs, &v->lfsr);
++			// First data bit in the (descramble-invariant) reliability shadow. The data octets
++			// occupy the next datalen_octets*8 bits, the FEC octets the fec_octets*8 after that.
++			uint32_t rel_bit0 = v->bs->start;
+ 			uint8_t *data = XCALLOC(v->datalen_octets, sizeof(uint8_t));
+ 			uint8_t *fec = XCALLOC(v->fec_octets, sizeof(uint8_t));
+ 			if(bitstream_read_lsbfirst(v->bs, data, v->datalen_octets, 8) < 0) {
+@@ -278,23 +338,50 @@ void decode_vdl2_burst(vdl2_channel_t *v) {
+ 			{
+ 				uint8_t rs_tab[v->num_blocks][RS_N];
+ 				memset(rs_tab, 0, sizeof(uint8_t[v->num_blocks][RS_N]));
++				// Per-octet reliability of each RS codeword, deinterleaved the same way as the octets
++				// themselves. Unfilled cells stay 0xff (certain) so the erasure decoder ignores them.
++				uint8_t rel_tab[v->num_blocks][RS_N];
++				memset(rel_tab, 0xff, sizeof(uint8_t[v->num_blocks][RS_N]));
++				// Fold each octet's 8 bit-reliabilities to their minimum: one bad D8PSK symbol takes
++				// down the whole octet, so the weakest contributing bit rates the octet.
++				uint8_t data_rel[v->datalen_octets];
++				uint8_t fec_rel[v->fec_octets];
++				for(uint32_t o = 0; o < v->datalen_octets; o++) {
++					uint8_t m = 0xff;
++					for(uint32_t b = 0; b < 8; b++) {
++						uint8_t r = v->bs->rel[rel_bit0 + o * 8 + b];
++						if(r < m) m = r;
++					}
++					data_rel[o] = m;
++				}
++				for(uint32_t o = 0; o < v->fec_octets; o++) {
++					uint8_t m = 0xff;
++					uint32_t base = rel_bit0 + (v->datalen_octets + o) * 8;
++					for(uint32_t b = 0; b < 8; b++) {
++						uint8_t r = v->bs->rel[base + b];
++						if(r < m) m = r;
++					}
++					fec_rel[o] = m;
++				}
+ 				int ret;
+-				if((ret = deinterleave(data, v->datalen_octets, v->num_blocks, RS_N, rs_tab, RS_K, 0)) < 0) {
++				if((ret = deinterleave(data, v->datalen_octets, v->num_blocks, RS_N, rs_tab, RS_K, 0, 0x00)) < 0) {
+ 					debug_print(D_BURST, "Deinterleaver failed with error %d\n", ret);
+ 					statsd_increment_per_channel(v->freq, "decoder.errors.deinterleave_data");
+ 					goto cleanup;
+ 				}
++				deinterleave(data_rel, v->datalen_octets, v->num_blocks, RS_N, rel_tab, RS_K, 0, 0xff);
+ 
+ 				// if last block is < 3 bytes long, no FEC is done on it, so we should not write FEC bytes into the last row
+ 				uint32_t fec_rows = v->num_blocks;
+ 				if(get_fec_octetcount(v->last_block_len_octets) == 0)
+ 					fec_rows--;
+ 
+-				if((ret = deinterleave(fec, v->fec_octets, fec_rows, RS_N, rs_tab, RS_N - RS_K, RS_K)) < 0) {
++				if((ret = deinterleave(fec, v->fec_octets, fec_rows, RS_N, rs_tab, RS_N - RS_K, RS_K, 0x00)) < 0) {
+ 					debug_print(D_BURST, "Deinterleaver failed with error %d\n", ret);
+ 					statsd_increment_per_channel(v->freq, "decoder.errors.deinterleave_fec");
+ 					goto cleanup;
+ 				}
++				deinterleave(fec_rel, v->fec_octets, fec_rows, RS_N, rel_tab, RS_N - RS_K, RS_K, 0xff);
+ #ifdef DEBUG
+ 				debug_print(D_BURST_DETAIL, "Deinterleaved blocks:\n");
+ 				for(uint32_t r = 0; r < v->num_blocks; r++) {
+@@ -308,14 +395,34 @@ void decode_vdl2_burst(vdl2_channel_t *v) {
+ 					if(r == v->num_blocks - 1) {        // final, partial block
+ 						num_fec_octets = get_fec_octetcount(v->last_block_len_octets);
+ 					}
+-					ret = rs_verify((uint8_t *)&rs_tab[r], num_fec_octets);
++					ret = rs_verify((uint8_t *)&rs_tab[r], num_fec_octets, (uint8_t *)&rel_tab[r]);
+ 					debug_print(D_BURST, "Block %d FEC: %d\n", r, ret);
++					// Octets the code can still correct here: the shortened blocks at the end of a
++					// frame carry fewer FEC octets, and rs_verify spends the difference on erasures
++					// it declares itself, which land in rs_verify's return value too.
++					int budget = num_fec_octets / 2;
++					dstats.blocks++;
+ 					if(ret < 0) {
+ 						debug_print(D_BURST, "FEC check failed\n");
+ 						statsd_increment_per_channel(v->freq, "decoder.errors.fec_bad");
++						dstats.block_fail++;
++						dstats.fail_by_t[budget]++;
++						if(r == 0) {
++							dstats.fail_at_first++;
++						}
++						dstats.snr_bad[snr_bin(v)]++;
+ 						goto cleanup;
+ 					} else {
+ 						statsd_increment_per_channel(v->freq, "decoder.blocks.fec_ok");
++						int real = ret - (RS_N - RS_K - num_fec_octets);
++						if(num_fec_octets == 0) {
++							dstats.nofec++;
++						} else {
++							dstats.corr[real < 0 ? 0 : (real > 3 ? 3 : real)]++;
++							if(real >= budget) {
++								dstats.at_ceiling++;
++							}
++						}
+ 						if(ret > 0) {
+ 							debug_print_buf_hex(D_BURST_DETAIL, rs_tab[r], RS_N, "Corrected block %d:\n", r);
+ 							// count corrected octets, excluding intended erasures
+@@ -332,6 +439,8 @@ void decode_vdl2_burst(vdl2_channel_t *v) {
+ 						goto cleanup;
+ 					}
+ 				}
++				dstats.burst_fec_ok++;
++				dstats.snr_ok[snr_bin(v)]++;
+ 			}
+ 			// bitstream_append_lsbfirst() reads whole bytes, but datalen usually isn't a multiple
+ 			// of 8 due to bit stuffing, so we need to truncate the padding bits from the end of the bit stream.
+@@ -358,6 +467,7 @@ void decode_vdl2_burst(vdl2_channel_t *v) {
+ 					goto cleanup;
+ 				}
+ 				statsd_increment_per_channel(v->freq, "decoder.msg.good");
++				dstats.frames++;
+ 				decode_frame(v, frame_cnt, data, frame_len_octets);
+ 				frame_cnt++;
+ 				if(ret == 0) { // this was the last frame in this burst
+@@ -528,6 +638,7 @@ void *avlc_decoder_thread(void *arg) {
+ 
+ void avlc_decoder_init() {
+ 	avlc_decoder_queue = g_async_queue_new();
++	atexit(decode_stats_dump);
+ }
+ 
+ void avlc_decoder_shutdown() {
+diff --git a/src/dumpvdl2.h b/src/dumpvdl2.h
+index bcf87d0..35a4e2c 100644
+--- a/src/dumpvdl2.h
++++ b/src/dumpvdl2.h
+@@ -289,6 +289,10 @@ typedef struct {
+ 
+ typedef struct {
+ 	uint8_t *buf;
++	// Per-bit reliability, index-aligned with buf. Scale 0..255 (0 = worst, 255 = certain).
++	// Bits appended without reliability (the native I/Q path) are marked 0xFF, which makes the
++	// erasure decoder declare no reliability erasures -- i.e. behave exactly as before.
++	uint8_t *rel;
+ 	uint32_t start, end, len, descrambler_pos;
+ } bitstream_t;
+ 
+@@ -359,6 +363,7 @@ typedef struct {
+ // bitstream.c
+ bitstream_t *bitstream_init(uint32_t len);
+ int bitstream_append_msbfirst(bitstream_t *bs, uint8_t const *bytes, uint32_t numbytes, uint32_t numbits);
++int bitstream_append_msbfirst_rel(bitstream_t *bs, uint8_t const *bytes, uint32_t numbytes, uint32_t numbits, uint8_t rel);
+ int bitstream_append_lsbfirst(bitstream_t *bs, uint8_t const *bytes, uint32_t numbytes, uint32_t numbits);
+ int bitstream_read_lsbfirst(bitstream_t *bs, uint8_t *bytes, uint32_t numbytes, uint32_t numbits);
+ int bitstream_read_word_msbfirst(bitstream_t *bs, uint32_t *ret, uint32_t numbits);
+@@ -385,7 +390,7 @@ uint16_t crc16_ccitt(uint8_t *data, uint32_t len, uint16_t crc_init);
+ 
+ // rs.c
+ int rs_init();
+-int rs_verify(uint8_t *data, int fec_octets);
++int rs_verify(uint8_t *data, int fec_octets, uint8_t const *rel);
+ 
+ // input-raw_frame_file.c
+ #ifdef WITH_PROTOBUF_C
+diff --git a/src/input-raw_frames_file.c b/src/input-raw_frames_file.c
+index de42262..cdcb27b 100644
+--- a/src/input-raw_frames_file.c
++++ b/src/input-raw_frames_file.c
+@@ -35,7 +35,9 @@
+ #define BUF_SIZE (3 * OUT_BINARY_FRAME_LEN_MAX)
+ #define READ_SIZE (2 * OUT_BINARY_FRAME_LEN_MAX)
+ #define SYMBOL_STREAM_MAGIC "JV2S"
+-#define SYMBOL_STREAM_VERSION 1
++// v2 packs a 5-bit soft-decision reliability into the high bits of each symbol byte
++// (byte = rel5<<3 | symbol); v1 sent the bare 3-bit symbol with the high bits zero.
++#define SYMBOL_STREAM_VERSION 2
+ #define SYMBOL_HEADER_LEN 30
+ #define SYMBOL_MAX_BATCH 512
+ #define SYMBOL_FLAG_BURST_START 1
+@@ -159,12 +161,15 @@ static int process_symbol_stream(char const *spec) {
+ 	int fd = listen_one(spec);
+ 	if(fd < 0) return 2;
+ 	uint8_t magic[4], version;
++	// v1 carries a bare 3-bit symbol per byte; v2 adds a 5-bit reliability in the high bits.
++	// Both are accepted -- a v1 sender simply declares every symbol fully reliable.
+ 	if(read_exact(fd, magic, 4) != 1 || memcmp(magic, SYMBOL_STREAM_MAGIC, 4) != 0 ||
+-			read_exact(fd, &version, 1) != 1 || version != SYMBOL_STREAM_VERSION) {
++			read_exact(fd, &version, 1) != 1 || (version != 1 && version != SYMBOL_STREAM_VERSION)) {
+ 		fprintf(stderr, "Invalid Jarband VDL2 symbol stream header\n");
+ 		close(fd);
+ 		return 3;
+ 	}
++	int const have_reliability = (version >= 2);
+ 	symbol_channel_t channels[64] = { 0 };
+ 	size_t num_channels = 0;
+ 	uint8_t header[SYMBOL_HEADER_LEN];
+@@ -193,7 +198,9 @@ static int process_symbol_stream(char const *spec) {
+ 		}
+ 		for(uint16_t i = 0; i < count; i++) {
+ 			uint8_t symbol = symbols[i] & 0x07;
+-			if(bitstream_append_msbfirst(v->bs, &symbol, 1, BPS) < 0) {
++			// Widen the 5-bit reliability (0..31) to the bitstream's 0..255 scale.
++			uint8_t rel = have_reliability ? (uint8_t)((symbols[i] >> 3) << 3) : 0xff;
++			if(bitstream_append_msbfirst_rel(v->bs, &symbol, 1, BPS, rel) < 0) {
+ 				v->decoder_state = DEC_IDLE;
+ 				send_decoder_idle(fd, freq);
+ 				break;
+diff --git a/src/rs.c b/src/rs.c
+index 4d7f472..9b89fd6 100644
+--- a/src/rs.c
++++ b/src/rs.c
+@@ -18,6 +18,7 @@
+  */
+ #include <stdio.h>
+ #include <stdint.h>
++#include <stdlib.h>                 // getenv, strtol
+ #include <string.h>
+ #include "fec.h"
+ #include "dumpvdl2.h"
+@@ -29,21 +30,97 @@ int rs_init() {
+ 	return (rs ? 0 : -1);
+ }
+ 
+-int rs_verify(uint8_t *data, int fec_octets) {
++// Ceiling on the number of soft-decision (reliability) erasures the GMD loop may try on top of the
++// erasures the shortened block already forces. 0 disables soft-decision decoding entirely, which
++// makes rs_verify byte-for-byte identical to plain error-only decoding. Read once from the
++// VDL2_GMD_ERAS environment variable so the A/B harness can sweep it per dumpvdl2 instance.
++static int gmd_max_eras(void) {
++	static int cached = -1;
++	if(cached < 0) {
++		cached = RS_N - RS_K;   // default: use the whole erasure budget
++		char const *env = getenv("VDL2_GMD_ERAS");
++		if(env != NULL) {
++			char *end = NULL;
++			long v = strtol(env, &end, 10);
++			if(end != env && v >= 0 && v <= RS_N - RS_K) cached = (int)v;
++		}
++	}
++	return cached;
++}
++
++// Fill cand[] with up to want (<= RS_N-RS_K) positions of lowest reliability, ascending, skipping
++// the forced tail erasures [tail_start, RS_N). Returns how many were found. Simple bounded
++// insertion since want is tiny (<= 6) and the block is 255 octets.
++static int lowest_reliability(uint8_t const *rel, int tail_start, int want, int *cand) {
++	int n = 0;
++	for(int pos = 0; pos < tail_start; pos++) {
++		uint8_t r = rel[pos];
++		// Certain positions (0xff) -- the shortening zero-padding and the native I/Q path -- never
++		// become erasures: skip them so a short block does not waste budget on known octets.
++		if(r == 0xff) continue;
++		int at = n;
++		while(at > 0 && rel[cand[at - 1]] > r) at--;
++		if(at >= want) continue;                 // not among the lowest `want`
++		int last = (n < want) ? n : want - 1;
++		for(int k = last; k > at; k--) cand[k] = cand[k - 1];
++		cand[at] = pos;
++		if(n < want) n++;
++	}
++	return n;
++}
++
++// Reed-Solomon verify/correct one 255-octet block.
++//
++// `fec_octets` is how many parity octets this (possibly shortened) block actually carries; the
++// missing RS_N-RS_K-fec_octets tail parity positions are always erased. `rel`, when non-NULL, is
++// the per-octet reliability (0 worst .. 255 certain) of the block.
++//
++// With reliability present this does incremental erasure decoding: it tries the decode with 0, 1,
++// 2 ... additional erasures placed on the least reliable octets and accepts the FIRST that
++// decodes. Because it starts at 0, an error-only-decodable block is taken exactly as the stock
++// decoder would take it -- erasures never override a decode that already works, they only rescue
++// blocks error-only decoding (which fixes at most (RS_N-RS_K)/2 octets) fails outright, lifting the
++// ceiling toward RS_N-RS_K bad octets when the demod's reliability correctly fingers them.
++//
++// Accepting the first (fewest-erasure) success is deliberate. Min-soft-weight selection across all
++// erasure counts regresses: a full-erasure trial with no error-correction budget left always
++// yields *some* valid codeword, at an artificially low weight (it only "moves" the octets it
++// erased), so it overrides correct low-erasure decodes with wrong ones. Fewer erasures also means
++// more residual error-correction capacity acting as a consistency check, so the earliest success
++// is both the safest and the most likely correct.
++//
++// With rel==NULL, or the budget knob at 0, no extra erasures are tried and the result is identical
++// to plain error-only decoding.
++int rs_verify(uint8_t *data, int fec_octets, uint8_t const *rel) {
+ 	if(fec_octets == 0)
+ 		return 0;
+-	debug_print_buf_hex(D_BURST_DETAIL, data, RS_N, "Input data:\n");
+-	int erasure_cnt = RS_N - RS_K - fec_octets;
+-	int ret;
+-	debug_print(D_BURST_DETAIL, "erasure_cnt=%d\n", erasure_cnt);
+-	if(erasure_cnt > 0) {
+-		int erasures[RS_N - RS_K];
+-		for(int i = 0; i < erasure_cnt; i++)
+-			erasures[i] = RS_K + fec_octets + i;
+-		debug_print_buf_hex(D_BURST_DETAIL, erasures, (size_t)erasure_cnt, "Erasures:\n");
+-		ret = decode_rs_char(rs, data, erasures, erasure_cnt);
+-	} else {
+-		ret = decode_rs_char(rs, data, NULL, erasure_cnt);
++	int forced = RS_N - RS_K - fec_octets;   // missing-parity tail erasures
++	int eras[RS_N - RS_K];
++	for(int i = 0; i < forced; i++)
++		eras[i] = RS_K + fec_octets + i;
++
++	int max_extra = gmd_max_eras();
++	if(max_extra > fec_octets) max_extra = fec_octets;   // forced + extra must stay <= RS_N-RS_K
++
++	if(rel == NULL || max_extra <= 0) {
++		// Error-only path, bit-identical to the historic behaviour.
++		return decode_rs_char(rs, data, forced ? eras : NULL, forced);
++	}
++
++	int cand[RS_N - RS_K];
++	int ncand = lowest_reliability(rel, RS_K + fec_octets, max_extra, cand);
++
++	uint8_t trial[RS_N];
++	for(int extra = 0; extra <= ncand; extra++) {
++		if(extra > 0)
++			eras[forced + extra - 1] = cand[extra - 1];
++		int no_eras = forced + extra;
++		memcpy(trial, data, RS_N);
++		int ret = decode_rs_char(rs, trial, no_eras ? eras : NULL, no_eras);
++		if(ret >= 0) {
++			memcpy(data, trial, RS_N);
++			return ret;
++		}
+ 	}
+-	return ret;
++	return -1;
+ }
