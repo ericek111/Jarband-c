@@ -1,6 +1,7 @@
 package eu.lixko.jarband.capture;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -93,7 +94,7 @@ public record SdrConfig(
             }
             map.put(key, stringValue(value));
         }
-        return Map.copyOf(map);
+        return Collections.unmodifiableMap(map);
     }
 
     private static String stringValue(Object value) {
@@ -118,7 +119,7 @@ public record SdrConfig(
             }
             gains.put(key, value);
         }
-        return Map.copyOf(gains);
+        return Collections.unmodifiableMap(gains);
     }
 
     private static Double numberValue(Object value) {
