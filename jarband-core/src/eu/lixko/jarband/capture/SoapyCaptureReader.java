@@ -18,11 +18,14 @@ import eu.lixko.jsoapy.util.NativeUtils;
 public final class SoapyCaptureReader implements Runnable {
     public static final int OUTPUT_BLOCK_SAMPLES = 65_280;
     public static final int DEFAULT_POOL_BLOCKS = 16;
+    /** Consecutive failed reads (overflows excluded) after which the device is treated as gone. */
+    static final int MAX_CONSECUTIVE_READ_ERRORS = 10;
 
     private final Settings settings;
     private final BlockingQueue<NativeSampleBlock> output;
     private final NativeBlockPool blockPool;
     private volatile boolean running = true;
+    private volatile Throwable failure;
     private long droppedBlocks;
     private MemorySegment pendingSamples;
     private int pendingSampleCount;
@@ -44,8 +47,33 @@ public final class SoapyCaptureReader implements Runnable {
         running = false;
     }
 
+    /** Rethrows whatever ended {@link #run()} abnormally: device open, setup or a dead stream. */
+    public void throwIfFailed() {
+        if (failure != null) {
+            throw new IllegalStateException("SDR capture failed", failure);
+        }
+    }
+
     @Override
     public void run() {
+        try {
+            capture();
+        } catch (Throwable t) {
+            failure = t;
+        } finally {
+            if (pendingSampleCount > 0) {
+                emitPendingBlock(true);
+            }
+            while (!output.offer(NativeSampleBlock.POISON)) {
+                NativeSampleBlock dropped = output.poll();
+                if (dropped != null) {
+                    dropped.release();
+                }
+            }
+        }
+    }
+
+    private void capture() {
         NativeUtils.loadLibrary();
         SoapySDRDevice device = SoapySDRDevice.makeStrArgs(settings.args());
         device.setSampleRate(SoapySDRDeviceDirection.RX, 0, settings.sampleRateHz());
@@ -69,6 +97,7 @@ public final class SoapyCaptureReader implements Runnable {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment converted = MemorySegment.NULL;
             int convertedCapacitySamples = 0;
+            int consecutiveErrors = 0;
             while (running) {
                 int read = direct ? stream.acquireReadBuffer(1_000_000) : stream.readStream(1_000_000);
                 if (read <= 0) {
@@ -79,10 +108,17 @@ public final class SoapyCaptureReader implements Runnable {
                             direct = false;
                             continue;
                         }
-                        System.out.println("SDR read error: " + Errors_h.fromCode(read).name());
+                        Errors_h error = Errors_h.fromCode(read);
+                        System.out.println("SDR read error: " + error.name());
+                        if (error != Errors_h.SOAPY_SDR_OVERFLOW
+                                && ++consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+                            throw new IllegalStateException(consecutiveErrors
+                                    + " consecutive SDR read errors, last " + error.name());
+                        }
                     }
                     continue;
                 }
+                consecutiveErrors = 0;
                 try {
                     if (read > convertedCapacitySamples) {
                         converted = arena.allocate((long) read * 2L * Float.BYTES,
@@ -101,16 +137,6 @@ public final class SoapyCaptureReader implements Runnable {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        } finally {
-            if (pendingSampleCount > 0) {
-                emitPendingBlock(true);
-            }
-            while (!output.offer(NativeSampleBlock.POISON)) {
-                NativeSampleBlock dropped = output.poll();
-                if (dropped != null) {
-                    dropped.release();
-                }
-            }
         }
     }
 

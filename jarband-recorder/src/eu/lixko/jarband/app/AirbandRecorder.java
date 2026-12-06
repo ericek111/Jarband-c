@@ -454,6 +454,7 @@ public final class AirbandRecorder {
         }
 
         void throwIfFailed() {
+            capture.throwIfFailed();
             if (failure != null) {
                 throw new IllegalStateException("SDR " + index + " pipeline failed", failure);
             }
